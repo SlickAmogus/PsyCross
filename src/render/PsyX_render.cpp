@@ -8735,7 +8735,7 @@ void GR_UpdateModernVertexBuffer(const GrModernVertex* vertices, int num_vertice
 	Pc_ModernVertex_Upload(vertices, num_vertices);
 }
 
-struct PcModernDrawBinding { unsigned int textureId; int texFormat, vertexCount; int nativeWidth, nativeHeight; int offsetX, offsetY; int hiresWidth, hiresHeight; int indexCount; };
+struct PcModernDrawBinding { unsigned int textureId; int texFormat, vertexCount; int nativeWidth, nativeHeight; int offsetX, offsetY; int hiresWidth, hiresHeight; int indexCount; int perspective; };
 extern "C" int Pc_ModernMesh_PrepareDraw(unsigned int, PcModernDrawBinding*);
 extern "C" void Pc_ModernMesh_ApplyLighting(unsigned int, unsigned int);
 
@@ -8767,6 +8767,12 @@ int GR_DrawModernMesh(unsigned int mesh_handle, const DRAWENV* env)
 	 * a desync that also made the next GR_SetDepthFuncAlways(0) early-out. */
 	GR_SetDepthFuncAlways(0);
 	GR_SetTextureShader(texture, (TexFormat)format, modern);
+	/* A mesh of large faces (a BSP wall is metres across) cannot be drawn affine:
+	 * its texture swims with every camera move. It carries a view W on every
+	 * vertex, so it takes the perspective-correct branch whatever the PGXP
+	 * setting; the next shader bind pushes the real setting back. */
+	if (binding.perspective && u_pgxpEnabledLoc != -1)
+		UC_1i(u_pgxpEnabledLoc, 1);
 	/* Per-pixel character lighting: the game side owns the light uniforms and
 	 * the normal map, and clears them for every mesh that is not a skin. */
 	Pc_ModernMesh_ApplyLighting(mesh_handle, modern->shader);
