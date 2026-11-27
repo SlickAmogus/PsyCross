@@ -1,10 +1,15 @@
 #version 460
 
-/* One direction of the separable shadow filter. Taps are weighted by how close
- * their view depth is to the centre's, so the blur follows a surface and stops
- * at its silhouette: a lit wall does not bleed into the shadowed post in front
- * of it. Only the visibility in alpha is filtered; the reflected colour in rgb
- * is a mirror sample and passes through. */
+/* One direction of the separable filter over the tracer's image.
+ *
+ * Alpha is the flashlight's visibility: taps are weighted by how close their
+ * view depth is to the centre's, so the blur follows a surface and stops at
+ * its silhouette, and a lit wall does not bleed into the shadowed post in
+ * front of it.
+ *
+ * Rgb is the reflected colour, one mirror ray per pixel. A rough surface
+ * spreads it over a radius set by the roughness the receiver was tagged with,
+ * across neighbours on the same reflective surface; a mirror keeps it sharp. */
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -16,8 +21,16 @@ layout(push_constant) uniform Params
 {
 	ivec2 size;
 	ivec2 dir;
-	int   radius;
+	int   radius;         /* visibility */
+	int   roughStep;      /* reflection: pixels of radius per roughness level */
 } pc;
+
+/* The tag the receiver pass stored above 1.0 in the G-buffer alpha: reflection
+ * strength in its low five bits, roughness level 0..3 above them. */
+int RoughLevel(float a)
+{
+	return (a > 1.004) ? (int((a - 1.0) * 127.0 + 0.5) >> 5) : -1;
+}
 
 void main()
 {
@@ -28,18 +41,24 @@ void main()
 	vec4 g = texelFetch(u_gbuf, px, 0);
 	vec4 centre = texelFetch(u_in, px, 0);
 
-	if (g.a < 0.5 || pc.radius <= 0)
+	if (g.a < 0.5)
 	{
 		imageStore(u_out, px, centre);
 		return;
 	}
 
-	float sigma = max(float(pc.radius) * 0.5, 0.5);
 	float zTol = 1.0 / (0.02 * g.z + 1.0);
-	float sum = centre.a;
-	float wsum = 1.0;
+	int rough = RoughLevel(g.a);
+	int rgbRadius = (rough > 0) ? rough * pc.roughStep : 0;
+	int reach = max(pc.radius, rgbRadius);
 
-	for (int i = -pc.radius; i <= pc.radius; i++)
+	float sigmaA = max(float(pc.radius) * 0.5, 0.5);
+	float sigmaC = max(float(rgbRadius) * 0.5, 0.5);
+	float sumA = centre.a, wA = 1.0;
+	vec3 sumC = centre.rgb;
+	float wC = 1.0;
+
+	for (int i = -reach; i <= reach; i++)
 	{
 		if (i == 0)
 			continue;
@@ -47,10 +66,21 @@ void main()
 		vec4 gq = texelFetch(u_gbuf, q, 0);
 		if (gq.a < 0.5)
 			continue;
-		float w = exp(-float(i * i) / (2.0 * sigma * sigma)) * exp(-abs(gq.z - g.z) * zTol);
-		sum += texelFetch(u_in, q, 0).a * w;
-		wsum += w;
+		float depth = exp(-abs(gq.z - g.z) * zTol);
+		vec4 s = texelFetch(u_in, q, 0);
+		if (abs(i) <= pc.radius)
+		{
+			float w = exp(-float(i * i) / (2.0 * sigmaA * sigmaA)) * depth;
+			sumA += s.a * w;
+			wA += w;
+		}
+		if (abs(i) <= rgbRadius && RoughLevel(gq.a) == rough)
+		{
+			float w = exp(-float(i * i) / (2.0 * sigmaC * sigmaC)) * depth;
+			sumC += s.rgb * w;
+			wC += w;
+		}
 	}
 
-	imageStore(u_out, px, vec4(centre.rgb, sum / wsum));
+	imageStore(u_out, px, vec4(sumC / wC, sumA / wA));
 }

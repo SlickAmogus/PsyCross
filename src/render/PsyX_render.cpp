@@ -2375,6 +2375,95 @@ static int    s_rtGbufPass = 0;
 static int    s_rtMaskValid = 0;
 static int    s_rtReflValid = 0;
 
+/* The tracer's texture atlas: one cell per GL texture that has no texels in
+ * PSX VRAM. Cells are claimed while triangles are collected and drawn into
+ * just before the trace; nothing here runs unless a ray-traced frame asks. */
+#define RT_ATLAS_PER_ROW (PSYX_RT_ATLAS_SIZE / PSYX_RT_ATLAS_CELL)
+#define RT_ATLAS_CELLS   (RT_ATLAS_PER_ROW * RT_ATLAS_PER_ROW)
+struct RtAtlasCell
+{
+	GLuint   tex;
+	unsigned stamp;
+	unsigned lastUse;
+	unsigned char pinned, dirty;
+};
+static RtAtlasCell s_rtAtlas[RT_ATLAS_CELLS];
+static unsigned    s_rtAtlasTick = 1;
+static int         s_rtAtlasDirty = 0;
+static int         s_rtAtlasFailed = 0;
+static GLuint      s_rtAtlasFBO = 0, s_rtAtlasFboTex = 0, s_rtAtlasProgram = 0, s_rtAtlasVAO = 0;
+
+extern "C" int PsyX_RtAtlasMapUV(unsigned glTexture, unsigned stamp, int nativeW, int nativeH, int pin,
+                                 const float* uvIn6, float* uvOut6)
+{
+	int cell = -1, spare = -1;
+
+	if (s_rtAtlasFailed || glTexture == 0 || nativeW <= 0 || nativeH <= 0)
+		return 0;
+	for (int i = 0; i < RT_ATLAS_CELLS; i++)
+	{
+		if (s_rtAtlas[i].tex == glTexture)
+		{
+			cell = i;
+			break;
+		}
+		/* Reusable: never used, or neither pinned nor seen for a while. */
+		if (s_rtAtlas[i].tex == 0)
+		{
+			if (spare < 0 || s_rtAtlas[spare].tex != 0)
+				spare = i;
+		}
+		else if (!s_rtAtlas[i].pinned && s_rtAtlasTick - s_rtAtlas[i].lastUse > 120 &&
+		         (spare < 0 || (s_rtAtlas[spare].tex != 0 && s_rtAtlas[i].lastUse < s_rtAtlas[spare].lastUse)))
+		{
+			spare = i;
+		}
+	}
+	if (cell < 0)
+	{
+		if (spare < 0)
+			return 0;
+		cell = spare;
+		s_rtAtlas[cell].tex    = glTexture;
+		s_rtAtlas[cell].pinned = 0;
+		s_rtAtlas[cell].dirty  = 1;
+		s_rtAtlasDirty = 1;
+	}
+	if (s_rtAtlas[cell].stamp != stamp)
+	{
+		s_rtAtlas[cell].stamp = stamp;
+		s_rtAtlas[cell].dirty = 1;
+		s_rtAtlasDirty = 1;
+	}
+	s_rtAtlas[cell].lastUse = s_rtAtlasTick;
+	if (pin)
+		s_rtAtlas[cell].pinned = 1;
+
+	{
+		const float ox = (float)((cell % RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL);
+		const float oy = (float)((cell / RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL);
+		const float top = (float)PSYX_RT_ATLAS_CELL - 0.01f;
+
+		for (int k = 0; k < 3; k++)
+		{
+			float u = uvIn6[k * 2 + 0] * (float)PSYX_RT_ATLAS_CELL / (float)nativeW;
+			float v = uvIn6[k * 2 + 1] * (float)PSYX_RT_ATLAS_CELL / (float)nativeH;
+
+			u = u < 0.0f ? 0.0f : (u > top ? top : u);
+			v = v < 0.0f ? 0.0f : (v > top ? top : v);
+			uvOut6[k * 2 + 0] = ox + u;
+			uvOut6[k * 2 + 1] = oy + v;
+		}
+	}
+	return 1;
+}
+
+extern "C" void PsyX_RtAtlasUnpinAll(void)
+{
+	for (int i = 0; i < RT_ATLAS_CELLS; i++)
+		s_rtAtlas[i].pinned = 0;
+}
+
 /* What u_shadowOn carries. Low two bits: 0 none, 1 shadow map, 2 ray-traced
  * visibility, 3 the receiver pass itself. +4: the tracer's image holds this
  * frame's reflections. */
@@ -3120,7 +3209,8 @@ int g_PsxFogToBlack = 0;
 	/* Ray-traced reflection on a tagged surface (v_texcoord.w carries the tag above the dither bit). Weak head-on and strong at a glancing angle, except on a full mirror. */\
 	"#ifndef SH_LEAN\n"\
 	"		if (u_shadowOn > 3 && v_texcoord.w > 1.5 && v_shadowViewPos.w > 0.0) {\n"\
-	"			float rtStrength = floor(v_texcoord.w * 0.5) / 127.0;\n"\
+	"			float rtTag = floor(v_texcoord.w * 0.5);\n"\
+	"			float rtStrength = (rtTag - floor(rtTag / 32.0) * 32.0) / 31.0;\n"\
 	"			vec3 rtP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
 	"			vec3 rtN = cross(dFdx(rtP), dFdy(rtP));\n"\
 	"			float rtLen = length(rtN);\n"\
@@ -6811,9 +6901,138 @@ int GR_RtShadowsActive(void)
 
 /* Reflections do not depend on the flashlight: daylight water reflects too.
  * They follow the same "the world was drawn this frame" rule as the shadows. */
+int GR_RtReflectionsEnabled(void)
+{
+	return (g_PsyX_UseRtReflections && GR_RtReady()) ? 1 : 0;
+}
+
 int GR_RtReflectionsActive(void)
 {
-	return (g_PsyX_UseRtReflections && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
+	return (GR_RtReflectionsEnabled() && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame) ? 1 : 0;
+}
+
+static GLuint GR_RtAtlasCompile(GLenum stage, const char* source)
+{
+	GLuint shader = glCreateShader(stage);
+	GLint  ok = 0;
+
+	glShaderSource(shader, 1, &source, NULL);
+	glCompileShader(shader);
+	glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+	if (!ok)
+	{
+		glDeleteShader(shader);
+		return 0;
+	}
+	return shader;
+}
+
+/* Draws the textures claimed since the last trace into their cells. Desktop GL
+ * only, like the tracer itself, so the shader is plain GLSL 3.30. */
+static void GR_RtAtlasFlush(void)
+{
+	GLuint     atlasTex;
+	GLint      prevVao = 0;
+
+	s_rtAtlasTick++;
+	if (!s_rtAtlasDirty)
+		return;
+	s_rtAtlasDirty = 0;
+
+	atlasTex = (GLuint)PsyX_RT_AtlasTexture();
+	if (atlasTex != 0 && s_rtAtlasProgram == 0)
+	{
+		const GLuint vs = GR_RtAtlasCompile(GL_VERTEX_SHADER,
+			"#version 330 core\n"
+			"out vec2 v_uv;\n"
+			"void main() {\n"
+			"	v_uv = vec2(float(gl_VertexID & 1) * 2.0, float(gl_VertexID >> 1) * 2.0);\n"
+			"	gl_Position = vec4(v_uv * 2.0 - 1.0, 0.0, 1.0);\n"
+			"}\n");
+		const GLuint fs = GR_RtAtlasCompile(GL_FRAGMENT_SHADER,
+			"#version 330 core\n"
+			"uniform sampler2D s_source;\n"
+			"in vec2 v_uv;\n"
+			"out vec4 o_color;\n"
+			"void main() { o_color = texture(s_source, v_uv); }\n");
+
+		if (vs != 0 && fs != 0)
+		{
+			GLint linked = 0;
+
+			s_rtAtlasProgram = glCreateProgram();
+			glAttachShader(s_rtAtlasProgram, vs);
+			glAttachShader(s_rtAtlasProgram, fs);
+			glLinkProgram(s_rtAtlasProgram);
+			glGetProgramiv(s_rtAtlasProgram, GL_LINK_STATUS, &linked);
+			if (!linked)
+			{
+				glDeleteProgram(s_rtAtlasProgram);
+				s_rtAtlasProgram = 0;
+			}
+		}
+		if (vs != 0) glDeleteShader(vs);
+		if (fs != 0) glDeleteShader(fs);
+		if (s_rtAtlasProgram != 0)
+			glGenVertexArrays(1, &s_rtAtlasVAO);
+	}
+	if (atlasTex == 0 || s_rtAtlasProgram == 0)
+	{
+		/* No atlas: forget the claims, so their triangles go untextured
+		 * from the next frame instead of reading a cell nothing filled. */
+		eprintf("[RT] texture atlas unavailable; replacement textures reflect untextured\n");
+		s_rtAtlasFailed = 1;
+		memset(s_rtAtlas, 0, sizeof(s_rtAtlas));
+		return;
+	}
+
+	if (s_rtAtlasFBO == 0 || s_rtAtlasFboTex != atlasTex)
+	{
+		if (s_rtAtlasFBO == 0)
+			glGenFramebuffers(1, &s_rtAtlasFBO);
+		s_rtAtlasFboTex = atlasTex;
+		glBindFramebuffer(GL_FRAMEBUFFER, s_rtAtlasFBO);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, atlasTex, 0);
+	}
+
+	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+	glBindFramebuffer(GL_FRAMEBUFFER, s_rtAtlasFBO);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glUseProgram(s_rtAtlasProgram);
+	glBindVertexArray(s_rtAtlasVAO);
+	glActiveTexture(GL_TEXTURE0);
+
+	for (int i = 0; i < RT_ATLAS_CELLS; i++)
+	{
+		if (!s_rtAtlas[i].dirty)
+			continue;
+		s_rtAtlas[i].dirty = 0;
+		/* Binding a name the texture pool has since deleted would create it
+		 * anew, empty. */
+		if (!glIsTexture(s_rtAtlas[i].tex))
+		{
+			s_rtAtlas[i].tex = 0;
+			s_rtAtlas[i].pinned = 0;
+			continue;
+		}
+		GR_Viewport((i % RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL, (i / RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL,
+		            PSYX_RT_ATLAS_CELL, PSYX_RT_ATLAS_CELL);
+		glBindTexture(GL_TEXTURE_2D, s_rtAtlas[i].tex);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+	}
+
+	glBindVertexArray((GLuint)prevVao);
+	glUseProgram(0);
+	glEnable(GL_STENCIL_TEST);
+	g_PreviousShader       = (ShaderID)-1;
+	g_lastBoundTexture     = (TextureID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousStencilMode  = -999;
+	g_PreviousScissorState = -999;
 }
 
 /* The receiver pass draws through the ordinary split path -- same programs,
@@ -6831,6 +7050,7 @@ int GR_RtPassBegin(void)
 		s_rtMaskValid = 0;
 		return 0;
 	}
+	GR_RtAtlasFlush();
 
 	if (s_rtFBO == 0 || s_rtFboTex != (GLuint)PsyX_RT_GBufferTexture() || s_rtW != w || s_rtH != h)
 	{
@@ -6950,6 +7170,7 @@ void GR_RtPassEnd(int shadows, int reflections)
 #else  /* !USE_OPENGL */
 const char* GR_RtShadowStatus(void) { return "not built into this version"; }
 int  GR_RtShadowsActive(void) { return 0; }
+int  GR_RtReflectionsEnabled(void) { return 0; }
 int  GR_RtReflectionsActive(void) { return 0; }
 int  GR_RtPassBegin(void) { return 0; }
 void GR_RtPassEnd(int shadows, int reflections) { (void)shadows; (void)reflections; }

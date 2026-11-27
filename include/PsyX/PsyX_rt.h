@@ -50,12 +50,17 @@ typedef struct PsyXRtWorldPrim
 	unsigned pageClut;
 	unsigned flags;
 	unsigned rgbFog[3];
-	unsigned albedo;     /* untextured prims: surface colour r | g << 8 | b << 16, 0 = none */
 } PsyXRtWorldPrim;
 
 #define PSYX_RT_PRIM_UNTEXTURED 1u
 #define PSYX_RT_PRIM_SEMI       2u
 #define PSYX_RT_PRIM_NOSHADOW   4u   /* shown in mirrors, casts nothing */
+#define PSYX_RT_PRIM_ATLAS      8u   /* its UVs are texels of the atlas, not of VRAM */
+
+/* The atlas holds the textures that have no texels in PSX VRAM (replacement
+ * and pool textures), one square cell each, so the tracer can read them. */
+#define PSYX_RT_ATLAS_SIZE      4096
+#define PSYX_RT_ATLAS_CELL      256
 
 /* The GL context must be current. Returns 1 when ray tracing is usable. Safe to
  * call again after a failure: it fails fast with the same reason. */
@@ -67,12 +72,14 @@ void        PsyX_RT_Shutdown(void);
 int         PsyX_RT_SetSize(int width, int height);
 unsigned    PsyX_RT_GBufferTexture(void);
 unsigned    PsyX_RT_MaskTexture(void);
+/* The atlas as a GL texture the renderer draws cells into; created on first
+ * call, 0 when it cannot be. */
+unsigned    PsyX_RT_AtlasTexture(void);
 
 void        PsyX_RT_BeginCasters(void);
 int         PsyX_RT_CasterCount(void);
 void        PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
-                              const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3,
-                              unsigned albedo);
+                              const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3);
 
 /* The static world: every triangle of the loaded map cells in world space
  * (9 floats each), handed over when the set changes, and the transform that

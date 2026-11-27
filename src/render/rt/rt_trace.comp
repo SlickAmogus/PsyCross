@@ -16,18 +16,21 @@ layout(set = 0, binding = 2, rgba8) uniform writeonly image2D u_out;
 
 struct Prim
 {
-	vec4 uv01;       /* u0 v0 u1 v1, PSX texel units */
+	vec4 uv01;       /* u0 v0 u1 v1: PSX texel units, or atlas texels (flag 8) */
 	vec2 uv2;
 	uint pageClut;   /* GrVertex page (low 16) | clut (high 16) */
-	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow */
+	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas */
 	uint rgbFog[3];  /* per vertex: r | g << 8 | b << 16 | fog << 24 (fog 0..127) */
-	uint albedo;     /* untextured: surface colour standing in for a texture not in VRAM, 0 = none */
+	uint pad;
 };
 /* The frame's own triangles, then the static world's. */
 layout(std430, set = 0, binding = 3) readonly buffer FramePrims { Prim framePrims[]; };
 layout(std430, set = 0, binding = 5) readonly buffer WorldPrims { Prim worldPrims[]; };
 
 layout(set = 0, binding = 4) uniform usampler2D u_vram;
+/* Replacement and pool textures, which have no texels in VRAM: one cell each,
+ * copied in by the GL renderer. */
+layout(set = 0, binding = 6) uniform sampler2D u_atlas;
 
 layout(push_constant) uniform Params
 {
@@ -46,6 +49,7 @@ layout(push_constant) uniform Params
 	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on. y: reflection reach. z: world vertex colour, rgb8 */
 } pc;
 
+const float ATLAS_CELL = 256.0;
 const uint MASK_FRAME = 1u;
 const uint MASK_WORLD = 2u;
 
@@ -61,49 +65,66 @@ uint VramWord(ivec2 p)
 	return texelFetch(u_vram, p & ivec2(1023, 511), 0).r;
 }
 
-/* The VRAM word a prim shows at a point, through its page format and CLUT.
- * 0 is a hole on every prim. */
-uint PrimTexel(Prim p, vec2 bary)
+/* What a textured prim shows at a point. solid: there is a texel there at all
+ * (VRAM word 0, or a clear replacement texel, is a hole on every prim).
+ * blended: on a semi-transparent prim the PS1 blends this texel instead of
+ * drawing it solid (STP set). */
+vec3 PrimTexel(Prim p, vec2 bary, out bool solid, out bool blended)
 {
 	vec2 uv = p.uv01.xy * (1.0 - bary.x - bary.y) + p.uv01.zw * bary.x + p.uv2 * bary.y;
 	ivec2 t = ivec2(floor(uv));
+
+	if ((p.flags & 8u) != 0u)
+	{
+		/* Filtered, kept half a texel inside the cell so a neighbour's
+		 * texture does not bleed in at its edge. */
+		vec2 cell = floor(uv / ATLAS_CELL) * ATLAS_CELL;
+		vec2 inCell = clamp(uv - cell, vec2(0.5), vec2(ATLAS_CELL - 0.5));
+		vec4 c = textureLod(u_atlas, (cell + inCell) / vec2(textureSize(u_atlas, 0)), 0.0);
+		solid = c.a >= 0.5;
+		blended = c.a < 0.99;
+		return c.rgb;
+	}
 
 	uint page = p.pageClut & 0xFFFFu;
 	uint clut = p.pageClut >> 16;
 	ivec2 pageOrg = ivec2(int(page & 15u) * 64, int((page >> 4) & 1u) * 256);
 	ivec2 clutOrg = ivec2(int(clut & 63u) * 16, int((clut >> 6) & 511u));
 	uint fmt = (page >> 5) & 3u;
+	uint word;
 
 	if (fmt == 0u)
 	{
 		uint w = VramWord(pageOrg + ivec2(t.x >> 2, t.y));
-		return VramWord(clutOrg + ivec2(int((w >> uint((t.x & 3) * 4)) & 15u), 0));
+		word = VramWord(clutOrg + ivec2(int((w >> uint((t.x & 3) * 4)) & 15u), 0));
 	}
-	if (fmt == 1u)
+	else if (fmt == 1u)
 	{
 		uint w = VramWord(pageOrg + ivec2(t.x >> 1, t.y));
-		return VramWord(clutOrg + ivec2(int((w >> uint((t.x & 1) * 8)) & 255u), 0));
+		word = VramWord(clutOrg + ivec2(int((w >> uint((t.x & 1) * 8)) & 255u), 0));
 	}
-	return VramWord(pageOrg + t);
+	else
+	{
+		word = VramWord(pageOrg + t);
+	}
+	solid = word != 0u;
+	blended = (word & 0x8000u) != 0u;
+	return vec3(float(word & 31u), float((word >> 5) & 31u), float((word >> 10) & 31u)) / 31.0;
 }
 
-/* Whether a caster blocks light at a point: a hole never does, and on a
- * semi-transparent prim a texel with STP set is blended, not solid. Same rule
- * as the shadow map's depth shader. */
+/* Whether a caster blocks light at a point. Same rule as the shadow map's
+ * depth shader. */
 bool CasterSolid(Prim p, vec2 bary)
 {
 	bool semi = (p.flags & 2u) != 0u;
+	bool solid, blended;
 
 	if ((p.flags & 4u) != 0u)
 		return false;
 	if ((p.flags & 1u) != 0u)
 		return !semi;
-	uint word = PrimTexel(p, bary);
-	if (word == 0u)
-		return false;
-	if (semi && (word & 0x8000u) != 0u)
-		return false;
-	return true;
+	PrimTexel(p, bary, solid, blended);
+	return solid && !(semi && blended);
 }
 
 float Visible(vec3 origin, vec3 dir, float tmin, float tmax)
@@ -161,7 +182,7 @@ struct Hit
 	vec2  bary;
 };
 
-/* Nearest solid surface along a ray among the instances of one mask. */
+/* Nearest drawn surface along a ray among the instances of one mask. */
 Hit Nearest(uint mask, vec3 origin, vec3 dir, float tmin, float tmax)
 {
 	Hit h;
@@ -177,9 +198,12 @@ Hit Nearest(uint mask, vec3 origin, vec3 dir, float tmin, float tmax)
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
 		{
 			Prim p = GetPrim(mask, rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+			bool solid = true, blended;
 			/* What a mirror shows is what is drawn: a blended prim counts
 			 * wherever it has a texel at all. */
-			if ((p.flags & 1u) != 0u || PrimTexel(p, rayQueryGetIntersectionBarycentricsEXT(rq, false)) != 0u)
+			if ((p.flags & 1u) == 0u)
+				PrimTexel(p, rayQueryGetIntersectionBarycentricsEXT(rq, false), solid, blended);
+			if (solid)
 				rayQueryConfirmIntersectionEXT(rq);
 		}
 	}
@@ -200,23 +224,19 @@ vec3 ShadeHit(Hit h, vec3 P)
 	vec4 c1 = unpackUnorm4x8(p.rgbFog[1]);
 	vec4 c2 = unpackUnorm4x8(p.rgbFog[2]);
 	vec4 vc = c0 * b0 + c1 * h.bary.x + c2 * h.bary.y;
+	vec3 albedo;
+	vec3 col;
+
 	/* The static world has no colours of its own: it takes the light level of
 	 * the surfaces on screen, and no fog but the fade at the ray's reach. */
 	if (h.mask == MASK_WORLD)
 		vc = vec4(unpackUnorm4x8(uint(pc.flags.z)).rgb, 0.0);
-	vec3 albedo = vec3(1.0);
-	vec3 col;
 
 	if ((p.flags & 1u) == 0u)
 	{
-		uint w = PrimTexel(p, h.bary);
-		albedo = vec3(float(w & 31u), float((w >> 5) & 31u), float((w >> 10) & 31u)) / 31.0;
+		bool solid, blended;
+		albedo = PrimTexel(p, h.bary, solid, blended);
 		/* PSX texture modulation: vertex colour 128 leaves the texel as is. */
-		col = min(albedo * vc.rgb * 2.0, vec3(1.0));
-	}
-	else if (p.albedo != 0u)
-	{
-		albedo = unpackUnorm4x8(p.albedo).rgb;
 		col = min(albedo * vc.rgb * 2.0, vec3(1.0));
 	}
 	else
@@ -325,14 +345,16 @@ void main()
 			vec3 R = reflect(V, N);
 			float tmin = pc.bias + length(P) * pc.biasRel;
 			float reach = float(pc.flags.y);
-			/* The frame's triangles carry the colours the game lit them with;
-			 * the static world fills in what the camera does not see. Where
-			 * both have the surface, the frame's copy is the one shown. */
+			/* The static world is the same whether a surface is on screen or
+			 * not, so it is what a mirror shows of the level: a wall must not
+			 * change its look as it leaves the picture. The frame's triangles
+			 * add what the world lacks, the characters above all, where they
+			 * are clearly in front. */
 			Hit hf = Nearest(MASK_FRAME, P, R, tmin, reach);
 			Hit hw = Nearest(MASK_WORLD, P, R, tmin, reach);
-			Hit h = hf;
-			if (hw.t >= 0.0 && (hf.t < 0.0 || hw.t < hf.t - (2.0 + hw.t * 0.01)))
-				h = hw;
+			Hit h = hw;
+			if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t - (4.0 + hf.t * 0.02)))
+				h = hf;
 			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
 		}
 	}

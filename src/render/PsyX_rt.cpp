@@ -102,7 +102,7 @@ struct RtPrim
 	uint32_t pageClut;
 	uint32_t flags;
 	uint32_t rgbFog[3];
-	uint32_t albedo;
+	uint32_t pad;
 };
 
 /* The static world is the loaded map cells, far more than a frame draws. */
@@ -149,6 +149,7 @@ struct RtBlurPush
 	int32_t size[2];
 	int32_t dir[2];
 	int32_t radius;
+	int32_t roughStep;
 };
 
 static struct
@@ -189,10 +190,10 @@ static struct
 	float            worldToView[12];
 	float            worldAmbient[3];
 
-	RtImage          gbuf, mask, raw, tmp, vram;
+	RtImage          gbuf, mask, raw, tmp, vram, atlas;
 	int              privateLayoutsSet;
 	int              width, height;
-	VkSampler        sampler;
+	VkSampler        sampler, linearSampler;
 
 	VkDescriptorSetLayout traceLayout, blurLayout;
 	VkPipelineLayout tracePipeLayout, blurPipeLayout;
@@ -722,6 +723,7 @@ static int RtCreatePipelines(void)
 		{ 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 	};
 	const VkDescriptorSetLayoutBinding blurBindings[] = {
 		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
@@ -730,7 +732,7 @@ static int RtCreatePipelines(void)
 	};
 	const VkDescriptorPoolSize poolSizes[] = {
 		{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },
-		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     6 },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     7 },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              3 },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             2 },
 	};
@@ -748,8 +750,12 @@ static int RtCreatePipelines(void)
 	si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	if (vkCreateSampler(rt.device, &si, NULL, &rt.sampler) != VK_SUCCESS)
 		return 0;
+	si.magFilter = VK_FILTER_LINEAR;
+	si.minFilter = VK_FILTER_LINEAR;
+	if (vkCreateSampler(rt.device, &si, NULL, &rt.linearSampler) != VK_SUCCESS)
+		return 0;
 
-	li.bindingCount = 6;
+	li.bindingCount = 7;
 	li.pBindings = traceBindings;
 	if (vkCreateDescriptorSetLayout(rt.device, &li, NULL, &rt.traceLayout) != VK_SUCCESS)
 		return 0;
@@ -810,8 +816,8 @@ static void RtWriteImage(VkWriteDescriptorSet* w, VkDescriptorImageInfo* info, V
 
 static void RtUpdateDescriptors(void)
 {
-	VkWriteDescriptorSet w[12];
-	VkDescriptorImageInfo ii[9];
+	VkWriteDescriptorSet w[13];
+	VkDescriptorImageInfo ii[10];
 	VkDescriptorBufferInfo bi, bw;
 	VkWriteDescriptorSetAccelerationStructureKHR as = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
 	const VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -865,7 +871,14 @@ static void RtUpdateDescriptors(void)
 	w[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	w[11].pBufferInfo = &bw;
 
-	vkUpdateDescriptorSets(rt.device, 12, w, 0, NULL);
+	/* Likewise the atlas, until a replacement texture first needs it. */
+	if (rt.atlas.view)
+		RtWriteImage(&w[12], &ii[9], rt.traceSet, 6, sampled, rt.atlas.view, ro);
+	else
+		RtWriteImage(&w[12], &ii[9], rt.traceSet, 6, sampled, rt.raw.view, gen);
+	ii[9].sampler = rt.linearSampler;
+
+	vkUpdateDescriptorSets(rt.device, 13, w, 0, NULL);
 }
 
 int PsyX_RT_Init(void* (*glGetProc)(const char* name))
@@ -959,6 +972,32 @@ int PsyX_RT_SetSize(int width, int height)
 	return 1;
 }
 
+unsigned PsyX_RT_AtlasTexture(void)
+{
+	const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+	                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+	                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+	if (rt.state != 1)
+		return 0;
+	if (rt.atlas.glTexture == 0)
+	{
+		if (!RtWaitIdle())
+			return 0;
+		if (!RtCreateImage(&rt.atlas, PSYX_RT_ATLAS_SIZE, PSYX_RT_ATLAS_SIZE, VK_FORMAT_R8G8B8A8_UNORM, usage, 1, GL_RGBA8))
+		{
+			RtDestroyImage(&rt.atlas);
+			eprintf("[RT] no room for the texture atlas; replacement textures reflect untextured\n");
+			return 0;
+		}
+		if (rt.width > 0)
+			RtUpdateDescriptors();
+		eprintf("[RT] texture atlas: %dx%d, %d cells\n", PSYX_RT_ATLAS_SIZE, PSYX_RT_ATLAS_SIZE,
+		        (PSYX_RT_ATLAS_SIZE / PSYX_RT_ATLAS_CELL) * (PSYX_RT_ATLAS_SIZE / PSYX_RT_ATLAS_CELL));
+	}
+	return rt.atlas.glTexture;
+}
+
 unsigned PsyX_RT_GBufferTexture(void) { return rt.gbuf.glTexture; }
 unsigned PsyX_RT_MaskTexture(void)    { return rt.mask.glTexture; }
 
@@ -976,8 +1015,7 @@ int PsyX_RT_CasterCount(void)
 }
 
 void PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
-                       const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3,
-                       unsigned albedo)
+                       const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3)
 {
 	float* v;
 	RtPrim* p;
@@ -993,7 +1031,7 @@ void PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
 	p->pageClut = pageClut;
 	p->flags = flags;
 	memcpy(p->rgbFog, rgbFog3, sizeof(p->rgbFog));
-	p->albedo = albedo;
+	p->pad = 0;
 	rt.numTris++;
 }
 
@@ -1031,7 +1069,7 @@ int PsyX_RT_SetWorld(const float* positions, const PsyXRtWorldPrim* prims, int c
 			dst[i].pageClut = prims[i].pageClut;
 			dst[i].flags = prims[i].flags;
 			memcpy(dst[i].rgbFog, prims[i].rgbFog, sizeof(dst[i].rgbFog));
-			dst[i].albedo = prims[i].albedo;
+			dst[i].pad = 0;
 		}
 	}
 	rt.worldTris = count;
@@ -1169,8 +1207,9 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	const VkPipelineStageFlags compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	const uint32_t gx = (uint32_t)(rt.width + 7) / 8, gy = (uint32_t)(rt.height + 7) / 8;
-	const GLenum glLayouts[2] = { RT_GL_LAYOUT_SHADER_READ_ONLY, RT_GL_LAYOUT_SHADER_READ_ONLY };
-	GLuint glTextures[2];
+	const GLenum glLayouts[3] = { RT_GL_LAYOUT_SHADER_READ_ONLY, RT_GL_LAYOUT_SHADER_READ_ONLY, RT_GL_LAYOUT_SHADER_READ_ONLY };
+	GLuint glGive[2], glTake[3];
+	const int atlas = (rt.atlas.glTexture != 0);
 
 	LARGE_INTEGER t0, t1, t2, t3, t4, tf;
 	static int s_slowLogs = 0;
@@ -1255,7 +1294,10 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	bp.size[1] = rt.height;
 	bp.dir[0] = 1;
 	bp.dir[1] = 0;
-	bp.radius = params->blurRadius;
+	bp.radius = params->shadows ? params->blurRadius : 0;
+	/* A fixed fraction of the picture, so a rough surface looks the same at
+	 * any render size. */
+	bp.roughStep = params->reflections ? ((rt.height + 180) / 360) : 0;
 	vkCmdBindPipeline(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipe);
 	vkCmdBindDescriptorSets(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipeLayout, 0, 1, &rt.blurSetH, 0, NULL);
 	vkCmdPushConstants(rt.cmd, rt.blurPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bp), &bp);
@@ -1277,10 +1319,13 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 
 	/* GL hands the G-buffer over once its draws have landed; Vulkan hands both
 	 * images back when the mask is written. Neither side blocks the CPU. */
-	glTextures[0] = rt.gbuf.glTexture;
-	glTextures[1] = rt.mask.glTexture;
+	glGive[0] = rt.gbuf.glTexture;
+	glGive[1] = rt.atlas.glTexture;
+	glTake[0] = rt.gbuf.glTexture;
+	glTake[1] = rt.mask.glTexture;
+	glTake[2] = rt.atlas.glTexture;
 	QueryPerformanceCounter(&t2);
-	rtglSignalSemaphore(rt.glSemReady, 0, NULL, 1, glTextures, glLayouts);
+	rtglSignalSemaphore(rt.glSemReady, 0, NULL, atlas ? 2 : 1, glGive, glLayouts);
 	glFlush();
 	QueryPerformanceCounter(&t3);
 
@@ -1295,7 +1340,7 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 		return RtFail("the trace could not be submitted");
 	rt.fencePending = 1;
 
-	rtglWaitSemaphore(rt.glSemDone, 0, NULL, 2, glTextures, glLayouts);
+	rtglWaitSemaphore(rt.glSemDone, 0, NULL, atlas ? 3 : 2, glTake, glLayouts);
 	QueryPerformanceCounter(&t4);
 	QueryPerformanceFrequency(&tf);
 	if (s_slowLogs < 30 && (t4.QuadPart - t0.QuadPart) * 1000 / tf.QuadPart >= 20)
@@ -1320,6 +1365,7 @@ void PsyX_RT_Shutdown(void)
 		RtDestroyImage(&rt.raw);
 		RtDestroyImage(&rt.tmp);
 		RtDestroyImage(&rt.vram);
+		RtDestroyImage(&rt.atlas);
 		if (rt.glSemReady) rtglDeleteSemaphores(1, &rt.glSemReady);
 		if (rt.glSemDone)  rtglDeleteSemaphores(1, &rt.glSemDone);
 		if (rt.tracePipe) vkDestroyPipeline(rt.device, rt.tracePipe, NULL);
@@ -1330,6 +1376,7 @@ void PsyX_RT_Shutdown(void)
 		if (rt.blurLayout)  vkDestroyDescriptorSetLayout(rt.device, rt.blurLayout, NULL);
 		if (rt.descPool) vkDestroyDescriptorPool(rt.device, rt.descPool, NULL);
 		if (rt.sampler)  vkDestroySampler(rt.device, rt.sampler, NULL);
+		if (rt.linearSampler) vkDestroySampler(rt.device, rt.linearSampler, NULL);
 		if (rt.tlas) vkDestroyAccelerationStructureKHR(rt.device, rt.tlas, NULL);
 		if (rt.blas) vkDestroyAccelerationStructureKHR(rt.device, rt.blas, NULL);
 		if (rt.worldBlas) vkDestroyAccelerationStructureKHR(rt.device, rt.worldBlas, NULL);
@@ -1366,12 +1413,12 @@ void        PsyX_RT_Shutdown(void) {}
 int         PsyX_RT_SetSize(int width, int height) { (void)width; (void)height; return 0; }
 unsigned    PsyX_RT_GBufferTexture(void) { return 0; }
 unsigned    PsyX_RT_MaskTexture(void) { return 0; }
+unsigned    PsyX_RT_AtlasTexture(void) { return 0; }
 void        PsyX_RT_BeginCasters(void) {}
 int         PsyX_RT_CasterCount(void) { return 0; }
 void        PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
-                              const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3,
-                              unsigned albedo)
-{ (void)p0; (void)p1; (void)p2; (void)uv6; (void)pageClut; (void)flags; (void)rgbFog3; (void)albedo; }
+                              const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3)
+{ (void)p0; (void)p1; (void)p2; (void)uv6; (void)pageClut; (void)flags; (void)rgbFog3; }
 int         PsyX_RT_SetWorld(const float* positions, const PsyXRtWorldPrim* prims, int count) { (void)positions; (void)prims; (void)count; return 0; }
 void        PsyX_RT_SetWorldToView(const float* m12) { (void)m12; }
 int         PsyX_RT_WorldTriangles(void) { return 0; }

@@ -392,6 +392,10 @@ extern void			GR_ShadowPassEnd(void);
  * then GR_RtPassBegin(), draw the opaque on-screen splits as usual, and
  * GR_RtPassEnd() traces. A failed Begin means nothing was changed. */
 extern int			GR_RtShadowsActive(void);
+/* Enabled: reflective surfaces are tagged and sample the tracer's image.
+ * Active: this frame also traces a new one. A frame that only re-submits what
+ * the last one drew keeps the image it has. */
+extern int			GR_RtReflectionsEnabled(void);
 extern int			GR_RtReflectionsActive(void);
 extern int			GR_RtPassBegin(void);
 extern void			GR_RtPassEnd(int shadows, int reflections);

@@ -3734,7 +3734,7 @@ static bool ShadowSplitCanCast(const GPUDrawSplit& s)
 /* Reflective texture slots, set by the game for the map in memory. The tag
  * rides in the spare bits of GrVertex.dither (bit 0 is the PSX dither flag),
  * which every lit shader already receives as v_texcoord.w. */
-extern "C" { unsigned (*g_PsyX_RtAlbedoForClut)(int clutWord) = NULL; }
+extern "C" { int (*g_PsyX_RtPoolTexture)(int clutWord, unsigned* glTexture, int* nativeW, int* nativeH, unsigned* stamp) = NULL; }
 
 static PsyXReflectiveTexture s_reflective[64];
 static int                   s_reflectiveCount = 0;
@@ -3768,12 +3768,16 @@ static int ReflectLevelFor(const GrVertex* v)
 		}
 		else
 		{
-			match = (clut & 0x3F) == r.clutX6 && row < 16;
+			match = (clut & 0x3F) == r.clutX6 && row < (unsigned)(r.rows ? r.rows : 16);
 		}
 		if (match)
 		{
-			int level = (int)(s_reflective[i].strength * 127.0f + 0.5f);
-			return level < 1 ? 1 : (level > 127 ? 127 : level);
+			/* Five bits of strength, two of roughness above them. */
+			int strength = (int)(r.strength * 31.0f + 0.5f);
+			int rough    = (int)(r.roughness * 3.0f + 0.5f);
+			strength = strength < 1 ? 1 : (strength > 31 ? 31 : strength);
+			rough    = rough < 0 ? 0 : (rough > 3 ? 3 : rough);
+			return strength | (rough << 5);
 		}
 	}
 	return 0;
@@ -3886,7 +3890,7 @@ static void ResolvePick()
 			best.view[0] = b0 * v[0].vsx + b1 * v[1].vsx + b2 * v[2].vsx;
 			best.view[1] = b0 * v[0].vsy + b1 * v[1].vsy + b2 * v[2].vsy;
 			best.view[2] = depth;
-			best.reflect = (float)(v[0].dither >> 1) / 127.0f;
+			best.reflect = (float)((v[0].dither >> 1) & 31) / 31.0f;
 			bestDepth = depth;
 		}
 	}
@@ -3926,6 +3930,8 @@ static int    s_rtColourCount;
 static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 {
 	const bool semi = (split.blendMode != BM_NONE);
+	/* A replacement of a texture that IS in VRAM is read there, as the art
+	 * it replaces. */
 	const bool vramTexels = (split.texFormat != TF_32_BIT_RGBA);
 
 	for (int offset = 0; offset + 2 < split.numVerts; offset += 3)
@@ -3948,9 +3954,31 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 			rgbFog[i] = (unsigned)v[i].r | ((unsigned)v[i].g << 8) | ((unsigned)v[i].b << 16) |
 			            ((unsigned)(unsigned char)v[i]._p0 << 24);
 		}
-		if (!vramTexels || (v[0].page & TEXCOORD_PAGE_UNTEXTURED))
+		if (v[0].page & TEXCOORD_PAGE_UNTEXTURED)
+		{
 			flags |= PSYX_RT_PRIM_UNTEXTURED;
-		else if (!semi)
+		}
+		else if ((unsigned short)v[0].clut & 0x8000)
+		{
+			/* A pool texture is not in VRAM: read it from the atlas, or show
+			 * the triangle untextured when it cannot be put there. */
+			unsigned tex = 0, stamp = 0;
+			int nativeW = 0, nativeH = 0;
+
+			if (g_PsyX_RtPoolTexture != NULL &&
+			    g_PsyX_RtPoolTexture((unsigned short)v[0].clut, &tex, &nativeW, &nativeH, &stamp) &&
+			    PsyX_RtAtlasMapUV(tex, stamp, nativeW, nativeH, 0, uv, uv))
+				flags |= PSYX_RT_PRIM_ATLAS;
+			else
+				flags |= PSYX_RT_PRIM_UNTEXTURED;
+		}
+		else if (!vramTexels && ((v[0].page >> 5) & 3) >= 2)
+		{
+			/* A direct-colour replacement (a decal, a feedback page) has no
+			 * palette to find its original by. */
+			flags |= PSYX_RT_PRIM_UNTEXTURED;
+		}
+		if (!(flags & PSYX_RT_PRIM_UNTEXTURED) && !semi)
 		{
 			s_rtColourSum[0] += v[0].r;
 			s_rtColourSum[1] += v[0].g;
@@ -3958,8 +3986,7 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 			s_rtColourCount++;
 		}
 		PsyX_RT_AddCaster(&v[0].vsx, &v[1].vsx, &v[2].vsx, uv,
-		                  (unsigned)(unsigned short)v[0].page | ((unsigned)(unsigned short)v[0].clut << 16), flags, rgbFog,
-		                  (!vramTexels && forMirrors && g_PsyX_RtAlbedoForClut) ? g_PsyX_RtAlbedoForClut((unsigned short)v[0].clut) : 0u);
+		                  (unsigned)(unsigned short)v[0].page | ((unsigned)(unsigned short)v[0].clut << 16), flags, rgbFog);
 	}
 }
 
@@ -4005,9 +4032,20 @@ static void DrawRt(bool shadows, bool reflections)
 	}
 	if (reflections && s_rtColourCount > 0)
 	{
-		const float ambient[3] = { (float)(s_rtColourSum[0] / s_rtColourCount / 255.0),
-		                           (float)(s_rtColourSum[1] / s_rtColourCount / 255.0),
-		                           (float)(s_rtColourSum[2] / s_rtColourCount / 255.0) };
+		/* Eased: what is on screen changes with every step of the camera,
+		 * and the level in a mirror must not pulse with it. A jump (a new
+		 * room) is taken at once. */
+		static float ambient[3] = { -1.0f, 0.0f, 0.0f };
+
+		for (int k = 0; k < 3; k++)
+		{
+			const float now = (float)(s_rtColourSum[k] / s_rtColourCount / 255.0);
+			const bool  jump = ambient[0] < 0.0f || fabsf(now - ambient[k]) > 0.2f;
+
+			if (k == 0 && jump)
+				ambient[1] = ambient[2] = -1.0f;
+			ambient[k] = (jump || ambient[k] < 0.0f) ? now : ambient[k] + (now - ambient[k]) * 0.04f;
+		}
 		PsyX_RT_SetWorldAmbient(ambient);
 	}
 	/* A batch with no casters (the UI OT, 2D-only frames) keeps the image the
@@ -4067,7 +4105,7 @@ void DrawAllSplits()
 #endif // _DEBUG
 
 	/* Both read or write the frame's vertices, so before they are uploaded. */
-	const int reflectiveTris = GR_RtReflectionsActive() ? TagReflectiveTriangles() : 0;
+	const int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
 	{
 		/* Says when a reflective surface comes into or leaves the picture, so
 		 * a "nothing reflects" report can be told from "nothing was tagged". */
@@ -4099,7 +4137,7 @@ void DrawAllSplits()
 	{
 		const bool shadows      = GR_FlashlightShadowActive() != 0;
 		const bool rtShadows    = shadows && GR_RtShadowsActive();
-		const bool rtReflections = reflectiveTris > 0;
+		const bool rtReflections = reflectiveTris > 0 && GR_RtReflectionsActive();
 
 		if (shadows || rtReflections)
 			GR_GpuBucket(0);

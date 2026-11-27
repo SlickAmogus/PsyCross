@@ -126,15 +126,26 @@ typedef struct PsyXReflectiveTexture
 	unsigned short	clutX6;
 	unsigned short	clutRow0;
 	float			strength;	/* 0..1 */
+	float			roughness;	/* 0 = mirror sharp .. 1 = widest blur */
+	unsigned char	rows;		/* palette rows from clutRow0 that belong to it (16 for a map slot) */
 	unsigned char	byPage;
 	unsigned char	page5;		/* tpage X/Y, GrVertex page bits 0-4 */
 	unsigned char	uvLo[2], uvHi[2];
 } PsyXReflectiveTexture;
 extern void							PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, int count);
-/* The tracer reads texels from PSX VRAM. A triangle drawn from a replacement
- * texture has none there, so the game may say what colour stands for it
- * (r | g << 8 | b << 16, 0 = unknown), by the prim's clut word. */
-extern unsigned						(*g_PsyX_RtAlbedoForClut)(int clutWord);
+/* The tracer reads texels from PSX VRAM. A pool texture (clut bit 15) has
+ * none there; the game says which GL texture a clut word draws from, the
+ * pixel size its UVs are measured in, and a stamp that changes with its
+ * pixels, and the renderer copies it into the tracer's atlas. */
+extern int							(*g_PsyX_RtPoolTexture)(int clutWord, unsigned* glTexture, int* nativeW, int* nativeH, unsigned* stamp);
+/* Rewrites a triangle's UVs (3 pairs, texels of that texture) as texels of
+ * the atlas cell holding it, giving it a cell if it has none. pin: the
+ * caller keeps the result past this frame (the static world), so the cell
+ * is not reused until PsyX_RtAtlasUnpinAll. Returns 0 when the atlas is
+ * full; the triangle is then shown untextured. */
+extern int							PsyX_RtAtlasMapUV(unsigned glTexture, unsigned stamp, int nativeW, int nativeH, int pin,
+									                  const float* uvIn6, float* uvOut6);
+extern void							PsyX_RtAtlasUnpinAll(void);
 
 /* What is under a point of the 3D view: the front-most world triangle of the
  * next world batch drawn. Request with prim coordinates as GrVertex carries
