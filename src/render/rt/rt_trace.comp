@@ -259,7 +259,23 @@ vec3 ShadeHit(Hit h, vec3 P)
 		{
 			vec3 Lw = pc.lightPos.xyz - P;
 			float dw = length(Lw);
-			amb *= (1.0 - smoothstep(0.3, 1.0, dw / pc.coneDir.w)) * (0.35 + 0.65 * max(dot(h.n, Lw / max(dw, 1e-4)), 0.0));
+			float turn = 0.35 + 0.65 * max(dot(h.n, Lw / max(dw, 1e-4)), 0.0);
+			if ((pc.flags.x & 8) != 0)
+			{
+				amb *= (1.0 - smoothstep(0.3, 1.0, dw / pc.coneDir.w)) * turn;
+			}
+			else
+			{
+				/* The game's own vertex light by distance (func_80057658, as the
+				 * classic flashlight style has it): a capped 1/d plus a 1/d^2
+				 * that ends a few metres out. Past that the game draws a wall
+				 * black, and the beam, which is added onto that colour, leaves
+				 * it black: the dark behind a grating stays dark in a mirror. */
+				float invD = 1.0 / max(dw * 2.0, 1.0);
+				float lvl = clamp((max(0.0, 134217728.0 * invD * invD - 16.0) + min(48.0, 32768.0 * invD)) / 255.0, 0.0, 1.0);
+				float peak = max(amb.r, max(amb.g, amb.b));
+				amb = ((peak > 1e-4) ? amb / peak : vec3(1.0)) * (0.5 * lvl * turn);
+			}
 		}
 		vc = vec4(amb, 0.0);
 	}
