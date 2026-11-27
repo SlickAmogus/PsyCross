@@ -426,7 +426,7 @@ void main()
 			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
 			/* The flashlight itself: a mirror ray that passes its lens from
 			 * the front, with nothing nearer in the way, shows the lamp. */
-			if ((pc.flags.x & 12) == 4)
+			if ((pc.flags.x & 16) != 0)
 			{
 				vec3 toL = pc.lightPos.xyz - P;
 				float tL = dot(toL, R);

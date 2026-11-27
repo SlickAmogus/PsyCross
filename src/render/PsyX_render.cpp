@@ -675,6 +675,7 @@ static float g_shadowZFar  = 5200.0f;
  * g_PsyX_FlashlightActive). Defaults make the cone inert (active=0). */
 int   g_PsyX_FlashlightActive   = 0;
 int   g_PsyX_FlashlightPoint    = 0;
+int   g_PsyX_RtLampOn           = 0;
 float g_PsyX_FlashlightPointRange = 1280.0f;
 /* PC port: shadow depth pre-pass master gate. The game re-arms this to 1 only
  * during settled gameplay (SysState_Gameplay, no screen fade / cutscene) and it
@@ -2484,12 +2485,12 @@ static int GR_ShadowMode(void)
 	if (g_PsyX_UseFlashlightShadows && g_PsyX_UsePerPixelFlashlight &&
 	    g_PsyX_FlashlightActive && !g_PsxPresentLastFrame)
 	{
-		if (g_PsyX_UseRtShadows && s_rtMaskValid)
+		if (g_PsyX_UseRtShadows && s_rtMaskValid && g_PsxUsePgxp)
 			mode = 2;
 		else if (g_shadowDepthTex != 0 && !g_PsyX_FlashlightPoint)
 			mode = 1;
 	}
-	if (g_PsyX_UseRtReflections && s_rtReflValid && !g_PsxPresentLastFrame)
+	if (g_PsyX_UseRtReflections && s_rtReflValid && g_PsxUsePgxp && !g_PsxPresentLastFrame)
 		mode += (s_rtReflLayer == 1) ? 0 : ((s_rtReflLayer == 2) ? 12 : ((s_rtReflLayer == 3) ? 16 : 4));
 	return mode;
 }
@@ -3289,7 +3290,7 @@ int g_PsxFogToBlack = 0;
 	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit); 16 and up is the part of it under the surface's own blend, 12 the part over. */\
 	/* Water is not glass: what it mirrors comes back through the murk, brown-green and a little dimmer. */\
 	"			if (rtTag >= 64.0) rtCol = rtCol * vec3(0.80, 0.74, 0.48) + vec3(0.014, 0.016, 0.008);\n"\
-	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight * ((u_shadowOn >= 16) ? 0.3 : 0.7) : mix(fragColor.rgb, rtCol, rtWeight);\n"\
+	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight * ((u_shadowOn >= 16) ? 0.55 : 0.45) : mix(fragColor.rgb, rtCol, rtWeight);\n"\
 	"		}\n"\
 	"#endif\n"\
 	"		float fogAmt = clamp(v_fogAmount * u_fogStrength, 0.0, 1.0);\n"\
@@ -6913,7 +6914,7 @@ void GR_RtReflLayer(int layer)
 /* This frame's colour pass has reflections to show. */
 int GR_RtReflectionsDrawn(void)
 {
-	return (g_PsyX_UseRtReflections && s_rtReflValid && !s_rtGbufPass && !g_PsxPresentLastFrame) ? 1 : 0;
+	return (g_PsyX_UseRtReflections && s_rtReflValid && g_PsxUsePgxp && !s_rtGbufPass && !g_PsxPresentLastFrame) ? 1 : 0;
 }
 
 int GR_FlashlightShadowActive(void)
@@ -7015,6 +7016,8 @@ const char* GR_RtShadowStatus(void)
 {
 	if (g_grIsGLES)
 		return "needs the OpenGL renderer (renderer = gl)";
+	if (!g_PsxUsePgxp)
+		return "needs PGXP on";
 	return PsyX_RT_Status();
 }
 
@@ -7024,6 +7027,11 @@ static int GR_RtReady(void)
 {
 	static int s_reported = 0;
 
+	/* The tracer works from the positions PGXP keeps for each vertex: without
+	 * them a receiver has no place in the scene, and a reflective surface
+	 * drew as a blank sheet. Off with PGXP, back with it. */
+	if (!g_PsxUsePgxp)
+		return 0;
 	if (!g_grIsGLES && PsyX_RT_Init((void* (*)(const char*))SDL_GL_GetProcAddress))
 		return 1;
 	if (!s_reported)
@@ -7271,6 +7279,7 @@ void GR_RtPassEnd(int shadows, int reflections)
 	p.shadows      = shadows;
 	p.reflections  = reflections;
 	p.flashlightOn = (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? 1 : 0;
+	p.lampOn       = (g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint) ? 1 : 0;
 	p.classicStyle = g_PsyX_FlashlightStyle ? 1 : 0;
 	p.innerCos     = flInner;
 	p.fogStrength  = g_PsyX_FogStrength;

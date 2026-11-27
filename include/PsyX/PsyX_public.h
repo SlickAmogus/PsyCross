@@ -250,6 +250,8 @@ extern int							g_PsyX_FlashlightActive;     /* 1 = push light this frame */
 /* 1 = this frame's light is a flame: it shines every way from FlashlightPos,
  * out to FlashlightPointRange, and only the ray tracer can shadow it. */
 extern int							g_PsyX_FlashlightPoint;
+/* The flashlight is on and its place and aim are set, whatever lights the scene (the classic per-vertex light too): the ray tracer mirrors the lamp. */
+extern int							g_PsyX_RtLampOn;
 extern float						g_PsyX_FlashlightPointRange;
 extern float						g_PsyX_FlashlightPos[3];     /* view-space xyz */
 extern float						g_PsyX_FlashlightShadowPos[3]; /* view-space physical light pos for the shadow map (chest/hand); == FlashlightPos in TPS */

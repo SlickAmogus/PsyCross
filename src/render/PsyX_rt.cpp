@@ -1297,7 +1297,7 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	tp.flColor[3] = params->classicStyle ? 1.0f : 0.0f;
 	memcpy(tp.fogColor, params->fogColor, 12);
 	tp.fogColor[3] = params->fogStrength;
-	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0);
+	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0) | (params->lampOn ? 16 : 0);
 	tp.flags[1] = (int32_t)params->reflectReach;
 	{
 		uint32_t packed = 0;
