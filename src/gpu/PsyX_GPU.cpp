@@ -4063,6 +4063,13 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 			rgbFog[i] = (unsigned)v[i].r | ((unsigned)v[i].g << 8) | ((unsigned)v[i].b << 16) |
 			            ((unsigned)(unsigned char)v[i]._p0 << 24);
 		}
+		{
+			/* The per-pixel lighting side channel says what a vertex is:
+			 * kind 2 is a character. Past the cursor it is not written yet. */
+			const int vi = split.startVertex + offset;
+			if (vi < s_ppLitCursor && g_ppLitBuffer[vi][3] > 1.5f)
+				flags |= PSYX_RT_PRIM_CHARA;
+		}
 		if (RtPageUntextured(v[0].page))
 		{
 			flags |= PSYX_RT_PRIM_UNTEXTURED;

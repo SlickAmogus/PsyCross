@@ -19,7 +19,7 @@ struct Prim
 	vec4 uv01;       /* u0 v0 u1 v1: PSX texel units, or atlas texels (flag 8) */
 	vec2 uv2;
 	uint pageClut;   /* GrVertex page (low 16) | clut (high 16) */
-	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas */
+	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas, 16 = a character lit per pixel */
 	uint rgbFog[3];  /* per vertex: r | g << 8 | b << 16 | fog << 24 (fog 0..127) */
 	uint normal;     /* face normal, 10 bits an axis, in the space the triangle was given in */
 };
@@ -246,6 +246,7 @@ vec3 ShadeHit(Hit h, vec3 P)
 	vec4 vc = c0 * b0 + c1 * h.bary.x + c2 * h.bary.y;
 	vec3 albedo;
 	vec3 col;
+	vec3 base;   /* the surface's own colour, before any light */
 
 	/* The static world has no colours of its own: it takes the light level of
 	 * the surfaces on screen, and no fog but the fade at the ray's reach. Where
@@ -284,6 +285,7 @@ vec3 ShadeHit(Hit h, vec3 P)
 	{
 		bool solid, blended;
 		albedo = PrimTexel(p, h.bary, solid, blended);
+		base = albedo;
 		/* PSX texture modulation: vertex colour 128 leaves the texel as is. */
 		col = min(albedo * vc.rgb * 2.0, vec3(1.0));
 		/* The lit shaders add the beam onto the texel as its vertex colour
@@ -294,12 +296,23 @@ vec3 ShadeHit(Hit h, vec3 P)
 	{
 		col = vc.rgb;
 		albedo = col;
+		base = col;
 	}
 
 	if ((pc.flags.x & 4) != 0)
 	{
 		float lit = FlashlightAt(P, h.n);
-		col *= ((pc.flags.x & 8) != 0) ? 0.3 : ((pc.flColor.w > 0.5) ? 0.49 : 0.15);
+		/* A character lit per pixel is lit on screen by the game's light and
+		 * the fill the lit shaders compute, neither of which its vertex
+		 * colours carry: it keeps a level near the one it is seen at instead
+		 * of the dark room's. */
+		if ((p.flags & 16u) != 0u)
+		{
+			col = base * 0.55;
+			albedo = col;
+		}
+		else
+			col *= ((pc.flags.x & 8) != 0) ? 0.3 : ((pc.flColor.w > 0.5) ? 0.49 : 0.15);
 		if (lit > 0.0)
 		{
 			if ((pc.flags.x & 1) != 0)
@@ -406,6 +419,19 @@ void main()
 			if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t + (4.0 + hf.t * 0.02)))
 				h = hf;
 			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
+			/* The flashlight itself: a mirror ray that passes its lens from
+			 * the front, with nothing nearer in the way, shows the lamp. */
+			if ((pc.flags.x & 12) == 4)
+			{
+				vec3 toL = pc.lightPos.xyz - P;
+				float tL = dot(toL, R);
+				if (tL > 0.0 && (h.t < 0.0 || tL < h.t + 24.0))
+				{
+					float d = length(toL - R * tL);
+					float front = smoothstep(0.0, 0.4, dot(-R, pc.coneDir.xyz));
+					refl += pc.flColor.rgb * front * (exp(-d * d / 144.0) + 0.3 * exp(-d * d / 2500.0));
+				}
+			}
 		}
 	}
 

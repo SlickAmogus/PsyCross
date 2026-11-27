@@ -3281,6 +3281,8 @@ int g_PsxFogToBlack = 0;
 	"				if (rtAlt.r + rtAlt.g + rtAlt.b > 0.0) rtCol = rtAlt;\n"\
 	"			}\n"\
 	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit). */\
+	/* Water is not glass: what it mirrors comes back through the murk, brown-green and a little dimmer. */\
+	"			if (rtTag >= 64.0) rtCol = rtCol * vec3(0.80, 0.74, 0.48) + vec3(0.014, 0.016, 0.008);\n"\
 	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight : mix(fragColor.rgb, rtCol, rtWeight);\n"\
 	"		}\n"\
 	"#endif\n"\
@@ -3354,7 +3356,10 @@ int g_PsxFogToBlack = 0;
 	"#ifdef SH_LEAN\n"\
 	"		fragColor = NearestTextureSample(v_texcoord.xy);\n"\
 	"#else\n"\
-	"		if((bilinearFilter == 1 && v_geom3d > 0.5) || bilinearFilter >= 2)\n"\
+	/* A reflective surface is whole to the ray tracer and to its reflection layer (u_shadowOn 3 and 12+): the sewer water's animated tile is mostly holes, and its reflection came out as the tile's specks. No texel is read, so none is discarded. */\
+	"		if ((u_shadowOn == 3 || u_shadowOn >= 12) && v_texcoord.w > 1.5)\n"\
+	"			fragColor = vec4(1.0);\n"\
+	"		else if((bilinearFilter == 1 && v_geom3d > 0.5) || bilinearFilter >= 2)\n"\
 	"			fragColor = (u_anisoTaps > 1.0) ? AnisoTextureSample(v_texcoord.xy)\n"\
 	"			                                : BilinearTextureSample(v_texcoord.xy);\n"\
 	"		else\n"\
