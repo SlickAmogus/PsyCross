@@ -8712,6 +8712,74 @@ void GR_ReadVRAM(unsigned short* dst, int x, int y, int dst_w, int dst_h)
 	}
 }
 
+/* A second, independent VRAM for a guest game running inside the host frame.
+ *
+ * Two PSX games cannot share one 1024x512 VRAM: each lays its textures and
+ * palettes out over all of it. Rather than thread a context through every
+ * reader, the CURRENT context always lives in vram[] and the g_vramTexture*
+ * globals, and switching swaps them with the parked one. Splits capture their
+ * texture id when they are parsed, so primitives parsed under one context keep
+ * sampling its texture after the switch back. */
+int g_vramContext = 0;
+
+static unsigned short* s_parkedVram = NULL;
+static TextureID       s_parkedTexturesDouble[2];
+static TextureID       s_parkedTexture;
+static int             s_parkedTextureIdx;
+static int             s_parkedNeedUpdate;
+
+void PsyX_SetVramContext(int context)
+{
+	if (context == g_vramContext)
+		return;
+
+#if USE_OPENGL
+	if (s_parkedVram == NULL)
+	{
+		s_parkedVram = (unsigned short*)calloc(VRAM_WIDTH * VRAM_HEIGHT, sizeof(unsigned short));
+		if (s_parkedVram == NULL)
+			return;
+
+		glGenTextures(2, s_parkedTexturesDouble);
+		for (int i = 0; i < 2; i++)
+		{
+			GR_MarkTextureNearest(s_parkedTexturesDouble[i]);
+			glBindTexture(GL_TEXTURE_2D, s_parkedTexturesDouble[i]);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexImage2D(GL_TEXTURE_2D, 0, VRAM_INTERNAL_FORMAT, VRAM_WIDTH, VRAM_HEIGHT, 0, VRAM_FORMAT, GL_UNSIGNED_BYTE, NULL);
+		}
+		glBindTexture(GL_TEXTURE_2D, 0);
+		g_lastBoundTexture = (TextureID)-1;
+
+		s_parkedTexture = s_parkedTexturesDouble[0];
+		s_parkedTextureIdx = 0;
+		s_parkedNeedUpdate = 1;
+	}
+
+	for (size_t i = 0; i < (size_t)VRAM_WIDTH * VRAM_HEIGHT; i++)
+	{
+		const unsigned short t = vram[i];
+		vram[i] = s_parkedVram[i];
+		s_parkedVram[i] = t;
+	}
+
+	for (int i = 0; i < 2; i++)
+	{
+		const TextureID t = g_vramTexturesDouble[i];
+		g_vramTexturesDouble[i] = s_parkedTexturesDouble[i];
+		s_parkedTexturesDouble[i] = t;
+	}
+	{
+		const TextureID t = g_vramTexture; g_vramTexture = s_parkedTexture; s_parkedTexture = t;
+		const int idx = g_vramTextureIdx;  g_vramTextureIdx = s_parkedTextureIdx; s_parkedTextureIdx = idx;
+		const int need = vram_need_update; vram_need_update = s_parkedNeedUpdate; s_parkedNeedUpdate = need;
+	}
+
+	g_vramContext = context;
+#endif
+}
+
 void GR_UpdateVRAM()
 {
 	if (!vram_need_update)
@@ -8741,12 +8809,16 @@ void GR_UpdateVRAM()
 	GR_NoteVramTextureWrite();
 #endif
 
+	/* The stored frame and its feedback pages belong to the host's VRAM layout. */
+	if (g_vramContext == 0)
+	{
 	GR_RestoreStoredFramebufferRegion();
 
 	/* PC port: the full vram[] re-upload just stamped CPU bytes over the
 	 * framebuffer-feedback pages — re-pack the last captured frame into them so
 	 * TIM streaming mid-scene can't blank the motion-blur / dream source. */
 	GR_RepackFrameToVramBuffers();
+	}
 
 #endif
 }
