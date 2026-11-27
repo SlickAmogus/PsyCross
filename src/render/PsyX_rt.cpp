@@ -888,9 +888,12 @@ int PsyX_RT_Init(void* (*glGetProc)(const char* name))
 	VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 	const VkBufferUsageFlags asInput = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
+	LARGE_INTEGER t0, t1, tf;
+
 	if (rt.state != 0)
 		return rt.state > 0;
 
+	QueryPerformanceCounter(&t0);
 	if (!RtLoadGl(glGetProc) || !RtCreateDevice())
 		return 0;
 
@@ -927,7 +930,12 @@ int PsyX_RT_Init(void* (*glGetProc)(const char* name))
 
 	rt.state = 1;
 	snprintf(rt.status, sizeof(rt.status), "ready");
-	eprintf("[RT] ready: KHR ray query beside OpenGL, %d triangles max\n", (int)RT_MAX_TRIS);
+	/* Nearly all of it is the driver compiling the ray query shaders, which
+	 * it does once per version of them and then keeps. */
+	QueryPerformanceCounter(&t1);
+	QueryPerformanceFrequency(&tf);
+	eprintf("[RT] ready in %lld ms: KHR ray query beside OpenGL, %d triangles max\n",
+	        (long long)((t1.QuadPart - t0.QuadPart) * 1000 / tf.QuadPart), (int)RT_MAX_TRIS);
 	return 1;
 }
 

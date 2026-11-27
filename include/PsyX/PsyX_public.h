@@ -113,6 +113,8 @@ extern int							g_PsyX_UseRtShadows;
 extern int							g_PsyX_RtShadowSamples;
 extern float						g_PsyX_RtShadowSoftness;
 extern const char*					GR_RtShadowStatus(void);
+/* Starts the tracer ahead of the first frame that would. 1 = usable. */
+extern int							GR_RtWarmUp(void);
 /* Ray-traced reflections on the surfaces PsyX_SetReflectiveTextures names.
  * Same requirements as the shadows; independent of them and of the flashlight. */
 extern int							g_PsyX_UseRtReflections;

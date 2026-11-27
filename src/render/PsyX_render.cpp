@@ -6894,6 +6894,15 @@ static int GR_RtReady(void)
 	return 0;
 }
 
+/* Starts the tracer now instead of on the first frame that needs it. The
+ * driver compiles the ray query shaders at that point, which can take
+ * seconds the first time; the game calls this at start-up, under a message,
+ * when a ray-traced setting is on. */
+extern "C" int GR_RtWarmUp(void)
+{
+	return GR_RtReady();
+}
+
 int GR_RtShadowsActive(void)
 {
 	return (g_PsyX_UseRtShadows && GR_RtReady()) ? 1 : 0;
@@ -7169,6 +7178,7 @@ void GR_RtPassEnd(int shadows, int reflections)
 
 #else  /* !USE_OPENGL */
 const char* GR_RtShadowStatus(void) { return "not built into this version"; }
+extern "C" int GR_RtWarmUp(void) { return 0; }
 int  GR_RtShadowsActive(void) { return 0; }
 int  GR_RtReflectionsEnabled(void) { return 0; }
 int  GR_RtReflectionsActive(void) { return 0; }
