@@ -141,6 +141,11 @@ extern void							PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, 
  * pixel size its UVs are measured in, and a stamp that changes with its
  * pixels, and the renderer copies it into the tracer's atlas. */
 extern int							(*g_PsyX_RtPoolTexture)(int clutWord, unsigned* glTexture, int* nativeW, int* nativeH, unsigned* stamp);
+/* A skinned replacement character's mesh as this frame draws it (the modern
+ * mesh handle of one of its materials): GrModernVertex array, triangle
+ * indices, and its colour texture (0 before it is loaded; UVs are 0..256).
+ * Set by the game; the ray tracer shows these in mirrors. */
+extern int							(*g_PsyX_RtSkinMesh)(unsigned handle, const void** verts, int* vertCount, const unsigned** indices, int* indexCount, unsigned* glTexture);
 /* Rewrites a triangle's UVs (3 pairs, texels of that texture) as texels of
  * the atlas cell holding it, giving it a cell if it has none. pin: the
  * caller keeps the result past this frame (the static world), so the cell

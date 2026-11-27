@@ -3839,6 +3839,7 @@ static bool ShadowSplitCanCast(const GPUDrawSplit& s)
  * rides in the spare bits of GrVertex.dither (bit 0 is the PSX dither flag),
  * which every lit shader already receives as v_texcoord.w. */
 extern "C" { int (*g_PsyX_RtPoolTexture)(int clutWord, unsigned* glTexture, int* nativeW, int* nativeH, unsigned* stamp) = NULL; }
+extern "C" { int (*g_PsyX_RtSkinMesh)(unsigned handle, const void** verts, int* vertCount, const unsigned** indices, int* indexCount, unsigned* glTexture) = NULL; }
 
 static PsyXReflectiveTexture s_reflective[64];
 static int                   s_reflectiveCount = 0;
@@ -4106,6 +4107,58 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 	}
 }
 
+/* A skinned replacement character is a mesh of its own, outside the split
+ * vertex buffer: without this a mirror shows only the stock parts its skin
+ * keeps (Harry's legs and hands under a replaced torso and head). Shown in
+ * mirrors, casting nothing, as the stock player body does. */
+static void CollectRtSkin(unsigned handle)
+{
+	const void* vp = NULL;
+	const unsigned* idx = NULL;
+	int vertCount = 0, indexCount = 0;
+	unsigned tex = 0;
+
+	if (g_PsyX_RtSkinMesh == NULL || !g_PsyX_RtSkinMesh(handle, &vp, &vertCount, &idx, &indexCount, &tex))
+		return;
+	const GrModernVertex* verts = (const GrModernVertex*)vp;
+
+	for (int t = 0; t + 2 < indexCount; t += 3)
+	{
+		const GrModernVertex* v[3];
+		float uv[6];
+		unsigned rgbFog[3];
+		unsigned flags = PSYX_RT_PRIM_NOSHADOW | PSYX_RT_PRIM_CHARA;
+		bool ok = true;
+
+		for (int i = 0; i < 3; i++)
+		{
+			if (idx[t + i] >= (unsigned)vertCount)
+			{
+				ok = false;
+				break;
+			}
+			v[i] = &verts[idx[t + i]];
+			if (!(v[i]->vsz > 0.0f) || v[i]->vsz < g_PgxpNearZ || !isfinite(v[i]->vsx) || !isfinite(v[i]->vsy) ||
+			    fabsf(v[i]->vsx) > 1.0e6f || fabsf(v[i]->vsy) > 1.0e6f || v[i]->vsz > 1.0e6f)
+			{
+				ok = false;
+				break;
+			}
+			uv[i * 2 + 0] = v[i]->u;
+			uv[i * 2 + 1] = v[i]->v;
+			rgbFog[i] = (unsigned)v[i]->r | ((unsigned)v[i]->g << 8) | ((unsigned)v[i]->b << 16) |
+			            ((unsigned)(unsigned char)v[i]->fog << 24);
+		}
+		if (!ok)
+			continue;
+		if (tex != 0 && PsyX_RtAtlasMapUV(tex, 1u, 256, 256, 0, uv, uv))
+			flags |= PSYX_RT_PRIM_ATLAS;
+		else
+			flags |= PSYX_RT_PRIM_UNTEXTURED;
+		PsyX_RT_AddCaster(&v[0]->vsx, &v[1]->vsx, &v[2]->vsx, uv, 0u, flags, rgbFog);
+	}
+}
+
 /* Water is an additive layer over the floor; as a receiver it is drawn solid,
  * and only its tagged triangles, so an additive effect sharing the split does
  * not become a surface. */
@@ -4145,6 +4198,8 @@ static void DrawRt(bool shadows, bool reflections)
 	{
 		if (ShadowSplitCanCast(g_splits[i]))
 			CollectRtCasters(g_splits[i], reflections);
+		else if (reflections && g_splits[i].kind == GPU_SPLIT_MODERN && (g_splits[i].modernHandle & 0x80000000u))
+			CollectRtSkin(g_splits[i].modernHandle);
 	}
 	if (reflections && s_rtColourCount > 0)
 	{
