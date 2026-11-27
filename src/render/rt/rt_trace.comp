@@ -1,25 +1,31 @@
 #version 460
 #extension GL_EXT_ray_query : require
 
-/* Ray-traced flashlight shadows. One invocation per screen pixel: read the
- * receiver's view-space position from the G-buffer the GL renderer wrote, and
- * trace shadow rays to points on the flashlight's lens. Everything is in the
- * engine's camera view space, the same space the shadow map works in. */
+/* Ray-traced flashlight shadows and reflections. One invocation per screen
+ * pixel: read the receiver's view-space position from the G-buffer the GL
+ * renderer wrote, trace shadow rays to points on the flashlight's lens, and
+ * for a reflective receiver trace the mirror ray and shade what it finds.
+ * Everything is in the engine's camera view space, the space the shadow map
+ * works in. Output: rgb = reflected colour, a = flashlight visibility. */
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 0, binding = 1) uniform sampler2D u_gbuf;
-layout(set = 0, binding = 2, r8) uniform writeonly image2D u_out;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D u_out;
 
 struct Prim
 {
 	vec4 uv01;       /* u0 v0 u1 v1, PSX texel units */
 	vec2 uv2;
 	uint pageClut;   /* GrVertex page (low 16) | clut (high 16) */
-	uint flags;      /* 1 = untextured, 2 = semi-transparent split */
+	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow */
+	uint rgbFog[3];  /* per vertex: r | g << 8 | b << 16 | fog << 24 (fog 0..127) */
+	uint albedo;     /* untextured: surface colour standing in for a texture not in VRAM, 0 = none */
 };
-layout(std430, set = 0, binding = 3) readonly buffer Prims { Prim prims[]; };
+/* The frame's own triangles, then the static world's. */
+layout(std430, set = 0, binding = 3) readonly buffer FramePrims { Prim framePrims[]; };
+layout(std430, set = 0, binding = 5) readonly buffer WorldPrims { Prim worldPrims[]; };
 
 layout(set = 0, binding = 4) uniform usampler2D u_vram;
 
@@ -34,20 +40,31 @@ layout(push_constant) uniform Params
 	float bias;       /* absolute, view units */
 	float biasRel;    /* fraction of the distance to the light */
 	float lightNear;  /* rays stop this far short of the light */
+	float innerCos;
+	vec4  flColor;    /* rgb, w = style: 0 modern, 1 classic */
+	vec4  fogColor;   /* rgb, w = fog strength */
+	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on. y: reflection reach. z: world vertex colour, rgb8 */
 } pc;
 
-/* The PSX texel a caster shows at this point decides whether it blocks light:
- * VRAM word 0 is a hole on every prim, and on a semi-transparent prim a texel
- * with STP set is blended, not solid. Same rule as the shadow map's depth
- * shader. */
-bool CasterSolid(int primIndex, vec2 bary)
+const uint MASK_FRAME = 1u;
+const uint MASK_WORLD = 2u;
+
+Prim GetPrim(uint mask, int index)
 {
-	Prim p = prims[primIndex];
-	bool semi = (p.flags & 2u) != 0u;
+	if (mask == MASK_WORLD)
+		return worldPrims[index];
+	return framePrims[index];
+}
 
-	if ((p.flags & 1u) != 0u)
-		return !semi;
+uint VramWord(ivec2 p)
+{
+	return texelFetch(u_vram, p & ivec2(1023, 511), 0).r;
+}
 
+/* The VRAM word a prim shows at a point, through its page format and CLUT.
+ * 0 is a hole on every prim. */
+uint PrimTexel(Prim p, vec2 bary)
+{
 	vec2 uv = p.uv01.xy * (1.0 - bary.x - bary.y) + p.uv01.zw * bary.x + p.uv2 * bary.y;
 	ivec2 t = ivec2(floor(uv));
 
@@ -57,24 +74,31 @@ bool CasterSolid(int primIndex, vec2 bary)
 	ivec2 clutOrg = ivec2(int(clut & 63u) * 16, int((clut >> 6) & 511u));
 	uint fmt = (page >> 5) & 3u;
 
-	uint word;
 	if (fmt == 0u)
 	{
-		uint w = texelFetch(u_vram, (pageOrg + ivec2(t.x >> 2, t.y)) & ivec2(1023, 511), 0).r;
-		uint idx = (w >> uint((t.x & 3) * 4)) & 15u;
-		word = texelFetch(u_vram, (clutOrg + ivec2(int(idx), 0)) & ivec2(1023, 511), 0).r;
+		uint w = VramWord(pageOrg + ivec2(t.x >> 2, t.y));
+		return VramWord(clutOrg + ivec2(int((w >> uint((t.x & 3) * 4)) & 15u), 0));
 	}
-	else if (fmt == 1u)
+	if (fmt == 1u)
 	{
-		uint w = texelFetch(u_vram, (pageOrg + ivec2(t.x >> 1, t.y)) & ivec2(1023, 511), 0).r;
-		uint idx = (w >> uint((t.x & 1) * 8)) & 255u;
-		word = texelFetch(u_vram, (clutOrg + ivec2(int(idx), 0)) & ivec2(1023, 511), 0).r;
+		uint w = VramWord(pageOrg + ivec2(t.x >> 1, t.y));
+		return VramWord(clutOrg + ivec2(int((w >> uint((t.x & 1) * 8)) & 255u), 0));
 	}
-	else
-	{
-		word = texelFetch(u_vram, (pageOrg + t) & ivec2(1023, 511), 0).r;
-	}
+	return VramWord(pageOrg + t);
+}
 
+/* Whether a caster blocks light at a point: a hole never does, and on a
+ * semi-transparent prim a texel with STP set is blended, not solid. Same rule
+ * as the shadow map's depth shader. */
+bool CasterSolid(Prim p, vec2 bary)
+{
+	bool semi = (p.flags & 2u) != 0u;
+
+	if ((p.flags & 4u) != 0u)
+		return false;
+	if ((p.flags & 1u) != 0u)
+		return !semi;
+	uint word = PrimTexel(p, bary);
 	if (word == 0u)
 		return false;
 	if (semi && (word & 0x8000u) != 0u)
@@ -85,12 +109,12 @@ bool CasterSolid(int primIndex, vec2 bary)
 float Visible(vec3 origin, vec3 dir, float tmin, float tmax)
 {
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, origin, tmin, dir, tmax);
+	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FRAME, origin, tmin, dir, tmax);
 	while (rayQueryProceedEXT(rq))
 	{
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
 		{
-			if (CasterSolid(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false),
+			if (CasterSolid(framePrims[rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)],
 			                rayQueryGetIntersectionBarycentricsEXT(rq, false)))
 				rayQueryConfirmIntersectionEXT(rq);
 		}
@@ -103,6 +127,148 @@ float InterleavedGradientNoise(vec2 p)
 	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+/* Flashlight on a point, the lit shaders' formulas without the surface term. */
+float FlashlightAt(vec3 P)
+{
+	vec3 L = pc.conePos.xyz - P;
+	float d = length(L);
+	L /= max(d, 1e-4);
+	float cone = smoothstep(pc.conePos.w, pc.innerCos, dot(-L, pc.coneDir.xyz));
+	float atten;
+
+	if (pc.flColor.w > 0.5)
+	{
+		cone = cone * (2.0 - cone);
+		float attenD = d * 2.0;
+		float invD = 1.0 / max(attenD, 1.0);
+		atten = max(0.0, 134217728.0 * invD * invD - 16.0);
+		atten += min(48.0, 32768.0 * invD);
+		atten = clamp(atten / 255.0, 0.0, 1.0);
+		atten *= 1.0 - smoothstep(pc.coneDir.w * 0.9, pc.coneDir.w, attenD);
+	}
+	else
+	{
+		atten = clamp(1.0 - d / pc.coneDir.w, 0.0, 1.0) * 0.6;
+	}
+	return cone * atten;
+}
+
+struct Hit
+{
+	float t;
+	uint  mask;
+	int   prim;
+	vec2  bary;
+};
+
+/* Nearest solid surface along a ray among the instances of one mask. */
+Hit Nearest(uint mask, vec3 origin, vec3 dir, float tmin, float tmax)
+{
+	Hit h;
+	rayQueryEXT rq;
+
+	h.t = -1.0;
+	h.mask = mask;
+	h.prim = 0;
+	h.bary = vec2(0.0);
+	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, mask, origin, tmin, dir, tmax);
+	while (rayQueryProceedEXT(rq))
+	{
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+		{
+			Prim p = GetPrim(mask, rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+			/* What a mirror shows is what is drawn: a blended prim counts
+			 * wherever it has a texel at all. */
+			if ((p.flags & 1u) != 0u || PrimTexel(p, rayQueryGetIntersectionBarycentricsEXT(rq, false)) != 0u)
+				rayQueryConfirmIntersectionEXT(rq);
+		}
+	}
+	if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+	{
+		h.t = rayQueryGetIntersectionTEXT(rq, true);
+		h.prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+		h.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+	}
+	return h;
+}
+
+vec3 ShadeHit(Hit h, vec3 P)
+{
+	Prim p = GetPrim(h.mask, h.prim);
+	float b0 = 1.0 - h.bary.x - h.bary.y;
+	vec4 c0 = unpackUnorm4x8(p.rgbFog[0]);
+	vec4 c1 = unpackUnorm4x8(p.rgbFog[1]);
+	vec4 c2 = unpackUnorm4x8(p.rgbFog[2]);
+	vec4 vc = c0 * b0 + c1 * h.bary.x + c2 * h.bary.y;
+	/* The static world has no colours of its own: it takes the light level of
+	 * the surfaces on screen, and no fog but the fade at the ray's reach. */
+	if (h.mask == MASK_WORLD)
+		vc = vec4(unpackUnorm4x8(uint(pc.flags.z)).rgb, 0.0);
+	vec3 albedo = vec3(1.0);
+	vec3 col;
+
+	if ((p.flags & 1u) == 0u)
+	{
+		uint w = PrimTexel(p, h.bary);
+		albedo = vec3(float(w & 31u), float((w >> 5) & 31u), float((w >> 10) & 31u)) / 31.0;
+		/* PSX texture modulation: vertex colour 128 leaves the texel as is. */
+		col = min(albedo * vc.rgb * 2.0, vec3(1.0));
+	}
+	else if (p.albedo != 0u)
+	{
+		albedo = unpackUnorm4x8(p.albedo).rgb;
+		col = min(albedo * vc.rgb * 2.0, vec3(1.0));
+	}
+	else
+	{
+		col = vc.rgb;
+		albedo = col;
+	}
+
+	if ((pc.flags.x & 4) != 0)
+	{
+		float lit = FlashlightAt(P);
+		col *= (pc.flColor.w > 0.5) ? 0.49 : 0.15;
+		if (lit > 0.0)
+		{
+			if ((pc.flags.x & 1) != 0)
+			{
+				vec3 d = pc.lightPos.xyz - P;
+				float l = length(d);
+				float tmin = pc.bias + l * pc.biasRel;
+				lit *= Visible(P, d / l, tmin, max(l - pc.lightNear, tmin));
+			}
+			col += albedo * pc.flColor.rgb * lit;
+		}
+	}
+
+	float fog = clamp(vc.a * (255.0 / 127.0) * pc.fogColor.w, 0.0, 1.0);
+	fog = max(fog, smoothstep(0.75, 1.0, h.t / float(pc.flags.y)));
+	return mix(col, pc.fogColor.rgb, fog);
+}
+
+/* The surface normal at a pixel from its neighbours' positions, taking on each
+ * axis the neighbour nearer in depth so an edge does not bend it. */
+bool PixelNormal(ivec2 px, vec3 P, out vec3 N)
+{
+	vec4 l = texelFetch(u_gbuf, max(px - ivec2(1, 0), ivec2(0)), 0);
+	vec4 r = texelFetch(u_gbuf, min(px + ivec2(1, 0), pc.size - 1), 0);
+	vec4 d = texelFetch(u_gbuf, max(px - ivec2(0, 1), ivec2(0)), 0);
+	vec4 u = texelFetch(u_gbuf, min(px + ivec2(0, 1), pc.size - 1), 0);
+	vec3 dx, dy;
+
+	if (l.a < 0.5 && r.a < 0.5) return false;
+	if (d.a < 0.5 && u.a < 0.5) return false;
+	dx = (r.a >= 0.5 && (l.a < 0.5 || abs(r.z - P.z) <= abs(l.z - P.z))) ? r.xyz - P : P - l.xyz;
+	dy = (u.a >= 0.5 && (d.a < 0.5 || abs(u.z - P.z) <= abs(d.z - P.z))) ? u.xyz - P : P - d.xyz;
+	N = cross(dx, dy);
+	float len = length(N);
+	if (len < 1e-9) return false;
+	N /= len;
+	if (dot(N, P) > 0.0) N = -N;
+	return true;
+}
+
 void main()
 {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -111,42 +277,65 @@ void main()
 
 	vec4 g = texelFetch(u_gbuf, px, 0);
 	float vis = 1.0;
+	vec3 refl = vec3(0.0);
 
 	if (g.a > 0.5 && g.z > 0.0)
 	{
 		vec3 P = g.xyz;
-		vec3 toLight = pc.lightPos.xyz - P;
-		float dist = length(toLight);
-		vec3 fromCone = P - pc.conePos.xyz;
-		float coneDist = length(fromCone);
 
-		/* Outside the beam nothing is lit, so nothing can be shadowed. The
-		 * margin keeps the denoiser's footprint inside traced pixels. */
-		if (dist > 1.0 && coneDist > 1e-3 && coneDist < pc.coneDir.w &&
-		    dot(fromCone / coneDist, pc.coneDir.xyz) > pc.conePos.w - 0.06)
+		if ((pc.flags.x & 1) != 0)
 		{
-			vec3 L = toLight / dist;
-			vec3 up = (abs(L.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-			vec3 T = normalize(cross(up, L));
-			vec3 B = cross(L, T);
-			float rot = InterleavedGradientNoise(vec2(px) + 5.588238 * float(pc.frame & 63u)) * 6.2831853;
-			float tmin = pc.bias + dist * pc.biasRel;
-			int spp = max(pc.spp, 1);
+			vec3 toLight = pc.lightPos.xyz - P;
+			float dist = length(toLight);
+			vec3 fromCone = P - pc.conePos.xyz;
+			float coneDist = length(fromCone);
 
-			vis = 0.0;
-			for (int i = 0; i < spp; i++)
+			/* Outside the beam nothing is lit, so nothing can be shadowed. The
+			 * margin keeps the denoiser's footprint inside traced pixels. */
+			if (dist > 1.0 && coneDist > 1e-3 && coneDist < pc.coneDir.w &&
+			    dot(fromCone / coneDist, pc.coneDir.xyz) > pc.conePos.w - 0.06)
 			{
-				/* Vogel disk over the lens, rotated per pixel. */
-				float r = sqrt((float(i) + 0.5) / float(spp)) * pc.lightPos.w;
-				float a = float(i) * 2.3999632 + rot;
-				vec3 target = pc.lightPos.xyz + (T * cos(a) + B * sin(a)) * r;
-				vec3 d = target - P;
-				float l = length(d);
-				vis += Visible(P, d / l, tmin, max(l - pc.lightNear, tmin));
+				vec3 L = toLight / dist;
+				vec3 up = (abs(L.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+				vec3 T = normalize(cross(up, L));
+				vec3 B = cross(L, T);
+				float rot = InterleavedGradientNoise(vec2(px) + 5.588238 * float(pc.frame & 63u)) * 6.2831853;
+				float tmin = pc.bias + dist * pc.biasRel;
+				int spp = max(pc.spp, 1);
+
+				vis = 0.0;
+				for (int i = 0; i < spp; i++)
+				{
+					/* Vogel disk over the lens, rotated per pixel. */
+					float r = sqrt((float(i) + 0.5) / float(spp)) * pc.lightPos.w;
+					float a = float(i) * 2.3999632 + rot;
+					vec3 target = pc.lightPos.xyz + (T * cos(a) + B * sin(a)) * r;
+					vec3 d = target - P;
+					float l = length(d);
+					vis += Visible(P, d / l, tmin, max(l - pc.lightNear, tmin));
+				}
+				vis /= float(spp);
 			}
-			vis /= float(spp);
+		}
+
+		vec3 N;
+		if ((pc.flags.x & 2) != 0 && g.a > 1.004 && PixelNormal(px, P, N))
+		{
+			vec3 V = normalize(P);
+			vec3 R = reflect(V, N);
+			float tmin = pc.bias + length(P) * pc.biasRel;
+			float reach = float(pc.flags.y);
+			/* The frame's triangles carry the colours the game lit them with;
+			 * the static world fills in what the camera does not see. Where
+			 * both have the surface, the frame's copy is the one shown. */
+			Hit hf = Nearest(MASK_FRAME, P, R, tmin, reach);
+			Hit hw = Nearest(MASK_WORLD, P, R, tmin, reach);
+			Hit h = hf;
+			if (hw.t >= 0.0 && (hf.t < 0.0 || hw.t < hf.t - (2.0 + hw.t * 0.01)))
+				h = hw;
+			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
 		}
 	}
 
-	imageStore(u_out, px, vec4(vis));
+	imageStore(u_out, px, vec4(refl, vis));
 }

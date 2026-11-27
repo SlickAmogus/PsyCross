@@ -392,8 +392,9 @@ extern void			GR_ShadowPassEnd(void);
  * then GR_RtPassBegin(), draw the opaque on-screen splits as usual, and
  * GR_RtPassEnd() traces. A failed Begin means nothing was changed. */
 extern int			GR_RtShadowsActive(void);
+extern int			GR_RtReflectionsActive(void);
 extern int			GR_RtPassBegin(void);
-extern void			GR_RtPassEnd(void);
+extern void			GR_RtPassEnd(int shadows, int reflections);
 
 extern void			GR_PushDebugLabel(const char* label);
 extern void			GR_PopDebugLabel();

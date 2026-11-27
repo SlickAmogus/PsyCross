@@ -31,10 +31,31 @@ typedef struct PsyXRtParams
 	float bias;
 	float biasRel;
 	float lightNear;     /* casters nearer the light than this are ignored, like the shadow map's near plane */
+	int   shadows;       /* trace the flashlight's shadow rays */
+	int   reflections;   /* trace mirror rays from tagged receivers */
+	int   flashlightOn;  /* what a mirror shows is lit by the flashlight */
+	int   classicStyle;
+	float innerCos;
+	float flColor[3];
+	float fogColor[3];
+	float fogStrength;
+	float reflectReach;  /* how far a mirror ray looks, view units */
 } PsyXRtParams;
+
+/* One triangle of the static world, beside its three positions. Colours are
+ * r | g << 8 | b << 16 | fog << 24 per vertex, fog 0..127. */
+typedef struct PsyXRtWorldPrim
+{
+	float    uv[6];
+	unsigned pageClut;
+	unsigned flags;
+	unsigned rgbFog[3];
+	unsigned albedo;     /* untextured prims: surface colour r | g << 8 | b << 16, 0 = none */
+} PsyXRtWorldPrim;
 
 #define PSYX_RT_PRIM_UNTEXTURED 1u
 #define PSYX_RT_PRIM_SEMI       2u
+#define PSYX_RT_PRIM_NOSHADOW   4u   /* shown in mirrors, casts nothing */
 
 /* The GL context must be current. Returns 1 when ray tracing is usable. Safe to
  * call again after a failure: it fails fast with the same reason. */
@@ -50,10 +71,23 @@ unsigned    PsyX_RT_MaskTexture(void);
 void        PsyX_RT_BeginCasters(void);
 int         PsyX_RT_CasterCount(void);
 void        PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
-                              const float* uv6, unsigned pageClut, unsigned flags);
+                              const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3,
+                              unsigned albedo);
+
+/* The static world: every triangle of the loaded map cells in world space
+ * (9 floats each), handed over when the set changes, and the transform that
+ * takes it to this frame's view space (3x4, row major). Mirror rays see it;
+ * shadow rays do not. A count of 0 removes it. */
+int         PsyX_RT_SetWorld(const float* positions, const PsyXRtWorldPrim* prims, int count);
+void        PsyX_RT_SetWorldToView(const float* m12);
+int         PsyX_RT_WorldTriangles(void);
+/* The static world carries no lighting of its own; a mirror shows it at this
+ * vertex colour (0..1, 0.5 = the texture as authored), which the renderer
+ * takes from the surfaces the frame did draw. */
+void        PsyX_RT_SetWorldAmbient(const float* rgb);
 
 /* Traces the frame's casters against the G-buffer GL has finished drawing and
- * leaves the filtered result in the mask texture. vram is the 1024x512 PSX
+ * leaves the result in the mask texture (rgb reflected colour, a visibility). vram is the 1024x512 PSX
  * VRAM the casters' cut-out texels are read from. Returns 0 on failure, after
  * which ray tracing reports itself unavailable. */
 int         PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram);

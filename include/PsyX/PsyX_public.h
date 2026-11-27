@@ -113,6 +113,48 @@ extern int							g_PsyX_UseRtShadows;
 extern int							g_PsyX_RtShadowSamples;
 extern float						g_PsyX_RtShadowSoftness;
 extern const char*					GR_RtShadowStatus(void);
+/* Ray-traced reflections on the surfaces PsyX_SetReflectiveTextures names.
+ * Same requirements as the shadows; independent of them and of the flashlight. */
+extern int							g_PsyX_UseRtReflections;
+
+/* A world texture that reflects, as the prims that use it carry it. A map
+ * texture slot is the clut word's X bits and the first of its 16 palette rows
+ * (see the clut encoding in Material_FsImageApply). A texture at a fixed place
+ * in VRAM (byPage) is its texture page and the texel rectangle inside it. */
+typedef struct PsyXReflectiveTexture
+{
+	unsigned short	clutX6;
+	unsigned short	clutRow0;
+	float			strength;	/* 0..1 */
+	unsigned char	byPage;
+	unsigned char	page5;		/* tpage X/Y, GrVertex page bits 0-4 */
+	unsigned char	uvLo[2], uvHi[2];
+} PsyXReflectiveTexture;
+extern void							PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, int count);
+/* The tracer reads texels from PSX VRAM. A triangle drawn from a replacement
+ * texture has none there, so the game may say what colour stands for it
+ * (r | g << 8 | b << 16, 0 = unknown), by the prim's clut word. */
+extern unsigned						(*g_PsyX_RtAlbedoForClut)(int clutWord);
+
+/* What is under a point of the 3D view: the front-most world triangle of the
+ * next world batch drawn. Request with prim coordinates as GrVertex carries
+ * them (draw offset included); take the answer a frame later. */
+typedef struct PsyXPickResult
+{
+	int				hit;
+	int				page;		/* GrVertex page: tpage X/Y bits 0-4, format bits 5-6, bit 7 untextured */
+	int				clut;		/* prim clut word */
+	int				blend;		/* BlendMode of the split */
+	int				replaced;	/* drawn from a replacement (hi-res / pool) texture */
+	unsigned char	u[3], v[3];
+	unsigned char	uvLo[2], uvHi[2];
+	unsigned char	rgb[3];
+	int				hasView;
+	float			view[3];	/* view-space point under the cursor */
+	float			reflect;	/* reflectivity the triangle was tagged with */
+} PsyXPickResult;
+extern void							PsyX_PickRequest(float primX, float primY);
+extern int							PsyX_PickTake(PsyXPickResult* out);
 /* Normal-offset amount (fraction of distance-to-light) that pushes the receiver
  * off its surface toward the light before the shadow lookup — kills grazing-angle
  * self-shadow acne on flat surfaces. Tunable via `shadownormal`. */

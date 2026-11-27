@@ -101,7 +101,12 @@ struct RtPrim
 	float    uv[6];
 	uint32_t pageClut;
 	uint32_t flags;
+	uint32_t rgbFog[3];
+	uint32_t albedo;
 };
+
+/* The static world is the loaded map cells, far more than a frame draws. */
+#define RT_MAX_WORLD_TRIS (1 << 18)
 
 struct RtBuffer
 {
@@ -133,6 +138,10 @@ struct RtTracePush
 	float    bias;
 	float    biasRel;
 	float    lightNear;
+	float    innerCos;
+	float    flColor[4];
+	float    fogColor[4];
+	int32_t  flags[4];
 };
 
 struct RtBlurPush
@@ -168,6 +177,17 @@ static struct
 	RtBuffer         blasStore, blasScratch, tlasStore, tlasScratch;
 	VkAccelerationStructureKHR blas, tlas;
 	int              numTris;
+
+	/* Static world: its own triangles in world space, rebuilt only when the
+	 * game hands over a new set, placed each frame by the world-to-view
+	 * transform. Allocated on first use. */
+	RtBuffer         worldVerts, worldPrims, worldStore, worldScratch;
+	VkAccelerationStructureKHR worldBlas;
+	VkDeviceAddress  blasAddress, worldBlasAddress;
+	int              worldTris;
+	int              worldDirty;
+	float            worldToView[12];
+	float            worldAmbient[3];
 
 	RtImage          gbuf, mask, raw, tmp, vram;
 	int              privateLayoutsSet;
@@ -597,34 +617,61 @@ static int RtCreateSharedSemaphore(VkSemaphore* sem, GLuint* glSem)
 	return glGetError() == GL_NO_ERROR;
 }
 
-static int RtCreateAccelerationStructures(void)
+static void RtTriangleGeometry(VkAccelerationStructureGeometryKHR* geom, VkDeviceAddress verts, uint32_t tris)
 {
-	VkAccelerationStructureGeometryKHR geom = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
+	memset(geom, 0, sizeof(*geom));
+	geom->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+	geom->geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+	geom->geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+	geom->geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+	geom->geometry.triangles.vertexData.deviceAddress = verts;
+	geom->geometry.triangles.vertexStride = 12;
+	geom->geometry.triangles.maxVertex = tris * 3 - 1;
+	geom->geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+}
+
+static const VkBufferUsageFlags s_rtStoreUsage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+static const VkBufferUsageFlags s_rtScratchUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+
+static int RtCreateBottomLevel(uint32_t maxTris, VkBuildAccelerationStructureFlagsKHR flags,
+                               RtBuffer* store, RtBuffer* scratch,
+                               VkAccelerationStructureKHR* as, VkDeviceAddress* address)
+{
+	VkAccelerationStructureGeometryKHR geom;
 	VkAccelerationStructureBuildGeometryInfoKHR info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
 	VkAccelerationStructureBuildSizesInfoKHR sizes = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
 	VkAccelerationStructureCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
-	uint32_t maxPrims = RT_MAX_TRIS;
-	const VkBufferUsageFlags storeUsage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-	const VkBufferUsageFlags scratchUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	VkAccelerationStructureDeviceAddressInfoKHR ai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR };
 
-	geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-	geom.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-	geom.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-	geom.geometry.triangles.vertexStride = 12;
-	geom.geometry.triangles.maxVertex = RT_MAX_TRIS * 3 - 1;
-	geom.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+	RtTriangleGeometry(&geom, 0, maxTris);
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+	info.flags = flags;
 	info.geometryCount = 1;
 	info.pGeometries = &geom;
-	vkGetAccelerationStructureBuildSizesKHR(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &maxPrims, &sizes);
-	if (!RtCreateBuffer(&rt.blasStore, sizes.accelerationStructureSize, storeUsage, 0) ||
-	    !RtCreateBuffer(&rt.blasScratch, sizes.buildScratchSize + rt.scratchAlign, scratchUsage, 0))
+	vkGetAccelerationStructureBuildSizesKHR(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &maxTris, &sizes);
+	if (!RtCreateBuffer(store, sizes.accelerationStructureSize, s_rtStoreUsage, 0) ||
+	    !RtCreateBuffer(scratch, sizes.buildScratchSize + rt.scratchAlign, s_rtScratchUsage, 0))
 		return 0;
-	ci.buffer = rt.blasStore.buffer;
+	ci.buffer = store->buffer;
 	ci.size = sizes.accelerationStructureSize;
 	ci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-	if (vkCreateAccelerationStructureKHR(rt.device, &ci, NULL, &rt.blas) != VK_SUCCESS)
+	if (vkCreateAccelerationStructureKHR(rt.device, &ci, NULL, as) != VK_SUCCESS)
+		return 0;
+	ai.accelerationStructure = *as;
+	*address = vkGetAccelerationStructureDeviceAddressKHR(rt.device, &ai);
+	return 1;
+}
+
+static int RtCreateAccelerationStructures(void)
+{
+	VkAccelerationStructureGeometryKHR geom;
+	VkAccelerationStructureBuildGeometryInfoKHR info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+	VkAccelerationStructureBuildSizesInfoKHR sizes = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+	VkAccelerationStructureCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
+	uint32_t maxInstances = 2;
+
+	if (!RtCreateBottomLevel(RT_MAX_TRIS, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
+	                         &rt.blasStore, &rt.blasScratch, &rt.blas, &rt.blasAddress))
 		return 0;
 
 	memset(&geom, 0, sizeof(geom));
@@ -632,32 +679,17 @@ static int RtCreateAccelerationStructures(void)
 	geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
 	geom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-	maxPrims = 1;
-	vkGetAccelerationStructureBuildSizesKHR(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &maxPrims, &sizes);
-	if (!RtCreateBuffer(&rt.tlasStore, sizes.accelerationStructureSize, storeUsage, 0) ||
-	    !RtCreateBuffer(&rt.tlasScratch, sizes.buildScratchSize + rt.scratchAlign, scratchUsage, 0))
+	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+	info.geometryCount = 1;
+	info.pGeometries = &geom;
+	vkGetAccelerationStructureBuildSizesKHR(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &maxInstances, &sizes);
+	if (!RtCreateBuffer(&rt.tlasStore, sizes.accelerationStructureSize, s_rtStoreUsage, 0) ||
+	    !RtCreateBuffer(&rt.tlasScratch, sizes.buildScratchSize + rt.scratchAlign, s_rtScratchUsage, 0))
 		return 0;
 	ci.buffer = rt.tlasStore.buffer;
 	ci.size = sizes.accelerationStructureSize;
 	ci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-	if (vkCreateAccelerationStructureKHR(rt.device, &ci, NULL, &rt.tlas) != VK_SUCCESS)
-		return 0;
-
-	{
-		VkAccelerationStructureDeviceAddressInfoKHR ai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR };
-		VkAccelerationStructureInstanceKHR inst;
-
-		ai.accelerationStructure = rt.blas;
-		memset(&inst, 0, sizeof(inst));
-		inst.transform.matrix[0][0] = 1.0f;
-		inst.transform.matrix[1][1] = 1.0f;
-		inst.transform.matrix[2][2] = 1.0f;
-		inst.mask = 0xFF;
-		inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-		inst.accelerationStructureReference = vkGetAccelerationStructureDeviceAddressKHR(rt.device, &ai);
-		memcpy(rt.instances.mapped, &inst, sizeof(inst));
-	}
-	return 1;
+	return vkCreateAccelerationStructureKHR(rt.device, &ci, NULL, &rt.tlas) == VK_SUCCESS;
 }
 
 static int RtCreatePipeline(const uint32_t* code, size_t bytes, VkPipelineLayout layout, VkPipeline* out)
@@ -689,6 +721,7 @@ static int RtCreatePipelines(void)
 		{ 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 	};
 	const VkDescriptorSetLayoutBinding blurBindings[] = {
 		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
@@ -699,7 +732,7 @@ static int RtCreatePipelines(void)
 		{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },
 		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     6 },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              3 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1 },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             2 },
 	};
 	VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -716,7 +749,7 @@ static int RtCreatePipelines(void)
 	if (vkCreateSampler(rt.device, &si, NULL, &rt.sampler) != VK_SUCCESS)
 		return 0;
 
-	li.bindingCount = 5;
+	li.bindingCount = 6;
 	li.pBindings = traceBindings;
 	if (vkCreateDescriptorSetLayout(rt.device, &li, NULL, &rt.traceLayout) != VK_SUCCESS)
 		return 0;
@@ -777,9 +810,9 @@ static void RtWriteImage(VkWriteDescriptorSet* w, VkDescriptorImageInfo* info, V
 
 static void RtUpdateDescriptors(void)
 {
-	VkWriteDescriptorSet w[11];
+	VkWriteDescriptorSet w[12];
 	VkDescriptorImageInfo ii[9];
-	VkDescriptorBufferInfo bi;
+	VkDescriptorBufferInfo bi, bw;
 	VkWriteDescriptorSetAccelerationStructureKHR as = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
 	const VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	const VkDescriptorType storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -820,7 +853,19 @@ static void RtUpdateDescriptors(void)
 	RtWriteImage(&w[9], &ii[7], rt.blurSetV, 1, sampled, rt.tmp.view, gen);
 	RtWriteImage(&w[10], &ii[8], rt.blurSetV, 2, storage, rt.mask.view, gen);
 
-	vkUpdateDescriptorSets(rt.device, 11, w, 0, NULL);
+	/* Until a world is handed over the binding still has to name a buffer. */
+	memset(&w[11], 0, sizeof(w[11]));
+	bw.buffer = rt.worldPrims.buffer ? rt.worldPrims.buffer : rt.prims.buffer;
+	bw.offset = 0;
+	bw.range = VK_WHOLE_SIZE;
+	w[11].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	w[11].dstSet = rt.traceSet;
+	w[11].dstBinding = 5;
+	w[11].descriptorCount = 1;
+	w[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	w[11].pBufferInfo = &bw;
+
+	vkUpdateDescriptorSets(rt.device, 12, w, 0, NULL);
 }
 
 int PsyX_RT_Init(void* (*glGetProc)(const char* name))
@@ -854,7 +899,7 @@ int PsyX_RT_Init(void* (*glGetProc)(const char* name))
 	if (!RtCreateBuffer(&rt.verts, (VkDeviceSize)RT_MAX_TRIS * 36, asInput, 1) ||
 	    !RtCreateBuffer(&rt.prims, (VkDeviceSize)RT_MAX_TRIS * sizeof(RtPrim), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) ||
 	    !RtCreateBuffer(&rt.vramStaging, VRAM_WIDTH * VRAM_HEIGHT * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1) ||
-	    !RtCreateBuffer(&rt.instances, sizeof(VkAccelerationStructureInstanceKHR), asInput, 1))
+	    !RtCreateBuffer(&rt.instances, sizeof(VkAccelerationStructureInstanceKHR) * 2, asInput, 1))
 		return RtFail("out of memory for the scene buffers");
 
 	if (!RtCreateAccelerationStructures())
@@ -901,9 +946,9 @@ int PsyX_RT_SetSize(int width, int height)
 	rt.width = rt.height = 0;
 
 	if (!RtCreateImage(&rt.gbuf, width, height, VK_FORMAT_R32G32B32A32_SFLOAT, sharedUsage, 1, GL_RGBA32F) ||
-	    !RtCreateImage(&rt.mask, width, height, VK_FORMAT_R8_UNORM, sharedUsage, 1, GL_R8) ||
-	    !RtCreateImage(&rt.raw, width, height, VK_FORMAT_R8_UNORM, privateUsage, 0, 0) ||
-	    !RtCreateImage(&rt.tmp, width, height, VK_FORMAT_R8_UNORM, privateUsage, 0, 0))
+	    !RtCreateImage(&rt.mask, width, height, VK_FORMAT_R8G8B8A8_UNORM, sharedUsage, 1, GL_RGBA8) ||
+	    !RtCreateImage(&rt.raw, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0) ||
+	    !RtCreateImage(&rt.tmp, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0))
 		return RtFail("the %dx%d shared targets could not be created", width, height);
 
 	rt.width = width;
@@ -931,7 +976,8 @@ int PsyX_RT_CasterCount(void)
 }
 
 void PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
-                       const float* uv6, unsigned pageClut, unsigned flags)
+                       const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3,
+                       unsigned albedo)
 {
 	float* v;
 	RtPrim* p;
@@ -946,7 +992,66 @@ void PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
 	memcpy(p->uv, uv6, sizeof(p->uv));
 	p->pageClut = pageClut;
 	p->flags = flags;
+	memcpy(p->rgbFog, rgbFog3, sizeof(p->rgbFog));
+	p->albedo = albedo;
 	rt.numTris++;
+}
+
+int PsyX_RT_SetWorld(const float* positions, const PsyXRtWorldPrim* prims, int count)
+{
+	if (rt.state != 1)
+		return 0;
+	if (count > RT_MAX_WORLD_TRIS)
+		count = RT_MAX_WORLD_TRIS;
+	if (!RtWaitIdle())
+		return 0;
+
+	if (count > 0 && rt.worldBlas == VK_NULL_HANDLE)
+	{
+		const VkBufferUsageFlags asInput = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+
+		if (!RtCreateBuffer(&rt.worldVerts, (VkDeviceSize)RT_MAX_WORLD_TRIS * 36, asInput, 1) ||
+		    !RtCreateBuffer(&rt.worldPrims, (VkDeviceSize)RT_MAX_WORLD_TRIS * sizeof(RtPrim), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) ||
+		    !RtCreateBottomLevel(RT_MAX_WORLD_TRIS, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+		                         &rt.worldStore, &rt.worldScratch, &rt.worldBlas, &rt.worldBlasAddress))
+			return RtFail("out of GPU memory for the static world");
+		if (rt.width > 0)
+			RtUpdateDescriptors();
+		eprintf("[RT] static world: room for %d triangles\n", (int)RT_MAX_WORLD_TRIS);
+	}
+
+	if (count > 0)
+	{
+		RtPrim* dst = (RtPrim*)rt.worldPrims.mapped;
+
+		memcpy(rt.worldVerts.mapped, positions, (size_t)count * 36);
+		for (int i = 0; i < count; i++)
+		{
+			memcpy(dst[i].uv, prims[i].uv, sizeof(dst[i].uv));
+			dst[i].pageClut = prims[i].pageClut;
+			dst[i].flags = prims[i].flags;
+			memcpy(dst[i].rgbFog, prims[i].rgbFog, sizeof(dst[i].rgbFog));
+			dst[i].albedo = prims[i].albedo;
+		}
+	}
+	rt.worldTris = count;
+	rt.worldDirty = 1;
+	return 1;
+}
+
+void PsyX_RT_SetWorldToView(const float* m12)
+{
+	memcpy(rt.worldToView, m12, sizeof(rt.worldToView));
+}
+
+int PsyX_RT_WorldTriangles(void)
+{
+	return rt.worldTris;
+}
+
+void PsyX_RT_SetWorldAmbient(const float* rgb)
+{
+	memcpy(rt.worldAmbient, rgb, sizeof(rt.worldAmbient));
 }
 
 static void RtImageBarrier(VkImage image, VkImageLayout from, VkImageLayout to,
@@ -985,19 +1090,15 @@ static VkDeviceAddress RtAlignUp(VkDeviceAddress a, uint32_t align)
 
 static void RtRecordBuild(void)
 {
-	VkAccelerationStructureGeometryKHR geom = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
+	VkAccelerationStructureGeometryKHR geom;
 	VkAccelerationStructureBuildGeometryInfoKHR info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
 	VkAccelerationStructureBuildRangeInfoKHR range = { 0 };
 	const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
 	const VkPipelineStageFlags asStage = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	VkAccelerationStructureInstanceKHR inst[2];
+	const int world = (rt.worldTris > 0 && rt.worldBlas != VK_NULL_HANDLE);
 
-	geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-	geom.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-	geom.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-	geom.geometry.triangles.vertexData.deviceAddress = rt.verts.address;
-	geom.geometry.triangles.vertexStride = 12;
-	geom.geometry.triangles.maxVertex = (uint32_t)rt.numTris * 3 - 1;
-	geom.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+	RtTriangleGeometry(&geom, rt.verts.address, (uint32_t)rt.numTris);
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
 	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
@@ -1008,8 +1109,39 @@ static void RtRecordBuild(void)
 	range.primitiveCount = (uint32_t)rt.numTris;
 	vkCmdBuildAccelerationStructuresKHR(rt.cmd, 1, &info, &ranges);
 
+	if (world && rt.worldDirty)
+	{
+		RtTriangleGeometry(&geom, rt.worldVerts.address, (uint32_t)rt.worldTris);
+		info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+		info.dstAccelerationStructure = rt.worldBlas;
+		info.scratchData.deviceAddress = RtAlignUp(rt.worldScratch.address, rt.scratchAlign);
+		range.primitiveCount = (uint32_t)rt.worldTris;
+		vkCmdBuildAccelerationStructuresKHR(rt.cmd, 1, &info, &ranges);
+		rt.worldDirty = 0;
+	}
+
 	RtMemoryBarrier(VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
 	                asStage, asStage);
+
+	/* Mask 1 = this frame's triangles (view space as drawn), mask 2 = the
+	 * static world, placed by the frame's world-to-view transform. Shadow
+	 * rays use only the first: the world's own copy of a lit surface sits a
+	 * rounding step away from the drawn one and would shadow it. */
+	memset(inst, 0, sizeof(inst));
+	inst[0].transform.matrix[0][0] = 1.0f;
+	inst[0].transform.matrix[1][1] = 1.0f;
+	inst[0].transform.matrix[2][2] = 1.0f;
+	inst[0].mask = 1;
+	inst[0].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+	inst[0].accelerationStructureReference = rt.blasAddress;
+	if (world)
+	{
+		memcpy(inst[1].transform.matrix, rt.worldToView, sizeof(rt.worldToView));
+		inst[1].mask = 2;
+		inst[1].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+		inst[1].accelerationStructureReference = rt.worldBlasAddress;
+	}
+	memcpy(rt.instances.mapped, inst, sizeof(inst));
 
 	memset(&geom, 0, sizeof(geom));
 	geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -1017,9 +1149,10 @@ static void RtRecordBuild(void)
 	geom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
 	geom.geometry.instances.data.deviceAddress = rt.instances.address;
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
 	info.dstAccelerationStructure = rt.tlas;
 	info.scratchData.deviceAddress = RtAlignUp(rt.tlasScratch.address, rt.scratchAlign);
-	range.primitiveCount = 1;
+	range.primitiveCount = world ? 2 : 1;
 	vkCmdBuildAccelerationStructuresKHR(rt.cmd, 1, &info, &ranges);
 
 	RtMemoryBarrier(VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
@@ -1095,6 +1228,22 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	tp.bias = params->bias;
 	tp.biasRel = params->biasRel;
 	tp.lightNear = params->lightNear;
+	tp.innerCos = params->innerCos;
+	memcpy(tp.flColor, params->flColor, 12);
+	tp.flColor[3] = params->classicStyle ? 1.0f : 0.0f;
+	memcpy(tp.fogColor, params->fogColor, 12);
+	tp.fogColor[3] = params->fogStrength;
+	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0);
+	tp.flags[1] = (int32_t)params->reflectReach;
+	{
+		uint32_t packed = 0;
+		for (int i = 0; i < 3; i++)
+		{
+			float c = rt.worldAmbient[i] < 0.0f ? 0.0f : (rt.worldAmbient[i] > 1.0f ? 1.0f : rt.worldAmbient[i]);
+			packed |= (uint32_t)(c * 255.0f + 0.5f) << (i * 8);
+		}
+		tp.flags[2] = (int32_t)packed;
+	}
 	vkCmdBindPipeline(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.tracePipe);
 	vkCmdBindDescriptorSets(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.tracePipeLayout, 0, 1, &rt.traceSet, 0, NULL);
 	vkCmdPushConstants(rt.cmd, rt.tracePipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tp), &tp);
@@ -1183,6 +1332,11 @@ void PsyX_RT_Shutdown(void)
 		if (rt.sampler)  vkDestroySampler(rt.device, rt.sampler, NULL);
 		if (rt.tlas) vkDestroyAccelerationStructureKHR(rt.device, rt.tlas, NULL);
 		if (rt.blas) vkDestroyAccelerationStructureKHR(rt.device, rt.blas, NULL);
+		if (rt.worldBlas) vkDestroyAccelerationStructureKHR(rt.device, rt.worldBlas, NULL);
+		RtDestroyBuffer(&rt.worldVerts);
+		RtDestroyBuffer(&rt.worldPrims);
+		RtDestroyBuffer(&rt.worldStore);
+		RtDestroyBuffer(&rt.worldScratch);
 		RtDestroyBuffer(&rt.verts);
 		RtDestroyBuffer(&rt.prims);
 		RtDestroyBuffer(&rt.vramStaging);
@@ -1215,8 +1369,13 @@ unsigned    PsyX_RT_MaskTexture(void) { return 0; }
 void        PsyX_RT_BeginCasters(void) {}
 int         PsyX_RT_CasterCount(void) { return 0; }
 void        PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
-                              const float* uv6, unsigned pageClut, unsigned flags)
-{ (void)p0; (void)p1; (void)p2; (void)uv6; (void)pageClut; (void)flags; }
+                              const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3,
+                              unsigned albedo)
+{ (void)p0; (void)p1; (void)p2; (void)uv6; (void)pageClut; (void)flags; (void)rgbFog3; (void)albedo; }
+int         PsyX_RT_SetWorld(const float* positions, const PsyXRtWorldPrim* prims, int count) { (void)positions; (void)prims; (void)count; return 0; }
+void        PsyX_RT_SetWorldToView(const float* m12) { (void)m12; }
+int         PsyX_RT_WorldTriangles(void) { return 0; }
+void        PsyX_RT_SetWorldAmbient(const float* rgb) { (void)rgb; }
 int         PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram) { (void)params; (void)vram; return 0; }
 
 #endif
