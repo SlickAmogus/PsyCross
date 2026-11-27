@@ -3173,6 +3173,8 @@ int g_PsxFogToBlack = 0;
 	"					float ptLen = length(ptN);\n"\
 	"					ptN = (ptLen > 1e-9) ? ptN / ptLen : vec3(0.0, 0.0, -1.0);\n"\
 	"					if (dot(ptN, flP) > 0.0) ptN = -ptN;\n"\
+	/* A character lit per pixel carries a smooth normal (v_ppN, pointing inward): the face normal gave each of its few polygons one flat brightness under the flame. */\
+	"					if (v_ppN.w >= 16.0 && dot(v_ppN.xyz, v_ppN.xyz) > 1e-6) ptN = -normalize(v_ppN.xyz);\n"\
 	"					cone = 1.0;\n"\
 	"					ndl = 0.25 + 0.75 * max(dot(ptN, L), 0.0);\n"\
 	"					float ptQ = clamp(d / u_flRange, 0.0, 1.0);\n"\
