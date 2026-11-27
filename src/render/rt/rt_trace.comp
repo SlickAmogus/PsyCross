@@ -127,7 +127,10 @@ bool CasterSolid(Prim p, vec2 bary)
 	return solid && !(semi && blended);
 }
 
-float Visible(vec3 origin, vec3 dir, float tmin, float tmax)
+/* selfSkip: a character receiver passes over character triangles nearer than
+ * this. Its lighting is smooth across its few flat faces; the shadows those
+ * faces cast on each other are not, and showed every polygon. */
+float Visible(vec3 origin, vec3 dir, float tmin, float tmax, float selfSkip)
 {
 	rayQueryEXT rq;
 	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FRAME, origin, tmin, dir, tmax);
@@ -135,8 +138,10 @@ float Visible(vec3 origin, vec3 dir, float tmin, float tmax)
 	{
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
 		{
-			if (CasterSolid(framePrims[rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)],
-			                rayQueryGetIntersectionBarycentricsEXT(rq, false)))
+			Prim cp = framePrims[rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)];
+			if ((cp.flags & 16u) != 0u && rayQueryGetIntersectionTEXT(rq, false) < selfSkip)
+				continue;
+			if (CasterSolid(cp, rayQueryGetIntersectionBarycentricsEXT(rq, false)))
 				rayQueryConfirmIntersectionEXT(rq);
 		}
 	}
@@ -320,7 +325,7 @@ vec3 ShadeHit(Hit h, vec3 P)
 				vec3 d = pc.lightPos.xyz - P;
 				float l = length(d);
 				float tmin = pc.bias + l * pc.biasRel;
-				lit *= Visible(P, d / l, tmin, max(l - pc.lightNear, tmin));
+				lit *= Visible(P, d / l, tmin, max(l - pc.lightNear, tmin), 0.0);
 			}
 			col += albedo * pc.flColor.rgb * lit;
 		}
@@ -396,7 +401,7 @@ void main()
 					vec3 target = pc.lightPos.xyz + (T * cos(a) + B * sin(a)) * r;
 					vec3 d = target - P;
 					float l = length(d);
-					vis += Visible(P, d / l, tmin, max(l - pc.lightNear, tmin));
+					vis += Visible(P, d / l, tmin, max(l - pc.lightNear, tmin), (g.a < 0.9) ? 64.0 : 0.0);
 				}
 				vis /= float(spp);
 			}

@@ -3126,7 +3126,10 @@ int g_PsxFogToBlack = 0;
 	/* u_shadowOn 3 = the ray tracer's receiver pass: the fragment that survived the cutout discard writes its view-space position and nothing else. */\
 	"#ifndef SH_LEAN\n"\
 	"		if (u_shadowOn == 3) {\n"\
-	"			fragColor = (v_shadowViewPos.w > 0.0) ? vec4(v_shadowViewPos.xyz / v_shadowViewPos.w, 1.0 + floor(v_texcoord.w * 0.5) / 127.0) : vec4(0.0);\n"\
+	/* Alpha 0.75 marks a character (per-pixel lighting kind 2) with no reflective tag: the tracer spares it the shadows of its own facets. */\
+	"			float rcvTag = floor(v_texcoord.w * 0.5);\n"\
+	"			float rcvA = (rcvTag < 0.5 && v_ppN.w >= 16.0) ? 0.75 : 1.0 + rcvTag / 127.0;\n"\
+	"			fragColor = (v_shadowViewPos.w > 0.0) ? vec4(v_shadowViewPos.xyz / v_shadowViewPos.w, rcvA) : vec4(0.0);\n"\
 	"			return;\n"\
 	"		}\n"\
 	"#endif\n"\
