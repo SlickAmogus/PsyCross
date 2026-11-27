@@ -387,6 +387,14 @@ extern void			GR_ShadowPassSplit(TextureID texture, TexFormat texFormat, int mix
 				                   int nativeW, int nativeH, int offsetX, int offsetY);
 extern void			GR_ShadowPassEnd(void);
 
+/* Ray-traced flashlight shadows (see g_PsyX_UseRtShadows), used in place of the
+ * shadow map when GR_RtShadowsActive(). Hand the frame's casters to PsyX_RT,
+ * then GR_RtPassBegin(), draw the opaque on-screen splits as usual, and
+ * GR_RtPassEnd() traces. A failed Begin means nothing was changed. */
+extern int			GR_RtShadowsActive(void);
+extern int			GR_RtPassBegin(void);
+extern void			GR_RtPassEnd(void);
+
 extern void			GR_PushDebugLabel(const char* label);
 extern void			GR_PopDebugLabel();
 

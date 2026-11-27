@@ -1,0 +1,152 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+/* Ray-traced flashlight shadows. One invocation per screen pixel: read the
+ * receiver's view-space position from the G-buffer the GL renderer wrote, and
+ * trace shadow rays to points on the flashlight's lens. Everything is in the
+ * engine's camera view space, the same space the shadow map works in. */
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf;
+layout(set = 0, binding = 2, r8) uniform writeonly image2D u_out;
+
+struct Prim
+{
+	vec4 uv01;       /* u0 v0 u1 v1, PSX texel units */
+	vec2 uv2;
+	uint pageClut;   /* GrVertex page (low 16) | clut (high 16) */
+	uint flags;      /* 1 = untextured, 2 = semi-transparent split */
+};
+layout(std430, set = 0, binding = 3) readonly buffer Prims { Prim prims[]; };
+
+layout(set = 0, binding = 4) uniform usampler2D u_vram;
+
+layout(push_constant) uniform Params
+{
+	vec4  lightPos;   /* xyz = shadow light position, w = lens radius */
+	vec4  conePos;    /* xyz = cone apex, w = cos of the outer cone angle */
+	vec4  coneDir;    /* xyz = unit direction, w = range */
+	ivec2 size;
+	int   spp;
+	uint  frame;
+	float bias;       /* absolute, view units */
+	float biasRel;    /* fraction of the distance to the light */
+	float lightNear;  /* rays stop this far short of the light */
+} pc;
+
+/* The PSX texel a caster shows at this point decides whether it blocks light:
+ * VRAM word 0 is a hole on every prim, and on a semi-transparent prim a texel
+ * with STP set is blended, not solid. Same rule as the shadow map's depth
+ * shader. */
+bool CasterSolid(int primIndex, vec2 bary)
+{
+	Prim p = prims[primIndex];
+	bool semi = (p.flags & 2u) != 0u;
+
+	if ((p.flags & 1u) != 0u)
+		return !semi;
+
+	vec2 uv = p.uv01.xy * (1.0 - bary.x - bary.y) + p.uv01.zw * bary.x + p.uv2 * bary.y;
+	ivec2 t = ivec2(floor(uv));
+
+	uint page = p.pageClut & 0xFFFFu;
+	uint clut = p.pageClut >> 16;
+	ivec2 pageOrg = ivec2(int(page & 15u) * 64, int((page >> 4) & 1u) * 256);
+	ivec2 clutOrg = ivec2(int(clut & 63u) * 16, int((clut >> 6) & 511u));
+	uint fmt = (page >> 5) & 3u;
+
+	uint word;
+	if (fmt == 0u)
+	{
+		uint w = texelFetch(u_vram, (pageOrg + ivec2(t.x >> 2, t.y)) & ivec2(1023, 511), 0).r;
+		uint idx = (w >> uint((t.x & 3) * 4)) & 15u;
+		word = texelFetch(u_vram, (clutOrg + ivec2(int(idx), 0)) & ivec2(1023, 511), 0).r;
+	}
+	else if (fmt == 1u)
+	{
+		uint w = texelFetch(u_vram, (pageOrg + ivec2(t.x >> 1, t.y)) & ivec2(1023, 511), 0).r;
+		uint idx = (w >> uint((t.x & 1) * 8)) & 255u;
+		word = texelFetch(u_vram, (clutOrg + ivec2(int(idx), 0)) & ivec2(1023, 511), 0).r;
+	}
+	else
+	{
+		word = texelFetch(u_vram, (pageOrg + t) & ivec2(1023, 511), 0).r;
+	}
+
+	if (word == 0u)
+		return false;
+	if (semi && (word & 0x8000u) != 0u)
+		return false;
+	return true;
+}
+
+float Visible(vec3 origin, vec3 dir, float tmin, float tmax)
+{
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, origin, tmin, dir, tmax);
+	while (rayQueryProceedEXT(rq))
+	{
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+		{
+			if (CasterSolid(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false),
+			                rayQueryGetIntersectionBarycentricsEXT(rq, false)))
+				rayQueryConfirmIntersectionEXT(rq);
+		}
+	}
+	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+float InterleavedGradientNoise(vec2 p)
+{
+	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main()
+{
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (px.x >= pc.size.x || px.y >= pc.size.y)
+		return;
+
+	vec4 g = texelFetch(u_gbuf, px, 0);
+	float vis = 1.0;
+
+	if (g.a > 0.5 && g.z > 0.0)
+	{
+		vec3 P = g.xyz;
+		vec3 toLight = pc.lightPos.xyz - P;
+		float dist = length(toLight);
+		vec3 fromCone = P - pc.conePos.xyz;
+		float coneDist = length(fromCone);
+
+		/* Outside the beam nothing is lit, so nothing can be shadowed. The
+		 * margin keeps the denoiser's footprint inside traced pixels. */
+		if (dist > 1.0 && coneDist > 1e-3 && coneDist < pc.coneDir.w &&
+		    dot(fromCone / coneDist, pc.coneDir.xyz) > pc.conePos.w - 0.06)
+		{
+			vec3 L = toLight / dist;
+			vec3 up = (abs(L.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+			vec3 T = normalize(cross(up, L));
+			vec3 B = cross(L, T);
+			float rot = InterleavedGradientNoise(vec2(px) + 5.588238 * float(pc.frame & 63u)) * 6.2831853;
+			float tmin = pc.bias + dist * pc.biasRel;
+			int spp = max(pc.spp, 1);
+
+			vis = 0.0;
+			for (int i = 0; i < spp; i++)
+			{
+				/* Vogel disk over the lens, rotated per pixel. */
+				float r = sqrt((float(i) + 0.5) / float(spp)) * pc.lightPos.w;
+				float a = float(i) * 2.3999632 + rot;
+				vec3 target = pc.lightPos.xyz + (T * cos(a) + B * sin(a)) * r;
+				vec3 d = target - P;
+				float l = length(d);
+				vis += Visible(P, d / l, tmin, max(l - pc.lightNear, tmin));
+			}
+			vis /= float(spp);
+		}
+	}
+
+	imageStore(u_out, px, vec4(vis));
+}

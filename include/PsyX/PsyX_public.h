@@ -105,6 +105,14 @@ extern int							g_PsyX_UsePerPixelFlashlight;
  * console). Bias is the light-clip depth-compare epsilon (`shadowbias`). */
 extern int							g_PsyX_UseFlashlightShadows;
 extern float						g_PsyX_FlashlightShadowBias;
+/* Ray-traced flashlight shadows in place of the shadow map: native OpenGL
+ * renderer on a GPU with Vulkan ray query only, the shadow map everywhere else.
+ * Softness is the lens radius in view units (0 = hard); samples are rays per
+ * pixel. GR_RtShadowStatus() says "ready" or why it is not. */
+extern int							g_PsyX_UseRtShadows;
+extern int							g_PsyX_RtShadowSamples;
+extern float						g_PsyX_RtShadowSoftness;
+extern const char*					GR_RtShadowStatus(void);
 /* Normal-offset amount (fraction of distance-to-light) that pushes the receiver
  * off its surface toward the light before the shadow lookup — kills grazing-angle
  * self-shadow acne on flat surfaces. Tunable via `shadownormal`. */

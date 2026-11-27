@@ -3,6 +3,7 @@
 #include "PsyX/PsyX_public.h"
 #include "PsyX/PsyX_globals.h"
 #include "PsyX/PsyX_render.h"
+#include "PsyX/PsyX_rt.h"
 
 #include "../PsyX_main.h"
 
@@ -3725,6 +3726,64 @@ static void DrawShadowCasters(const GPUDrawSplit& split, bool& passBegun)
 		ShadowCasterRun(split, semi, passBegun, runStart, split.numVerts - runStart);
 }
 
+static bool ShadowSplitCanCast(const GPUDrawSplit& s)
+{
+	return s.kind == GPU_SPLIT_LEGACY && s.numVerts >= 3 && !s.fbScreen;
+}
+
+/* Ray-traced shadows take the same casters as the shadow map, as triangles in
+ * view space. A replacement texture has no texels in VRAM to read its holes
+ * from, so its triangles cast whole. */
+static void CollectRtCasters(const GPUDrawSplit& split)
+{
+	const bool semi = (split.blendMode != BM_NONE);
+	const bool vramTexels = (split.texFormat != TF_32_BIT_RGBA);
+
+	for (int offset = 0; offset + 2 < split.numVerts; offset += 3)
+	{
+		const GrVertex* v = &g_vertexBuffer[split.startVertex + offset];
+		float uv[6];
+		unsigned flags = semi ? PSYX_RT_PRIM_SEMI : 0u;
+
+		if (!ShadowTriangleCanCast(v, semi))
+			continue;
+		for (int i = 0; i < 3; i++)
+		{
+			uv[i * 2 + 0] = (float)v[i].u + (float)v[i].tcx * 0.5f;
+			uv[i * 2 + 1] = (float)v[i].v + (float)v[i].tcy * 0.5f;
+		}
+		if (!vramTexels || (v[0].page & TEXCOORD_PAGE_UNTEXTURED))
+			flags |= PSYX_RT_PRIM_UNTEXTURED;
+		PsyX_RT_AddCaster(&v[0].vsx, &v[1].vsx, &v[2].vsx, uv,
+		                  (unsigned)(unsigned short)v[0].page | ((unsigned)(unsigned short)v[0].clut << 16), flags);
+	}
+}
+
+static void DrawRtShadows()
+{
+	const unsigned int perfSplits = g_PsxPerfSplits;
+
+	PsyX_RT_BeginCasters();
+	for (int i = 1; i <= g_splitIndex; i++)
+	{
+		if (ShadowSplitCanCast(g_splits[i]))
+			CollectRtCasters(g_splits[i]);
+	}
+	/* A batch with no casters (the UI OT, 2D-only frames) keeps the mask the
+	 * world batch traced, as it keeps the shadow map. */
+	if (PsyX_RT_CasterCount() == 0 || !GR_RtPassBegin())
+		return;
+
+	for (int i = 1; i <= g_splitIndex; i++)
+	{
+		const GPUDrawSplit& s = g_splits[i];
+		if (ShadowSplitCanCast(s) && s.blendMode == BM_NONE && s.drawenv.dfe)
+			DrawSplit(s, i);
+	}
+	GR_RtPassEnd();
+	g_PsxPerfSplits = perfSplits;
+}
+
 //
 // Draws all polygons after AggregatePTAG
 //
@@ -3777,19 +3836,22 @@ void DrawAllSplits()
 	 * vertex cannot stretch the remaining vertices into a false shadow. */
 	if (GR_FlashlightShadowActive())
 	{
-		bool passBegun = false;
 		GR_GpuBucket(0);
-		for (int i = 1; i <= g_splitIndex; i++)
+		if (GR_RtShadowsActive())
 		{
-			const GPUDrawSplit& s = g_splits[i];
-			if (s.kind != GPU_SPLIT_LEGACY || s.numVerts < 3)
-				continue;
-			if (s.fbScreen)
-				continue;
-			DrawShadowCasters(s, passBegun);
+			DrawRtShadows();
 		}
-		if (passBegun)
-			GR_ShadowPassEnd();
+		else
+		{
+			bool passBegun = false;
+			for (int i = 1; i <= g_splitIndex; i++)
+			{
+				if (ShadowSplitCanCast(g_splits[i]))
+					DrawShadowCasters(g_splits[i], passBegun);
+			}
+			if (passBegun)
+				GR_ShadowPassEnd();
+		}
 	}
 
 	GR_GpuBucket(1);

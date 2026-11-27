@@ -18,6 +18,7 @@
 #include "PsyX/PsyX_render.h"
 #include "PsyX/PsyX_globals.h"
 #include "PsyX/PsyX_backend.h"
+#include "PsyX/PsyX_rt.h"
 #include "PsyX/util/timer.h"
 
 #if defined(_WIN32) && defined(RENDERER_OGL)
@@ -1046,8 +1047,14 @@ static int    s_suppressWindowMsaa = 0;
 
 extern "C" void GR_MarkTextureNearest(TextureID tex);
 
+/* Set while the ray tracer's receiver pass replays the scene: every site that
+ * binds "the screen" then lands in its G-buffer instead. */
+static GLuint s_screenFboOverride = 0;
+
 extern "C" GLuint GR_ScreenFBO(void)
 {
+	if (s_screenFboOverride != 0)
+		return s_screenFboOverride;
 	return s_overlayToWindow ? 0 : g_internalFBO;
 }
 
@@ -2048,6 +2055,9 @@ int GR_InitialiseRender(char* windowName, int width, int height, int fullscreen)
 void GR_Shutdown()
 {
 #if USE_OPENGL
+	/* Its GL textures and memory objects go while the context still exists. */
+	PsyX_RT_Shutdown();
+
 	glDeleteVertexArrays(2, g_glVertexArray);
 	glDeleteBuffers(2, g_glVertexBuffer);
 
@@ -2346,6 +2356,31 @@ static GLint g_shadowDepthMatrixLoc = -1;
 static GLint g_shadowDepthModeLoc = -1, g_shadowDepthFmtLoc = -1, g_shadowDepthSemiLoc = -1;
 static GLint g_shadowDepthTexelLoc = -1, g_shadowDepthOffsetLoc = -1;
 static float g_shadowLightMatrix[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+
+/* Ray-traced flashlight shadows (PsyX_rt): the receiver pass draws the opaque
+ * scene into s_rtFBO, the tracer turns that into a screen-space visibility
+ * mask, and the lit shaders sample the mask where they would sample the map. */
+int   g_PsyX_UseRtShadows     = 0;
+int   g_PsyX_RtShadowSamples  = 4;
+float g_PsyX_RtShadowSoftness = 10.0f;
+static GLuint s_rtFBO = 0, s_rtDepthRbo = 0, s_rtFboTex = 0;
+static int    s_rtW = 0, s_rtH = 0;
+static int    s_rtGbufPass = 0;
+static int    s_rtMaskValid = 0;
+
+/* What u_shadowOn carries: 0 none, 1 shadow map, 2 ray-traced mask, 3 the
+ * receiver pass itself. */
+static int GR_ShadowMode(void)
+{
+	if (s_rtGbufPass)
+		return 3;
+	if (!(g_PsyX_UseFlashlightShadows && g_PsyX_UsePerPixelFlashlight &&
+	      g_PsyX_FlashlightActive && !g_PsxPresentLastFrame))
+		return 0;
+	if (g_PsyX_UseRtShadows && s_rtMaskValid)
+		return 2;
+	return (g_shadowDepthTex != 0) ? 1 : 0;
+}
 
 float g_PsyX_FogColor[3] = { 0.0f, 0.0f, 0.0f };
 /* World fog density multiplier. 1.0 = native PC shader fog; >1 deepens it toward the
@@ -2944,6 +2979,13 @@ int g_PsxFogToBlack = 0;
  * override-drawn geometry matches the VRAM samplers exactly (missing fog on
  * override surfaces was visible as unfogged distant walls). */
 #define GPU_LIT_TAIL\
+	/* u_shadowOn 3 = the ray tracer's receiver pass: the fragment that survived the cutout discard writes its view-space position and nothing else. */\
+	"#ifndef SH_LEAN\n"\
+	"		if (u_shadowOn > 2) {\n"\
+	"			fragColor = (v_shadowViewPos.w > 0.0) ? vec4(v_shadowViewPos.xyz / v_shadowViewPos.w, 1.0) : vec4(0.0);\n"\
+	"			return;\n"\
+	"		}\n"\
+	"#endif\n"\
 	"		vec3 flAlbedo = fragColor.rgb;\n"\
 	"		fragColor *= PpLitColor();\n"\
 	/* Untextured prims sample the white placeholder, so their texture "albedo"
@@ -2999,7 +3041,10 @@ int g_PsxFogToBlack = 0;
 	/* Bilinearly interpolated 3x3 PCF avoids kernel jumps as the projected receiver crosses shadow texels. */\
 	"				float shadow = 1.0;\n"\
 	"#ifndef SH_LEAN\n"\
-	"				if (u_shadowOn > 0) {\n"\
+	/* u_shadowOn 2 = ray traced: u_shadowTex is the screen-space visibility the tracer filtered for this frame. */\
+	"				if (u_shadowOn > 1) {\n"\
+	"					shadow = 1.0 - u_shadowStrength * (1.0 - texture2D(u_shadowTex, gl_FragCoord.xy * u_shadowTexel).r);\n"\
+	"				} else if (u_shadowOn > 0) {\n"\
 	/* Perspective-correct shadow receiver (PR#8): correctness for BOTH styles -- same shadow shapes, just stable under motion. */\
 	"					vec3 flShadowP = v_shadowViewPos.xyz / max(v_shadowViewPos.w, 1e-9);\n"\
 	"					vec3 flPs = flShadowP + L * (u_shadowNormalOffset * d);\n"\
@@ -4289,8 +4334,7 @@ static GTEShader* GR_LeanShaderFor(GTEShader* shader)
 	filterGate = g_PsxSplitIsGlyph       ? 0
 	           : g_PsxDitherSuppressed ? (g_cfg_menuFilter ? 2 : 0)
 	                                   : ((g_cfg_textureFilter > 0) ? 1 : 0);
-	shadowOn   = (g_PsyX_UseFlashlightShadows && g_PsyX_UsePerPixelFlashlight &&
-	              g_PsyX_FlashlightActive && g_shadowDepthTex != 0 && !g_PsxPresentLastFrame);
+	shadowOn   = GR_ShadowMode();
 	if (shadowOn)
 		return shader;
 	if (shader == &g_gte_shader_32_rgba)
@@ -4605,9 +4649,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		 * right; the pre-pass simply stops refreshing it. The cone's own gate
 		 * (u_flashlightOn) still turns everything off where the flashlight
 		 * itself is inactive. */
-		int shadowOn = (g_PsyX_UseFlashlightShadows && g_PsyX_UsePerPixelFlashlight &&
-		                g_PsyX_FlashlightActive && g_shadowDepthTex != 0 &&
-		                !g_PsxPresentLastFrame) ? 1 : 0;
+		int shadowOn = GR_ShadowMode();
 		/* shadowOn is a BINARY whole-scene lighting term: when it drops, every
 		 * shadowed surface becomes lit and the frame pops brighter. A single
 		 * frame of that reads exactly like the dim-gate flicker already fixed on
@@ -4617,7 +4659,9 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			static int s_prevShadowOn = -1;
 			static int s_shadowLogs   = 0;
 
-			if (shadowOn != s_prevShadowOn && s_shadowLogs < 40)
+			/* 3 is the ray tracer's receiver pass, which alternates with 2 every
+			 * frame by design and is not a flip. */
+			if (shadowOn != 3 && shadowOn != s_prevShadowOn && s_shadowLogs < 40)
 			{
 				s_shadowLogs++;
 				eprintf("[SHADOWDIAG] shadowOn=%d useShadows=%d perPixel=%d flActive=%d tex=%d allowed=%d freeze=%d\n",
@@ -4626,7 +4670,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 				        g_PsyX_ShadowsAllowed, g_PsxPresentLastFrame);
 			}
 
-			s_prevShadowOn = shadowOn;
+			if (shadowOn != 3)
+				s_prevShadowOn = shadowOn;
 		}
 
 		if (u_shadowOnLoc != -1)
@@ -4646,10 +4691,18 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			if (u_shadowFadeDistLoc != -1)
 				UC_1f(u_shadowFadeDistLoc, g_PsyX_FlashlightShadowFadeDist);
 			if (u_shadowTexelLoc != -1)
-				UC_2f(u_shadowTexelLoc, 1.0f / (float)PSYX_SHADOW_MAP_SIZE, 1.0f / (float)PSYX_SHADOW_MAP_SIZE);
-			glActiveTexture(GL_TEXTURE1);
-			glBindTexture(GL_TEXTURE_2D, g_shadowDepthTex);
-			glActiveTexture(GL_TEXTURE0);
+			{
+				if (shadowOn == 2)
+					UC_2f(u_shadowTexelLoc, 1.0f / (float)s_rtW, 1.0f / (float)s_rtH);
+				else
+					UC_2f(u_shadowTexelLoc, 1.0f / (float)PSYX_SHADOW_MAP_SIZE, 1.0f / (float)PSYX_SHADOW_MAP_SIZE);
+			}
+			if (shadowOn != 3)
+			{
+				glActiveTexture(GL_TEXTURE1);
+				glBindTexture(GL_TEXTURE_2D, shadowOn == 2 ? (GLuint)PsyX_RT_MaskTexture() : g_shadowDepthTex);
+				glActiveTexture(GL_TEXTURE0);
+			}
 		}
 	}
 
@@ -6693,7 +6746,147 @@ void GR_ShadowPassEnd(void)
 	glEnable(GL_STENCIL_TEST);
 }
 
+const char* GR_RtShadowStatus(void)
+{
+	if (g_grIsGLES)
+		return "needs the OpenGL renderer (renderer = gl)";
+	return PsyX_RT_Status();
+}
+
+/* Starts the tracer on first use, so a player who never turns ray tracing on
+ * never loads Vulkan. */
+int GR_RtShadowsActive(void)
+{
+	static int s_reported = 0;
+
+	if (!g_PsyX_UseRtShadows)
+		return 0;
+	if (!g_grIsGLES && PsyX_RT_Init((void* (*)(const char*))SDL_GL_GetProcAddress))
+		return 1;
+	if (!s_reported)
+	{
+		s_reported = 1;
+		eprintf("[RT] ray-traced shadows off, shadow map in use: %s\n", GR_RtShadowStatus());
+	}
+	return 0;
+}
+
+/* The receiver pass draws through the ordinary split path -- same programs,
+ * same projection, same cutout discard, same depth rules -- so what it records
+ * for a pixel is exactly the surface the colour pass will put there. Only the
+ * framebuffer and u_shadowOn differ. */
+int GR_RtPassBegin(void)
+{
+	const int   w = (g_internalFBO != 0 && s_internalW > 0) ? s_internalW : g_windowWidth;
+	const int   h = (g_internalFBO != 0 && s_internalH > 0) ? s_internalH : g_windowHeight;
+	const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+	if (!PsyX_RT_SetSize(w, h))
+	{
+		s_rtMaskValid = 0;
+		return 0;
+	}
+
+	if (s_rtFBO == 0 || s_rtFboTex != (GLuint)PsyX_RT_GBufferTexture() || s_rtW != w || s_rtH != h)
+	{
+		s_rtMaskValid = 0;
+		if (s_rtFBO == 0)
+		{
+			glGenFramebuffers(1, &s_rtFBO);
+			glGenRenderbuffers(1, &s_rtDepthRbo);
+		}
+		s_rtFboTex = (GLuint)PsyX_RT_GBufferTexture();
+		s_rtW = w;
+		s_rtH = h;
+		glBindRenderbuffer(GL_RENDERBUFFER, s_rtDepthRbo);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+		glBindRenderbuffer(GL_RENDERBUFFER, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, s_rtFBO);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_rtFboTex, 0);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_rtDepthRbo);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+		{
+			eprinterr("ray tracing receiver FBO incomplete\n");
+			glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : GR_ScreenFBO());
+			glDeleteFramebuffers(1, &s_rtFBO);
+			glDeleteRenderbuffers(1, &s_rtDepthRbo);
+			s_rtFBO = s_rtDepthRbo = 0;
+			return 0;
+		}
+	}
+
+	glBindFramebuffer(GL_FRAMEBUFFER, s_rtFBO);
+	glDisable(GL_SCISSOR_TEST);
+	glDepthMask(GL_TRUE);
+	glStencilMask(0xFF);
+	glClearBufferfv(GL_COLOR, 0, zero);
+	glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+
+	g_PreviousShader       = (ShaderID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousStencilMode  = -999;
+	g_PreviousScissorState = -999;
+
+	s_screenFboOverride = s_rtFBO;
+	s_rtGbufPass = 1;
+	return 1;
+}
+
+void GR_RtPassEnd(void)
+{
+	PsyXRtParams p;
+	const float* srcPos = g_PsyX_FlashlightFpsMode ? g_PsyX_FlashlightShadowPos : g_PsyX_FlashlightPos;
+	float sizeActive = g_PsyX_FlashlightFpsMode ? g_PsyX_FlashlightSizeFps : g_PsyX_FlashlightSize;
+	float flOuter = 1.0f - sizeActive * (1.0f - g_PsyX_FlashlightOuterCos);
+	float dir[3] = { g_PsyX_FlashlightDir[0], g_PsyX_FlashlightDir[1], g_PsyX_FlashlightDir[2] };
+	const float apex = g_PsyX_FlashlightStyle ? 39.0f : 0.0f;
+
+	s_rtGbufPass = 0;
+	s_screenFboOverride = 0;
+
+	sh_normalize3(dir);
+	if (flOuter < 0.05f)  flOuter = 0.05f;
+	if (flOuter > 0.999f) flOuter = 0.999f;
+
+	for (int i = 0; i < 3; i++)
+	{
+		p.lightPos[i] = srcPos[i];
+		if (g_PsyX_FlashlightFpsMode)
+			p.lightPos[i] -= dir[i] * g_PsyX_FlashlightShadowFpsDrop;
+		p.conePos[i] = g_PsyX_FlashlightPos[i] - dir[i] * apex;
+		p.coneDir[i] = dir[i];
+	}
+	p.lensRadius = g_PsyX_RtShadowSoftness < 0.0f ? 0.0f : g_PsyX_RtShadowSoftness;
+	p.outerCos   = flOuter;
+	p.range      = g_PsyX_FlashlightRange;
+	p.spp        = g_PsyX_RtShadowSamples < 1 ? 1 : (g_PsyX_RtShadowSamples > 16 ? 16 : g_PsyX_RtShadowSamples);
+	/* Hard shadows only need their stair-steps eased; a wide lens needs its
+	 * sampling noise spread across the penumbra. */
+	p.blurRadius = (p.lensRadius > 0.0f && p.spp < 16) ? 3 : 1;
+	p.bias       = 1.5f;
+	p.biasRel    = 0.004f;
+	/* The shadow map's near plane: whatever sits closer to the light than this
+	 * (the hand holding it) never cast there either. */
+	p.lightNear  = 20.0f;
+
+	s_rtMaskValid = PsyX_RT_Trace(&p, vram);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : GR_ScreenFBO());
+
+	g_PreviousShader       = (ShaderID)-1;
+	g_lastBoundTexture     = (TextureID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousStencilMode  = -999;
+	g_PreviousScissorState = -999;
+}
+
 #else  /* !USE_OPENGL */
+const char* GR_RtShadowStatus(void) { return "not built into this version"; }
+int  GR_RtShadowsActive(void) { return 0; }
+int  GR_RtPassBegin(void) { return 0; }
+void GR_RtPassEnd(void) {}
 int  GR_FlashlightShadowActive(void) { return 0; }
 void GR_ShadowPassBegin(void) {}
 void GR_ShadowPassDraw(int startVertex, int numVerts) { (void)startVertex; (void)numVerts; }

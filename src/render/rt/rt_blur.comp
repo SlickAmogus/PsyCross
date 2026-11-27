@@ -1,0 +1,55 @@
+#version 460
+
+/* One direction of the separable shadow filter. Taps are weighted by how close
+ * their view depth is to the centre's, so the blur follows a surface and stops
+ * at its silhouette: a lit wall does not bleed into the shadowed post in front
+ * of it. */
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_gbuf;
+layout(set = 0, binding = 1) uniform sampler2D u_in;
+layout(set = 0, binding = 2, r8) uniform writeonly image2D u_out;
+
+layout(push_constant) uniform Params
+{
+	ivec2 size;
+	ivec2 dir;
+	int   radius;
+} pc;
+
+void main()
+{
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (px.x >= pc.size.x || px.y >= pc.size.y)
+		return;
+
+	vec4 g = texelFetch(u_gbuf, px, 0);
+	float centre = texelFetch(u_in, px, 0).r;
+
+	if (g.a < 0.5 || pc.radius <= 0)
+	{
+		imageStore(u_out, px, vec4(centre));
+		return;
+	}
+
+	float sigma = max(float(pc.radius) * 0.5, 0.5);
+	float zTol = 1.0 / (0.02 * g.z + 1.0);
+	float sum = centre;
+	float wsum = 1.0;
+
+	for (int i = -pc.radius; i <= pc.radius; i++)
+	{
+		if (i == 0)
+			continue;
+		ivec2 q = clamp(px + pc.dir * i, ivec2(0), pc.size - 1);
+		vec4 gq = texelFetch(u_gbuf, q, 0);
+		if (gq.a < 0.5)
+			continue;
+		float w = exp(-float(i * i) / (2.0 * sigma * sigma)) * exp(-abs(gq.z - g.z) * zTol);
+		sum += texelFetch(u_in, q, 0).r * w;
+		wsum += w;
+	}
+
+	imageStore(u_out, px, vec4(sum / wsum));
+}
