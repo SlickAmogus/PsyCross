@@ -3791,11 +3791,16 @@ extern "C" void PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, in
 	s_reflectiveCount = count;
 }
 
+/* A page of 16384 + n is layer n of the texture pool array (TexcoordPageFor),
+ * not tpage bits: its low bits say nothing about VRAM or about being untextured. */
+static inline bool RtPageIsArray(short page) { return (page & 0x4000) != 0; }
+static inline bool RtPageUntextured(short page) { return !RtPageIsArray(page) && (page & TEXCOORD_PAGE_UNTEXTURED) != 0; }
+
 static int ReflectLevelFor(const GrVertex* v)
 {
 	const unsigned clut = (unsigned short)v->clut;
 
-	if (v->page & TEXCOORD_PAGE_UNTEXTURED)
+	if (RtPageUntextured(v->page))
 		return 0;
 	for (int i = 0; i < s_reflectiveCount; i++)
 	{
@@ -3805,7 +3810,7 @@ static int ReflectLevelFor(const GrVertex* v)
 
 		if (r.byPage)
 		{
-			match = (v->page & 0x1F) == r.page5;
+			match = !RtPageIsArray(v->page) && (v->page & 0x1F) == r.page5;
 			for (int k = 0; k < 3 && match; k++)
 				match = v[k].u >= r.uvLo[0] && v[k].u <= r.uvHi[0] && v[k].v >= r.uvLo[1] && v[k].v <= r.uvHi[1];
 		}
@@ -3997,7 +4002,7 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 			rgbFog[i] = (unsigned)v[i].r | ((unsigned)v[i].g << 8) | ((unsigned)v[i].b << 16) |
 			            ((unsigned)(unsigned char)v[i]._p0 << 24);
 		}
-		if (v[0].page & TEXCOORD_PAGE_UNTEXTURED)
+		if (RtPageUntextured(v[0].page))
 		{
 			flags |= PSYX_RT_PRIM_UNTEXTURED;
 		}
