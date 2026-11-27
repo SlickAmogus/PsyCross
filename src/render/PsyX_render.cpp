@@ -2469,6 +2469,11 @@ extern "C" void PsyX_RtAtlasUnpinAll(void)
 /* What u_shadowOn carries. Low two bits: 0 none, 1 shadow map, 2 ray-traced
  * visibility, 3 the receiver pass itself. +4: the tracer's image holds this
  * frame's reflections. */
+/* 0: a tagged surface mixes its reflection in. 1: this draw shows none.
+ * 2: this draw shows the reflection and nothing else. A blended surface is
+ * drawn in the last two, one after the other (GR_RtReflLayer). */
+static int s_rtReflLayer = 0;
+
 static int GR_ShadowMode(void)
 {
 	int mode = 0;
@@ -2484,7 +2489,7 @@ static int GR_ShadowMode(void)
 			mode = 1;
 	}
 	if (g_PsyX_UseRtReflections && s_rtReflValid && !g_PsxPresentLastFrame)
-		mode += 4;
+		mode += (s_rtReflLayer == 1) ? 0 : ((s_rtReflLayer == 2) ? 12 : 4);
 	return mode;
 }
 
@@ -3275,7 +3280,8 @@ int g_PsxFogToBlack = 0;
 	"				vec3 rtAlt = texelFetch(u_rtTex, rtOff, 0).rgb;\n"\
 	"				if (rtAlt.r + rtAlt.g + rtAlt.b > 0.0) rtCol = rtAlt;\n"\
 	"			}\n"\
-	"			fragColor.rgb = mix(fragColor.rgb, rtCol, rtWeight);\n"\
+	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit). */\
+	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight : mix(fragColor.rgb, rtCol, rtWeight);\n"\
 	"		}\n"\
 	"#endif\n"\
 	"		float fogAmt = clamp(v_fogAmount * u_fogStrength, 0.0, 1.0);\n"\
@@ -6888,6 +6894,17 @@ static void GR_BuildShadowMatrix(void)
 
 int GR_RtShadowsActive(void);
 
+void GR_RtReflLayer(int layer)
+{
+	s_rtReflLayer = layer;
+}
+
+/* This frame's colour pass has reflections to show. */
+int GR_RtReflectionsDrawn(void)
+{
+	return (g_PsyX_UseRtReflections && s_rtReflValid && !s_rtGbufPass && !g_PsxPresentLastFrame) ? 1 : 0;
+}
+
 int GR_FlashlightShadowActive(void)
 {
 	/* A flame shines every way: one shadow map cannot hold that, the ray
@@ -7075,9 +7092,7 @@ static void GR_RtAtlasFlush(void)
 			"uniform sampler2D s_source;\n"
 			"in vec2 v_uv;\n"
 			"out vec4 o_color;\n"
-			/* Replacement textures hold their red and blue the other way round
-			 * from the VRAM words the tracer decodes. */
-			"void main() { o_color = texture(s_source, v_uv).bgra; }\n");
+			"void main() { o_color = texture(s_source, v_uv); }\n");
 
 		if (vs != 0 && fs != 0)
 		{

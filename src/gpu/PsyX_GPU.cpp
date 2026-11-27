@@ -3615,9 +3615,70 @@ int g_PsxDbgAddMode = 1;
 
 static bool s_itemTransparencyPass = false;
 
+void DrawSplit(const GPUDrawSplit& split, int splitIndex);
+
+/* A reflective surface that is drawn blended (the sewer water is a
+ * subtractive layer, a window an averaged one) cannot carry its reflection
+ * inside its own colour: the blend would subtract or halve it, and a bright
+ * thing would mirror dark. It is drawn as it always was, and its reflective
+ * triangles once more as light added on top. */
+static bool s_inReflLayer = false;
+
+static bool DrawSplitWithReflectionLayer(const GPUDrawSplit& split, int splitIndex)
+{
+	int first = -1;
+
+	if (s_inReflLayer || split.blendMode == BM_NONE || split.numVerts < 3 || !GR_RtReflectionsDrawn())
+		return false;
+	for (int offset = 0; offset + 2 < split.numVerts; offset += 3)
+	{
+		if ((g_vertexBuffer[split.startVertex + offset].dither >> 1) != 0)
+		{
+			first = offset;
+			break;
+		}
+	}
+	if (first < 0)
+		return false;
+
+	s_inReflLayer = true;
+	GR_RtReflLayer(1);
+	DrawSplit(split, splitIndex);
+	GR_RtReflLayer(2);
+	{
+		int runStart = -1;
+
+		for (int offset = first; offset <= split.numVerts; offset += 3)
+		{
+			const bool tagged = (offset + 2 < split.numVerts) &&
+			                    (g_vertexBuffer[split.startVertex + offset].dither >> 1) != 0;
+			if (tagged)
+			{
+				if (runStart < 0)
+					runStart = offset;
+			}
+			else if (runStart >= 0)
+			{
+				GPUDrawSplit run = split;
+				run.blendMode = BM_ADD;
+				run.startVertex = split.startVertex + runStart;
+				run.numVerts = offset - runStart;
+				DrawSplit(run, splitIndex);
+				runStart = -1;
+			}
+		}
+	}
+	GR_RtReflLayer(0);
+	s_inReflLayer = false;
+	return true;
+}
+
 void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 {
 	const bool isAdditive = (split.blendMode == BM_ADD || split.blendMode == BM_ADD_QUATER_SOURCE);
+
+	if (DrawSplitWithReflectionLayer(split, splitIndex))
+		return;
 
 	g_PsxPerfSplits++;
 
