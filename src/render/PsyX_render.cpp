@@ -674,6 +674,8 @@ static float g_shadowZFar  = 5200.0f;
  * The shader consumes them only when (g_PsyX_UsePerPixelFlashlight &&
  * g_PsyX_FlashlightActive). Defaults make the cone inert (active=0). */
 int   g_PsyX_FlashlightActive   = 0;
+int   g_PsyX_FlashlightPoint    = 0;
+float g_PsyX_FlashlightPointRange = 1280.0f;
 /* PC port: shadow depth pre-pass master gate. The game re-arms this to 1 only
  * during settled gameplay (SysState_Gameplay, no screen fade / cutscene) and it
  * is reset to 0 at the top of every frame. The flashlight CONE is fine outside
@@ -2478,7 +2480,7 @@ static int GR_ShadowMode(void)
 	{
 		if (g_PsyX_UseRtShadows && s_rtMaskValid)
 			mode = 2;
-		else if (g_shadowDepthTex != 0)
+		else if (g_shadowDepthTex != 0 && !g_PsyX_FlashlightPoint)
 			mode = 1;
 	}
 	if (g_PsyX_UseRtReflections && s_rtReflValid && !g_PsxPresentLastFrame)
@@ -3110,7 +3112,7 @@ int g_PsxFogToBlack = 0;
 	"		if (u_flashlightOn > 0 && u_fogToBlack == 0) {\n"\
 	"			vec3 flP = v_viewpos;\n"\
 	"			if (flP.z > 0.0) {\n"\
-	"				fragColor.rgb *= (u_flStyle > 0) ? 0.49 : 0.15;\n"\
+	"				fragColor.rgb *= (u_flashlightOn > 1) ? 0.3 : ((u_flStyle > 0) ? 0.49 : 0.15);\n"\
 	/* normalize() of a zero vector is 0/0 = NaN, and a NaN here propagates through
 	 * dot/smoothstep into the += below, wiping the cone while the dim above has
 	 * already landed -- a dark scene with no beam. Desktop drivers commonly flush
@@ -3118,14 +3120,25 @@ int g_PsxFogToBlack = 0;
 	 * correctly on one backend and not the other. Guard the degenerate case. */\
 	"				vec3 flDirRaw = u_flDir;\n"\
 	"				vec3 flDir = (dot(flDirRaw, flDirRaw) > 1e-12) ? normalize(flDirRaw) : vec3(0.0, 0.0, 1.0);\n"\
-	"				vec3 flOrigin = (u_flStyle > 0) ? (u_flLightPos - flDir * 39.0) : u_flLightPos;\n"\
+	"				vec3 flOrigin = (u_flStyle > 0 && u_flashlightOn < 2) ? (u_flLightPos - flDir * 39.0) : u_flLightPos;\n"\
 	"				vec3 L = flOrigin - flP;\n"\
 	"				float d = length(L);\n"\
 	"				L /= max(d, 0.0001);\n"\
 	"				float cone  = smoothstep(u_flOuterCos, u_flInnerCos, dot(-L, flDir));\n"\
 	"				float ndl = 1.0;\n"\
 	"				float atten;\n"\
-	"				if (u_flStyle > 0) {\n"\
+	/* u_flashlightOn 2 = a flame (the match in the alley): light every way from its position, falling off with distance and with the turn of the surface. */\
+	"				if (u_flashlightOn > 1) {\n"\
+	"					vec3 ptN = cross(dFdx(flP), dFdy(flP));\n"\
+	"					float ptLen = length(ptN);\n"\
+	"					ptN = (ptLen > 1e-9) ? ptN / ptLen : vec3(0.0, 0.0, -1.0);\n"\
+	"					if (dot(ptN, flP) > 0.0) ptN = -ptN;\n"\
+	"					cone = 1.0;\n"\
+	"					ndl = 0.25 + 0.75 * max(dot(ptN, L), 0.0);\n"\
+	"					float ptQ = clamp(d / u_flRange, 0.0, 1.0);\n"\
+	"					atten = 1.0 - ptQ * ptQ;\n"\
+	"					atten = atten * atten / (1.0 + d * d / 40000.0);\n"\
+	"				} else if (u_flStyle > 0) {\n"\
 	"					cone = cone * (2.0 - cone);\n"\
 	/* Classic center-beam distance envelope derived from SH1's func_80057658 at full Q12 flashlight strength: its GTE projection reduces to a capped 1/d term plus a thresholded 1/d^2 term, normalized by the room-light cap. */\
 	"					float attenD = d * 2.0;\n"\
@@ -3169,7 +3182,7 @@ int g_PsxFogToBlack = 0;
 	"							}\n"\
 	"							float recvLin = (u_shadowFadeDist > 0.0) ? shLinDepth(luv.z) : 0.0;\n"\
 	"							float occ = 0.0;\n"\
-	"							vec2 texelPos = luv.xy / u_shadowTexel - vec2(0.5);\n"\
+	"							vec2 texelPos = luv.xy / u_shadowTexel.x - vec2(0.5);\n"\
 	"							vec2 texelBase = floor(texelPos);\n"\
 	"							vec2 texelFrac = fract(texelPos);\n"\
 	"							for (int sy = -1; sy <= 2; sy++) {\n"\
@@ -3177,7 +3190,7 @@ int g_PsxFogToBlack = 0;
 	"								for (int sx = -1; sx <= 2; sx++) {\n"\
 	"									float wx = (sx == -1) ? (1.0 - texelFrac.x) : ((sx == 2) ? texelFrac.x : 1.0);\n"\
 	"									float weight = wx * wy;\n"\
-	"									vec2 suv = (texelBase + vec2(float(sx), float(sy)) + vec2(0.5)) * u_shadowTexel;\n"\
+	"									vec2 suv = (texelBase + vec2(float(sx), float(sy)) + vec2(0.5)) * u_shadowTexel.x;\n"\
 	"									float sd = texture2D(u_shadowTex, suv).r;\n"\
 	"									float receiverDepth = luv.z + dzdu * (suv.x - luv.x) + dzdv * (suv.y - luv.y);\n"\
 	"									if (receiverDepth - u_shadowBias > sd) {\n"\
@@ -3201,7 +3214,7 @@ int g_PsxFogToBlack = 0;
 	 * otherwise reach his head and shoulders. The backs of his legs facing away
 	 * from the beam stay lit on purpose: the PSX lights them too. */\
 	"				float flFade = v_fade;\n"\
-	"				if (flFade > 1.5) { flFade -= 2.0; cone *= smoothstep(0.0, 16.0, dot(flP - u_flLightPos, flDir)); }\n"\
+	"				if (flFade > 1.5) { flFade -= 2.0; if (u_flashlightOn < 2) cone *= smoothstep(0.0, 16.0, dot(flP - u_flLightPos, flDir)); }\n"\
 	"				vec3 fl = u_flColor * (cone * atten * ndl * shadow);\n"\
 	"				fragColor.rgb += flAlbedo * fl * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
 	"			}\n"\
@@ -3210,14 +3223,27 @@ int g_PsxFogToBlack = 0;
 	"#ifndef SH_LEAN\n"\
 	"		if (u_shadowOn > 3 && v_texcoord.w > 1.5 && v_shadowViewPos.w > 0.0) {\n"\
 	"			float rtTag = floor(v_texcoord.w * 0.5);\n"\
-	"			float rtStrength = (rtTag - floor(rtTag / 32.0) * 32.0) / 31.0;\n"\
+	"			float rtStrength = (rtTag - floor(rtTag / 16.0) * 16.0) / 15.0;\n"\
 	"			vec3 rtP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
 	"			vec3 rtN = cross(dFdx(rtP), dFdy(rtP));\n"\
 	"			float rtLen = length(rtN);\n"\
 	"			float rtFacing = (rtLen > 1e-9) ? abs(dot(rtN / rtLen, normalize(rtP))) : 1.0;\n"\
-	"			float rtFresnel = 0.3 + 0.7 * pow(1.0 - rtFacing, 3.0);\n"\
+	"			float rtFresnel = 0.45 + 0.55 * pow(1.0 - rtFacing, 2.0);\n"\
 	"			float rtWeight = rtStrength * mix(rtFresnel, 1.0, smoothstep(0.85, 1.0, rtStrength));\n"\
-	"			fragColor.rgb = mix(fragColor.rgb, texelFetch(u_rtTex, ivec2(gl_FragCoord.xy), 0).rgb, rtWeight);\n"\
+	"			ivec2 rtPx = ivec2(gl_FragCoord.xy);\n"\
+	"			vec3 rtCol = texelFetch(u_rtTex, rtPx, 0).rgb;\n"\
+	/* Water (tag bit 6): the picture is read a few pixels aside, by waves that ride the surface's own texture coordinates so they stay on it as the camera moves. u_shadowTexel.y is their clock. */\
+	"			if (rtTag >= 64.0) {\n"\
+	"				float rtT = u_shadowTexel.y;\n"\
+	"				vec2 rtUv = v_texcoord.xy;\n"\
+	"				vec2 rtRip = vec2(sin(rtUv.y * 0.3927 + rtT * 1.7) + sin((rtUv.x + rtUv.y) * 0.19635 + rtT * 1.1),\n"\
+	"				                  cos(rtUv.x * 0.3927 - rtT * 1.3) + cos((rtUv.x - rtUv.y) * 0.19635 + rtT * 0.9));\n"\
+	"				ivec2 rtSize = textureSize(u_rtTex, 0);\n"\
+	"				ivec2 rtOff = clamp(rtPx + ivec2(rtRip * (float(rtSize.y) * 1.5 / max(rtP.z, 64.0))), ivec2(0), rtSize - ivec2(1));\n"\
+	"				vec3 rtAlt = texelFetch(u_rtTex, rtOff, 0).rgb;\n"\
+	"				if (rtAlt.r + rtAlt.g + rtAlt.b > 0.0) rtCol = rtAlt;\n"\
+	"			}\n"\
+	"			fragColor.rgb = mix(fragColor.rgb, rtCol, rtWeight);\n"\
 	"		}\n"\
 	"#endif\n"\
 	"		float fogAmt = clamp(v_fogAmount * u_fogStrength, 0.0, 1.0);\n"\
@@ -4694,7 +4720,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 	 * touches the spotlight branch (and the vsz>0 gate also keeps it off). */
 	if (u_flashlightOnLoc != -1)
 		UC_1i(u_flashlightOnLoc,
-		            (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? 1 : 0);
+		            (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? (g_PsyX_FlashlightPoint ? 2 : 1) : 0);
 	/* Untextured splits bind g_whiteTexture; tell the lit tail so the beam's
 	 * albedo falls back to the vertex-lit color instead of full white. Keyed on
 	 * the caller's texture, not g_lastBoundTexture — this block runs before the
@@ -4758,7 +4784,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			UC_1f(u_flOuterCosLoc, flOuter);
 	}
 	if (u_flRangeLoc != -1)
-		UC_1f(u_flRangeLoc, g_PsyX_FlashlightRange);
+		UC_1f(u_flRangeLoc, g_PsyX_FlashlightPoint ? g_PsyX_FlashlightPointRange : g_PsyX_FlashlightRange);
 
 	/* Flashlight shadow map: same gate as the depth pre-pass in DrawAllSplits, so the
 	 * shader only samples the shadow texture on frames one was actually rendered. */
@@ -4815,7 +4841,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			if (u_shadowFadeDistLoc != -1)
 				UC_1f(u_shadowFadeDistLoc, g_PsyX_FlashlightShadowFadeDist);
 			if (u_shadowTexelLoc != -1)
-				UC_2f(u_shadowTexelLoc, 1.0f / (float)PSYX_SHADOW_MAP_SIZE, 1.0f / (float)PSYX_SHADOW_MAP_SIZE);
+				/* y: seconds, for the ripples of reflective water (the lit tail reads the texel from x alone). */
+				UC_2f(u_shadowTexelLoc, 1.0f / (float)PSYX_SHADOW_MAP_SIZE, (float)(SDL_GetTicks() % 3600000u) / 1000.0f);
 			if ((shadowOn & 3) == 1)
 			{
 				glActiveTexture(GL_TEXTURE1);
@@ -6780,8 +6807,14 @@ static void GR_BuildShadowMatrix(void)
 	sh_mul(proj, view, g_shadowLightMatrix);
 }
 
+int GR_RtShadowsActive(void);
+
 int GR_FlashlightShadowActive(void)
 {
+	/* A flame shines every way: one shadow map cannot hold that, the ray
+	 * tracer can. Without it the flame lights and casts nothing. */
+	if (g_PsyX_FlashlightPoint && !GR_RtShadowsActive())
+		return 0;
 	/* g_PsyX_ShadowsAllowed is re-armed by the game on every frame the world
 	 * was submitted (see its definition); 2D screens and frozen re-presented
 	 * frames (g_PsxPresentLastFrame) leave it 0 and sample nothing new. */
@@ -6963,7 +6996,9 @@ static void GR_RtAtlasFlush(void)
 			"uniform sampler2D s_source;\n"
 			"in vec2 v_uv;\n"
 			"out vec4 o_color;\n"
-			"void main() { o_color = texture(s_source, v_uv); }\n");
+			/* Replacement textures hold their red and blue the other way round
+			 * from the VRAM words the tracer decodes. */
+			"void main() { o_color = texture(s_source, v_uv).bgra; }\n");
 
 		if (vs != 0 && fs != 0)
 		{
@@ -7158,6 +7193,18 @@ void GR_RtPassEnd(int shadows, int reflections)
 	/* The shadow map's near plane: whatever sits closer to the light than this
 	 * (the hand holding it) never cast there either. */
 	p.lightNear  = 20.0f;
+	if (g_PsyX_FlashlightPoint)
+	{
+		p.pointLight = 1;
+		p.outerCos   = -2.0f;
+		p.range      = g_PsyX_FlashlightPointRange;
+		/* A flame is a small soft source, never a point. */
+		if (p.lensRadius < 5.0f)
+			p.lensRadius = 5.0f;
+		p.blurRadius = 3;
+		for (int i = 0; i < 3; i++)
+			p.conePos[i] = g_PsyX_FlashlightPos[i];
+	}
 
 	{
 		const int traced = PsyX_RT_Trace(&p, vram);

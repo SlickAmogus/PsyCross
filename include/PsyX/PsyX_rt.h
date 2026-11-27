@@ -35,6 +35,7 @@ typedef struct PsyXRtParams
 	int   reflections;   /* trace mirror rays from tagged receivers */
 	int   flashlightOn;  /* what a mirror shows is lit by the flashlight */
 	int   classicStyle;
+	int   pointLight;    /* the light shines every way (a flame), not in a cone */
 	float innerCos;
 	float flColor[3];
 	float fogColor[3];

@@ -3780,12 +3780,12 @@ static int ReflectLevelFor(const GrVertex* v)
 		}
 		if (match)
 		{
-			/* Five bits of strength, two of roughness above them. */
-			int strength = (int)(r.strength * 31.0f + 0.5f);
+			/* Four bits of strength, two of roughness above them, then the ripple bit. */
+			int strength = (int)(r.strength * 15.0f + 0.5f);
 			int rough    = (int)(r.roughness * 3.0f + 0.5f);
-			strength = strength < 1 ? 1 : (strength > 31 ? 31 : strength);
+			strength = strength < 1 ? 1 : (strength > 15 ? 15 : strength);
 			rough    = rough < 0 ? 0 : (rough > 3 ? 3 : rough);
-			return strength | (rough << 5);
+			return strength | (rough << 4) | (r.wave ? 64 : 0);
 		}
 	}
 	return 0;
@@ -3898,7 +3898,7 @@ static void ResolvePick()
 			best.view[0] = b0 * v[0].vsx + b1 * v[1].vsx + b2 * v[2].vsx;
 			best.view[1] = b0 * v[0].vsy + b1 * v[1].vsy + b2 * v[2].vsy;
 			best.view[2] = depth;
-			best.reflect = (float)((v[0].dither >> 1) & 31) / 31.0f;
+			best.reflect = (float)((v[0].dither >> 1) & 15) / 15.0f;
 			bestDepth = depth;
 		}
 	}

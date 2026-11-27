@@ -1,3 +1,4 @@
+#include <math.h>
 #include "PsyX/PsyX_rt.h"
 
 #if defined(_WIN32) && defined(__has_include)
@@ -1022,6 +1023,22 @@ int PsyX_RT_CasterCount(void)
 	return rt.numTris;
 }
 
+/* A triangle's face normal, 10 bits an axis, in the space its positions are in. */
+static uint32_t RtPackNormal(const float* a, const float* b, const float* c)
+{
+	const float e0[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+	const float e1[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+	float n[3] = { e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0] };
+	const float len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	uint32_t packed = 0;
+
+	if (!(len > 1e-12f))
+		return 512u | (512u << 10) | (1023u << 20);
+	for (int i = 0; i < 3; i++)
+		packed |= (uint32_t)((int)(n[i] / len * 511.0f + 512.5f) & 1023) << (i * 10);
+	return packed;
+}
+
 void PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
                        const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3)
 {
@@ -1039,7 +1056,7 @@ void PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
 	p->pageClut = pageClut;
 	p->flags = flags;
 	memcpy(p->rgbFog, rgbFog3, sizeof(p->rgbFog));
-	p->pad = 0;
+	p->pad = RtPackNormal(p0, p1, p2);
 	rt.numTris++;
 }
 
@@ -1077,7 +1094,7 @@ int PsyX_RT_SetWorld(const float* positions, const PsyXRtWorldPrim* prims, int c
 			dst[i].pageClut = prims[i].pageClut;
 			dst[i].flags = prims[i].flags;
 			memcpy(dst[i].rgbFog, prims[i].rgbFog, sizeof(dst[i].rgbFog));
-			dst[i].pad = 0;
+			dst[i].pad = RtPackNormal(positions + i * 9, positions + i * 9 + 3, positions + i * 9 + 6);
 		}
 	}
 	rt.worldTris = count;
@@ -1280,7 +1297,7 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	tp.flColor[3] = params->classicStyle ? 1.0f : 0.0f;
 	memcpy(tp.fogColor, params->fogColor, 12);
 	tp.fogColor[3] = params->fogStrength;
-	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0);
+	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0);
 	tp.flags[1] = (int32_t)params->reflectReach;
 	{
 		uint32_t packed = 0;

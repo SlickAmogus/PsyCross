@@ -26,10 +26,11 @@ layout(push_constant) uniform Params
 } pc;
 
 /* The tag the receiver pass stored above 1.0 in the G-buffer alpha: reflection
- * strength in its low five bits, roughness level 0..3 above them. */
+ * strength in its low four bits, roughness level 0..3 above them, then the
+ * ripple bit. */
 int RoughLevel(float a)
 {
-	return (a > 1.004) ? (int((a - 1.0) * 127.0 + 0.5) >> 5) : -1;
+	return (a > 1.004) ? ((int((a - 1.0) * 127.0 + 0.5) >> 4) & 3) : -1;
 }
 
 void main()

@@ -21,7 +21,7 @@ struct Prim
 	uint pageClut;   /* GrVertex page (low 16) | clut (high 16) */
 	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas */
 	uint rgbFog[3];  /* per vertex: r | g << 8 | b << 16 | fog << 24 (fog 0..127) */
-	uint pad;
+	uint normal;     /* face normal, 10 bits an axis, in the space the triangle was given in */
 };
 /* The frame's own triangles, then the static world's. */
 layout(std430, set = 0, binding = 3) readonly buffer FramePrims { Prim framePrims[]; };
@@ -46,7 +46,7 @@ layout(push_constant) uniform Params
 	float innerCos;
 	vec4  flColor;    /* rgb, w = style: 0 modern, 1 classic */
 	vec4  fogColor;   /* rgb, w = fog strength */
-	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on. y: reflection reach. z: world vertex colour, rgb8 */
+	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on, 8 it is a point light (a flame). y: reflection reach. z: world vertex colour, rgb8 */
 } pc;
 
 const float ATLAS_CELL = 256.0;
@@ -148,14 +148,23 @@ float InterleavedGradientNoise(vec2 p)
 	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-/* Flashlight on a point, the lit shaders' formulas without the surface term. */
-float FlashlightAt(vec3 P)
+/* The light on a point of a surface facing N: the lit shaders' formulas. */
+float FlashlightAt(vec3 P, vec3 N)
 {
 	vec3 L = pc.conePos.xyz - P;
 	float d = length(L);
 	L /= max(d, 1e-4);
-	float cone = smoothstep(pc.conePos.w, pc.innerCos, dot(-L, pc.coneDir.xyz));
 	float atten;
+
+	if ((pc.flags.x & 8) != 0)
+	{
+		float q = clamp(d / pc.coneDir.w, 0.0, 1.0);
+		atten = 1.0 - q * q;
+		atten = atten * atten / (1.0 + d * d / 40000.0);
+		return atten * (0.25 + 0.75 * max(dot(N, L), 0.0));
+	}
+
+	float cone = smoothstep(pc.conePos.w, pc.innerCos, dot(-L, pc.coneDir.xyz));
 
 	if (pc.flColor.w > 0.5)
 	{
@@ -169,7 +178,7 @@ float FlashlightAt(vec3 P)
 	}
 	else
 	{
-		atten = clamp(1.0 - d / pc.coneDir.w, 0.0, 1.0) * 0.6;
+		atten = clamp(1.0 - d / pc.coneDir.w, 0.0, 1.0) * (0.15 + 0.85 * max(dot(N, L), 0.0));
 	}
 	return cone * atten;
 }
@@ -180,6 +189,7 @@ struct Hit
 	uint  mask;
 	int   prim;
 	vec2  bary;
+	vec3  n;      /* face normal, view space */
 };
 
 /* Nearest drawn surface along a ray among the instances of one mask. */
@@ -192,6 +202,7 @@ Hit Nearest(uint mask, vec3 origin, vec3 dir, float tmin, float tmax)
 	h.mask = mask;
 	h.prim = 0;
 	h.bary = vec2(0.0);
+	h.n = vec3(0.0, 0.0, -1.0);
 	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, mask, origin, tmin, dir, tmax);
 	while (rayQueryProceedEXT(rq))
 	{
@@ -212,6 +223,15 @@ Hit Nearest(uint mask, vec3 origin, vec3 dir, float tmin, float tmax)
 		h.t = rayQueryGetIntersectionTEXT(rq, true);
 		h.prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
 		h.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+		uint pn = GetPrim(mask, h.prim).normal;
+		vec3 n = vec3(float(pn & 1023u), float((pn >> 10) & 1023u), float((pn >> 20) & 1023u)) / 511.0 - vec3(512.0 / 511.0);
+		n = mat3(rayQueryGetIntersectionObjectToWorldEXT(rq, true)) * n;
+		float len = length(n);
+		if (len > 1e-6)
+			h.n = n / len;
+		/* Either side of a triangle is drawn: the normal is the side the ray met. */
+		if (dot(h.n, dir) > 0.0)
+			h.n = -h.n;
 	}
 	return h;
 }
@@ -228,9 +248,21 @@ vec3 ShadeHit(Hit h, vec3 P)
 	vec3 col;
 
 	/* The static world has no colours of its own: it takes the light level of
-	 * the surfaces on screen, and no fog but the fade at the ray's reach. */
+	 * the surfaces on screen, and no fog but the fade at the ray's reach. Where
+	 * the scene is lit by the light Harry carries, that level falls away from
+	 * it and from surfaces turned from it, as the game's own vertex light does:
+	 * what the light does not reach is as dark in a mirror as on screen. */
 	if (h.mask == MASK_WORLD)
-		vc = vec4(unpackUnorm4x8(uint(pc.flags.z)).rgb, 0.0);
+	{
+		vec3 amb = unpackUnorm4x8(uint(pc.flags.z)).rgb;
+		if ((pc.flags.x & 4) != 0)
+		{
+			vec3 Lw = pc.lightPos.xyz - P;
+			float dw = length(Lw);
+			amb *= (1.0 - smoothstep(0.3, 1.0, dw / pc.coneDir.w)) * (0.35 + 0.65 * max(dot(h.n, Lw / max(dw, 1e-4)), 0.0));
+		}
+		vc = vec4(amb, 0.0);
+	}
 
 	if ((p.flags & 1u) == 0u)
 	{
@@ -238,6 +270,9 @@ vec3 ShadeHit(Hit h, vec3 P)
 		albedo = PrimTexel(p, h.bary, solid, blended);
 		/* PSX texture modulation: vertex colour 128 leaves the texel as is. */
 		col = min(albedo * vc.rgb * 2.0, vec3(1.0));
+		/* The lit shaders add the beam onto the texel as its vertex colour
+		 * left it, so a face the game drew black stays black in the beam. */
+		albedo = col;
 	}
 	else
 	{
@@ -247,8 +282,8 @@ vec3 ShadeHit(Hit h, vec3 P)
 
 	if ((pc.flags.x & 4) != 0)
 	{
-		float lit = FlashlightAt(P);
-		col *= (pc.flColor.w > 0.5) ? 0.49 : 0.15;
+		float lit = FlashlightAt(P, h.n);
+		col *= ((pc.flags.x & 8) != 0) ? 0.3 : ((pc.flColor.w > 0.5) ? 0.49 : 0.15);
 		if (lit > 0.0)
 		{
 			if ((pc.flags.x & 1) != 0)
@@ -345,15 +380,14 @@ void main()
 			vec3 R = reflect(V, N);
 			float tmin = pc.bias + length(P) * pc.biasRel;
 			float reach = float(pc.flags.y);
-			/* The static world is the same whether a surface is on screen or
-			 * not, so it is what a mirror shows of the level: a wall must not
-			 * change its look as it leaves the picture. The frame's triangles
-			 * add what the world lacks, the characters above all, where they
-			 * are clearly in front. */
+			/* A surface that is on screen is shown as the screen shows it:
+			 * the frame's triangle carries its real colours, the game's own
+			 * light on it included. The static world fills in what the frame
+			 * does not hold (behind and beside the camera), lit by estimate. */
 			Hit hf = Nearest(MASK_FRAME, P, R, tmin, reach);
 			Hit hw = Nearest(MASK_WORLD, P, R, tmin, reach);
 			Hit h = hw;
-			if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t - (4.0 + hf.t * 0.02)))
+			if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t + (4.0 + hf.t * 0.02)))
 				h = hf;
 			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
 		}

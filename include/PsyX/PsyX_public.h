@@ -131,6 +131,7 @@ typedef struct PsyXReflectiveTexture
 	float			roughness;	/* 0 = mirror sharp .. 1 = widest blur */
 	unsigned char	rows;		/* palette rows from clutRow0 that belong to it (16 for a map slot) */
 	unsigned char	byPage;
+	unsigned char	wave;		/* water: the reflection ripples */
 	unsigned char	page5;		/* tpage X/Y, GrVertex page bits 0-4 */
 	unsigned char	uvLo[2], uvHi[2];
 } PsyXReflectiveTexture;
@@ -241,6 +242,10 @@ extern PsyX_SfxOverrideFn			g_PsyX_SfxOverride;
  * g_PsyX_FlashlightActive). g_PsyX_FlashlightActive defaults 0 so nothing is lit
  * until the game pushes a valid light for the frame. */
 extern int							g_PsyX_FlashlightActive;     /* 1 = push light this frame */
+/* 1 = this frame's light is a flame: it shines every way from FlashlightPos,
+ * out to FlashlightPointRange, and only the ray tracer can shadow it. */
+extern int							g_PsyX_FlashlightPoint;
+extern float						g_PsyX_FlashlightPointRange;
 extern float						g_PsyX_FlashlightPos[3];     /* view-space xyz */
 extern float						g_PsyX_FlashlightShadowPos[3]; /* view-space physical light pos for the shadow map (chest/hand); == FlashlightPos in TPS */
 extern float						g_PsyX_FlashlightDir[3];     /* view-space unit dir the cone points along */
