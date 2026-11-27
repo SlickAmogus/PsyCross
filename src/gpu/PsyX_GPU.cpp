@@ -3650,12 +3650,16 @@ static bool DrawSplitWithReflectionLayer(const GPUDrawSplit& split, int splitInd
 	if (first < 0)
 		return false;
 
-	/* The reflection goes down first and the surface's own blend over it, so
-	 * the water's pattern lies on top of what it mirrors. */
+	/* Part of the reflection goes down first and the surface's own blend over
+	 * it, so the water's pattern lies on top of what it mirrors; the rest goes
+	 * over the pattern, which alone hides a subtractive surface's reflection
+	 * almost entirely. */
 	s_inReflLayer = true;
-	GR_RtReflLayer(2);
+	for (int pass = 0; pass < 2; pass++)
 	{
 		int runStart = -1;
+
+		GR_RtReflLayer(pass == 0 ? 3 : 2);
 
 		for (int offset = first; offset <= split.numVerts; offset += 3)
 		{
@@ -3676,9 +3680,12 @@ static bool DrawSplitWithReflectionLayer(const GPUDrawSplit& split, int splitInd
 				runStart = -1;
 			}
 		}
+		if (pass == 0)
+		{
+			GR_RtReflLayer(1);
+			DrawSplit(split, splitIndex);
+		}
 	}
-	GR_RtReflLayer(1);
-	DrawSplit(split, splitIndex);
 	GR_RtReflLayer(0);
 	s_inReflLayer = false;
 	return true;

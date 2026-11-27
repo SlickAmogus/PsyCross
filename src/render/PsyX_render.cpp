@@ -2470,8 +2470,9 @@ extern "C" void PsyX_RtAtlasUnpinAll(void)
  * visibility, 3 the receiver pass itself. +4: the tracer's image holds this
  * frame's reflections. */
 /* 0: a tagged surface mixes its reflection in. 1: this draw shows none.
- * 2: this draw shows the reflection and nothing else. A blended surface is
- * drawn in the last two, one after the other (GR_RtReflLayer). */
+ * 2 and 3: this draw shows the reflection and nothing else, the part over
+ * the surface's own blend and the part under it. A blended surface is drawn
+ * in the last three (GR_RtReflLayer). */
 static int s_rtReflLayer = 0;
 
 static int GR_ShadowMode(void)
@@ -2489,7 +2490,7 @@ static int GR_ShadowMode(void)
 			mode = 1;
 	}
 	if (g_PsyX_UseRtReflections && s_rtReflValid && !g_PsxPresentLastFrame)
-		mode += (s_rtReflLayer == 1) ? 0 : ((s_rtReflLayer == 2) ? 12 : 4);
+		mode += (s_rtReflLayer == 1) ? 0 : ((s_rtReflLayer == 2) ? 12 : ((s_rtReflLayer == 3) ? 16 : 4));
 	return mode;
 }
 
@@ -3285,10 +3286,10 @@ int g_PsxFogToBlack = 0;
 	"				vec3 rtAlt = texelFetch(u_rtTex, rtOff, 0).rgb;\n"\
 	"				if (rtAlt.r + rtAlt.g + rtAlt.b > 0.0) rtCol = rtAlt;\n"\
 	"			}\n"\
-	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit). */\
+	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit); 16 and up is the part of it under the surface's own blend, 12 the part over. */\
 	/* Water is not glass: what it mirrors comes back through the murk, brown-green and a little dimmer. */\
 	"			if (rtTag >= 64.0) rtCol = rtCol * vec3(0.80, 0.74, 0.48) + vec3(0.014, 0.016, 0.008);\n"\
-	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight : mix(fragColor.rgb, rtCol, rtWeight);\n"\
+	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight * ((u_shadowOn >= 16) ? 0.3 : 0.7) : mix(fragColor.rgb, rtCol, rtWeight);\n"\
 	"		}\n"\
 	"#endif\n"\
 	"		float fogAmt = clamp(v_fogAmount * u_fogStrength, 0.0, 1.0);\n"\
