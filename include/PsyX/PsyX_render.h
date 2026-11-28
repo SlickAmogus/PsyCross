@@ -401,7 +401,8 @@ extern int			GR_RtReflectionsDrawn(void);
 extern void			GR_RtReflLayer(int layer);
 extern void			GR_RtReceiverOffset(int on);
 extern int			GR_RtPassBegin(void);
-extern void			GR_RtPassEnd(int shadows, int reflections);
+extern void			GR_RtPassEnd(int shadows, int reflections, int ao);
+extern int			GR_RtAoActive(void);
 
 extern void			GR_PushDebugLabel(const char* label);
 extern void			GR_PopDebugLabel();

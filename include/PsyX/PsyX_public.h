@@ -118,6 +118,11 @@ extern int							GR_RtWarmUp(void);
 /* Ray-traced reflections on the surfaces PsyX_SetReflectiveTextures names.
  * Same requirements as the shadows; independent of them and of the flashlight. */
 extern int							g_PsyX_UseRtReflections;
+extern int							g_PsyX_UseRtAo;
+extern int							g_PsyX_RtAoSamples;
+extern float						g_PsyX_RtAoRadius;
+extern float						g_PsyX_RtAoStrength;
+extern int							g_PsyX_RtScaleDiv;
 
 /* A world texture that reflects, as the prims that use it carry it. A map
  * texture slot is the clut word's X bits and the first of its 16 palette rows

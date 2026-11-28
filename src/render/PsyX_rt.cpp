@@ -144,6 +144,7 @@ struct RtTracePush
 	float    fogColor[4];
 	int32_t  flags[4];
 	float    viewToWorld[12];
+	float    ao[4];
 };
 
 struct RtBlurPush
@@ -152,6 +153,7 @@ struct RtBlurPush
 	int32_t dir[2];
 	int32_t radius;
 	int32_t roughStep;
+	int32_t aoRadius;
 };
 
 static struct
@@ -1307,6 +1309,8 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	tp.fogColor[3] = params->fogStrength;
 	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0) | (params->lampOn ? 16 : 0);
 	tp.flags[1] = (int32_t)params->reflectReach;
+	tp.ao[0] = (float)params->aoSamples;
+	tp.ao[1] = params->aoRadius;
 	/* Water ripples by the world position of each point of it, so the
 	 * waves stay on the water as the camera moves: the inverse of the
 	 * world's view transform. Without one (no world sent) it stays flat. */
@@ -1359,6 +1363,8 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	/* A fixed fraction of the picture, so a rough surface looks the same at
 	 * any render size. */
 	bp.roughStep = params->reflections ? ((rt.height + 180) / 360) : 0;
+	/* Few rays a pixel leave grain; this is what takes it out. */
+	bp.aoRadius = (params->aoSamples > 0) ? 4 : 0;
 	vkCmdBindPipeline(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipe);
 	vkCmdBindDescriptorSets(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipeLayout, 0, 1, &rt.blurSetH, 0, NULL);
 	vkCmdPushConstants(rt.cmd, rt.blurPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bp), &bp);

@@ -4233,7 +4233,7 @@ static void DrawReflectiveReceivers(const GPUDrawSplit& split, int splitIndex)
 	}
 }
 
-static void DrawRt(bool shadows, bool reflections)
+static void DrawRt(bool shadows, bool reflections, bool ao)
 {
 	const unsigned int perfSplits = g_PsxPerfSplits;
 
@@ -4243,7 +4243,7 @@ static void DrawRt(bool shadows, bool reflections)
 	for (int i = 1; i <= g_splitIndex; i++)
 	{
 		if (ShadowSplitCanCast(g_splits[i]))
-			CollectRtCasters(g_splits[i], reflections);
+			CollectRtCasters(g_splits[i], reflections || ao);
 		else if (reflections && g_splits[i].kind == GPU_SPLIT_MODERN && (g_splits[i].modernHandle & 0x80000000u))
 			CollectRtSkin(g_splits[i].modernHandle);
 	}
@@ -4280,7 +4280,7 @@ static void DrawRt(bool shadows, bool reflections)
 		else if (reflections)
 			DrawReflectiveReceivers(s, i);
 	}
-	GR_RtPassEnd(shadows ? 1 : 0, reflections ? 1 : 0);
+	GR_RtPassEnd(shadows ? 1 : 0, reflections ? 1 : 0, ao ? 1 : 0);
 	g_PsxPerfSplits = perfSplits;
 }
 
@@ -4359,13 +4359,14 @@ void DrawAllSplits()
 		const bool shadows      = GR_FlashlightShadowActive() != 0;
 		const bool rtShadows    = shadows && GR_RtShadowsActive();
 		const bool rtReflections = reflectiveTris > 0 && GR_RtReflectionsActive();
+		const bool rtAo         = GR_RtAoActive() != 0;
 
-		if (shadows || rtReflections)
+		if (shadows || rtReflections || rtAo)
 			GR_GpuBucket(0);
 		/* The ray tracer runs for its shadows, for reflections on a frame
 		 * that has a reflective surface in it, or both in one pass. */
-		if (rtShadows || rtReflections)
-			DrawRt(rtShadows, rtReflections);
+		if (rtShadows || rtReflections || rtAo)
+			DrawRt(rtShadows, rtReflections, rtAo);
 		if (shadows && !rtShadows)
 		{
 			bool passBegun = false;

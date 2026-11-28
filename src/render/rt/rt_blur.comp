@@ -23,6 +23,7 @@ layout(push_constant) uniform Params
 	ivec2 dir;
 	int   radius;         /* visibility */
 	int   roughStep;      /* reflection: pixels of radius per roughness level */
+	int   aoRadius;       /* ambient occlusion, which a surface that reflects nothing holds in rgb */
 } pc;
 
 /* The tag the receiver pass stored above 1.0 in the G-buffer alpha: reflection
@@ -51,7 +52,9 @@ void main()
 	float zTol = 1.0 / (0.02 * g.z + 1.0);
 	int rough = RoughLevel(g.a);
 	int rgbRadius = (rough > 0) ? rough * pc.roughStep : 0;
-	int reach = max(pc.radius, rgbRadius);
+	bool aoPix = (rough < 0) && (pc.aoRadius > 0);
+	int reach = max(max(pc.radius, rgbRadius), aoPix ? pc.aoRadius : 0);
+	float sigmaO = max(float(pc.aoRadius) * 0.5, 0.5);
 
 	float sigmaA = max(float(pc.radius) * 0.5, 0.5);
 	float sigmaC = max(float(rgbRadius) * 0.5, 0.5);
@@ -74,6 +77,12 @@ void main()
 			float w = exp(-float(i * i) / (2.0 * sigmaA * sigmaA)) * depth;
 			sumA += s.a * w;
 			wA += w;
+		}
+		if (aoPix && abs(i) <= pc.aoRadius && RoughLevel(gq.a) < 0)
+		{
+			float w = exp(-float(i * i) / (2.0 * sigmaO * sigmaO)) * depth;
+			sumC += s.rgb * w;
+			wC += w;
 		}
 		if (abs(i) <= rgbRadius && RoughLevel(gq.a) == rough)
 		{
