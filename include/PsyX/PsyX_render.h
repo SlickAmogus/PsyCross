@@ -399,6 +399,7 @@ extern int			GR_RtReflectionsEnabled(void);
 extern int			GR_RtReflectionsActive(void);
 extern int			GR_RtReflectionsDrawn(void);
 extern void			GR_RtReflLayer(int layer);
+extern void			GR_RtReceiverOffset(int on);
 extern int			GR_RtPassBegin(void);
 extern void			GR_RtPassEnd(int shadows, int reflections);
 

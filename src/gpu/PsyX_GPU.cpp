@@ -3626,6 +3626,10 @@ static bool s_itemTransparencyPass = false;
 
 void DrawSplit(const GPUDrawSplit& split, int splitIndex);
 
+/* A blended reflective surface is being drawn into the ray tracer's receiver
+ * pass (DrawReflectiveReceivers). */
+static bool s_rtReceiverRun = false;
+
 /* A reflective surface that is drawn blended (the sewer water is a
  * subtractive layer, a window an averaged one) cannot carry its reflection
  * inside its own colour: the blend would subtract or halve it, and a bright
@@ -3758,7 +3762,7 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 	 * off the cache is already 0 and GR_SetDepthFuncAlways early-returns without
 	 * touching glDepthFunc, so pixels stay byte-identical. (depthMode is always
 	 * DISABLED when off.) */
-	GR_SetDepthFuncAlways(g_PsxUsePgxp && g_PsxWorldDepthAlways &&
+	GR_SetDepthFuncAlways(g_PsxUsePgxp && g_PsxWorldDepthAlways && !s_rtReceiverRun &&
 	                      split.depthMode == SPLIT_DEPTH_WORLD && split.blendMode == BM_NONE);
 
 	if (g_PsxDbgAddMode == 2 && isAdditive)
@@ -4203,7 +4207,17 @@ static void DrawReflectiveReceivers(const GPUDrawSplit& split, int splitIndex)
 			run.blendMode = BM_NONE;
 			run.startVertex = split.startVertex + runStart;
 			run.numVerts = offset - runStart;
+			/* Depth tested, never the static world's painter rule: the water
+			 * is drawn late and untested on screen, and as a receiver it took
+			 * every pixel its quads cover. Whoever stood over it (on a grating
+			 * above the sewer water) was then shadowed as the water under
+			 * them is, through the grating. Pulled a little toward the eye,
+			 * since it lies on the floor it covers. */
+			s_rtReceiverRun = true;
+			GR_RtReceiverOffset(1);
 			DrawSplit(run, splitIndex);
+			GR_RtReceiverOffset(0);
+			s_rtReceiverRun = false;
 			runStart = -1;
 		}
 	}
