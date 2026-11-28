@@ -454,6 +454,15 @@ void main()
 			vec3 R = reflect(V, N);
 			if (pc.flags.w != 0 && g.a > 1.5)
 			{
+				/* Water lies level. The normal worked out from its pixels
+				 * follows each of its triangles, whose corners are only as
+				 * exact as the PS1's arithmetic: every triangle mirrored at
+				 * its own slight tilt, and the picture broke along their
+				 * edges. The world's up, seen from the camera, is one normal
+				 * for all of it. */
+				vec3 up = normalize(pc.toWorld[1].xyz);
+				N = (dot(up, P) > 0.0) ? -up : up;
+				R = reflect(V, N);
 				vec3 Rw = reflect(V, WaveNormal(P, N));
 				/* A wave cannot throw the ray into the water. */
 				if (dot(Rw, N) > 0.02)
