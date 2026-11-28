@@ -4002,11 +4002,16 @@ static void ResolvePick()
 			if (!hasView)
 				continue;
 			depth = b0 * v[0].vsz + b1 * v[1].vsz + b2 * v[2].vsz;
-			if (best.hit && depth >= bestDepth)
+			/* Later in the list is drawn over: what lies on a surface (a
+			 * stain, a decal) is at its depth and must win the tie. */
+			if (best.hit && depth > bestDepth + 1.0f + bestDepth * 0.002f)
 				continue;
 
 			best.hit      = 1;
-			best.page     = (unsigned short)v[0].page;
+			/* A pool array layer in the page is not tpage bits: read as such
+			 * it said "untextured" for every texture of a map drawn that way. */
+			best.pool     = RtPageIsArray(v[0].page) ? 1 : 0;
+			best.page     = best.pool ? 0 : (unsigned short)v[0].page;
 			best.clut     = (unsigned short)v[0].clut;
 			best.blend    = (int)s.blendMode;
 			best.replaced = (s.texFormat == TF_32_BIT_RGBA);

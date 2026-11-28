@@ -165,6 +165,7 @@ typedef struct PsyXPickResult
 	int				clut;		/* prim clut word */
 	int				blend;		/* BlendMode of the split */
 	int				replaced;	/* drawn from a replacement (hi-res / pool) texture */
+	int				pool;		/* its texture is a layer of the pool array: page says nothing, the clut word names it */
 	unsigned char	u[3], v[3];
 	unsigned char	uvLo[2], uvHi[2];
 	unsigned char	rgb[3];
