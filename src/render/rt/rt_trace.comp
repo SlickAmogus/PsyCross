@@ -452,6 +452,7 @@ void main()
 		{
 			vec3 V = normalize(P);
 			vec3 R = reflect(V, N);
+			float angleWeight = 1.0;
 			if (pc.flags.w != 0 && g.a > 1.5)
 			{
 				/* Water lies level. The normal worked out from its pixels
@@ -463,6 +464,9 @@ void main()
 				vec3 up = normalize(pc.toWorld[1].xyz);
 				N = (dot(up, P) > 0.0) ? -up : up;
 				R = reflect(V, N);
+				/* Weak head-on, strong at a glancing angle: the lit shaders'
+				 * own curve, which they leave to this for water. */
+				angleWeight = 0.45 + 0.55 * pow(1.0 - abs(dot(N, V)), 2.0);
 				vec3 Rw = reflect(V, WaveNormal(P, N));
 				/* A wave cannot throw the ray into the water. */
 				if (dot(Rw, N) > 0.02)
@@ -493,6 +497,7 @@ void main()
 					refl += pc.flColor.rgb * front * (exp(-d * d / 144.0) + 0.3 * exp(-d * d / 2500.0));
 				}
 			}
+			refl *= angleWeight;
 		}
 	}
 

@@ -3275,6 +3275,8 @@ int g_PsxFogToBlack = 0;
 	"			float rtLen = length(rtN);\n"\
 	"			float rtFacing = (rtLen > 1e-9) ? abs(dot(rtN / rtLen, normalize(rtP))) : 1.0;\n"\
 	"			float rtFresnel = 0.45 + 0.55 * pow(1.0 - rtFacing, 2.0);\n"\
+	/* Water's angle is the tracer's to weigh, by the one level normal it mirrors with: taken per triangle here, each triangle of the surface reflected at its own strength and showed its outline. */\
+	"			if (rtTag >= 64.0) rtFresnel = 1.0;\n"\
 	"			float rtWeight = rtStrength * mix(rtFresnel, 1.0, smoothstep(0.85, 1.0, rtStrength));\n"\
 	"			ivec2 rtPx = ivec2(gl_FragCoord.xy);\n"\
 	"			vec3 rtCol = texelFetch(u_rtTex, rtPx, 0).rgb;\n"\
