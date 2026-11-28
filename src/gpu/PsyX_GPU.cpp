@@ -4058,6 +4058,7 @@ static int    s_rtColourCount;
 static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 {
 	const bool semi = (split.blendMode != BM_NONE);
+	const bool additive = (split.blendMode == BM_ADD || split.blendMode == BM_ADD_QUATER_SOURCE);
 	/* A replacement of a texture that IS in VRAM is read there, as the art
 	 * it replaces. */
 	const bool vramTexels = (split.texFormat != TF_32_BIT_RGBA);
@@ -4069,7 +4070,10 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 		unsigned rgbFog[3];
 		unsigned flags = semi ? PSYX_RT_PRIM_SEMI : 0u;
 
-		if (!ShadowTriangleCanCast(v, semi))
+		/* A prim that only adds light blocks none. The flame of the match is
+		 * one, at the light itself: its opaque texels shadowed whoever held
+		 * it, in the shape of the flame's texture. */
+		if (additive || !ShadowTriangleCanCast(v, semi))
 		{
 			if (!forMirrors || semi || !MirrorTriangleValid(v))
 				continue;
