@@ -676,6 +676,8 @@ static float g_shadowZFar  = 5200.0f;
 int   g_PsyX_FlashlightActive   = 0;
 int   g_PsyX_FlashlightPoint    = 0;
 int   g_PsyX_RtLampOn           = 0;
+/* This frame's water: its clut word + 0x10000, 0 with none in view (set where the reflective triangles are tagged). */
+int   g_PsyX_RtWaveClut         = 0;
 float g_PsyX_FlashlightPointRange = 1280.0f;
 /* PC port: shadow depth pre-pass master gate. The game re-arms this to 1 only
  * during settled gameplay (SysState_Gameplay, no screen fade / cutscene) and it
@@ -3276,21 +3278,11 @@ int g_PsxFogToBlack = 0;
 	"			float rtWeight = rtStrength * mix(rtFresnel, 1.0, smoothstep(0.85, 1.0, rtStrength));\n"\
 	"			ivec2 rtPx = ivec2(gl_FragCoord.xy);\n"\
 	"			vec3 rtCol = texelFetch(u_rtTex, rtPx, 0).rgb;\n"\
-	/* Water (tag bit 6): the picture is read a few pixels aside, by waves that ride the surface's own texture coordinates so they stay on it as the camera moves. u_shadowTexel.y is their clock. */\
-	"			if (rtTag >= 64.0) {\n"\
-	"				float rtT = u_shadowTexel.y;\n"\
-	"				vec2 rtUv = v_texcoord.xy;\n"\
-	"				vec2 rtRip = vec2(sin(rtUv.y * 0.3927 + rtT * 1.7) + sin((rtUv.x + rtUv.y) * 0.19635 + rtT * 1.1),\n"\
-	"				                  cos(rtUv.x * 0.3927 - rtT * 1.3) + cos((rtUv.x - rtUv.y) * 0.19635 + rtT * 0.9));\n"\
-	"				ivec2 rtSize = textureSize(u_rtTex, 0);\n"\
-	"				ivec2 rtOff = clamp(rtPx + ivec2(rtRip * (float(rtSize.y) * 1.5 / max(rtP.z, 64.0))), ivec2(0), rtSize - ivec2(1));\n"\
-	"				vec3 rtAlt = texelFetch(u_rtTex, rtOff, 0).rgb;\n"\
-	"				if (rtAlt.r + rtAlt.g + rtAlt.b > 0.0) rtCol = rtAlt;\n"\
-	"			}\n"\
+	/* Water ripples in the tracer: its mirror rays leave a surface bent by the game's own wave tile (rt_trace.comp). */\
 	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit); 16 and up is the part of it under the surface's own blend, 12 the part over. */\
 	/* Water is not glass: what it mirrors comes back through the murk, brown-green and a little dimmer. */\
-	"			if (rtTag >= 64.0) rtCol = rtCol * vec3(0.80, 0.74, 0.48) + vec3(0.014, 0.016, 0.008);\n"\
-	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight * ((u_shadowOn >= 16) ? 0.25 : 0.6) : mix(fragColor.rgb, rtCol, rtWeight);\n"\
+	"			if (rtTag >= 64.0) rtCol = rtCol * vec3(0.80, 0.74, 0.48);\n"\
+	"			fragColor.rgb = (u_shadowOn >= 12) ? rtCol * rtWeight * ((u_shadowOn >= 16) ? 0.2 : 0.5) : mix(fragColor.rgb, rtCol, rtWeight);\n"\
 	"		}\n"\
 	"#endif\n"\
 	"		float fogAmt = clamp(v_fogAmount * u_fogStrength, 0.0, 1.0);\n"\
@@ -7293,6 +7285,7 @@ void GR_RtPassEnd(int shadows, int reflections)
 	p.flashlightOn = (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? 1 : 0;
 	p.lampOn       = (g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint) ? 1 : 0;
 	p.classicStyle = g_PsyX_FlashlightStyle ? 1 : 0;
+	p.waveClut     = g_PsyX_RtWaveClut;
 	p.innerCos     = flInner;
 	p.fogStrength  = g_PsyX_FogStrength;
 	p.reflectReach = g_PsyX_RtReflectReach;

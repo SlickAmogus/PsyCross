@@ -46,7 +46,8 @@ layout(push_constant) uniform Params
 	float innerCos;
 	vec4  flColor;    /* rgb, w = style: 0 modern, 1 classic */
 	vec4  fogColor;   /* rgb, w = fog strength */
-	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on, 8 it is a point light (a flame). y: reflection reach. z: world vertex colour, rgb8 */
+	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on, 8 it is a point light (a flame). y: reflection reach. z: world vertex colour, rgb8. w: the water's clut word + 0x10000, 0 = no ripples */
+	vec4  toWorld[3]; /* rows of view -> world, for the water's ripples */
 } pc;
 
 const float ATLAS_CELL = 256.0;
@@ -338,6 +339,45 @@ vec3 ShadeHit(Hit h, vec3 P)
 
 /* The surface normal at a pixel from its neighbours' positions, taking on each
  * axis the neighbour nearer in depth so an edge does not bend it. */
+/* The water's ripples are the game's own: the 128x32 tile it animates at VRAM
+ * (832,224) (func_8008E5B4), read through the water's palette as its surface
+ * reads it, with brightness taken as height. Laid over the water by world
+ * position, so it has no seams where the surface's quads meet and stays put
+ * as the camera moves. */
+const float WAVE_TEXEL = 10.0; /* world units a texel of the tile covers */
+const float WAVE_TILT  = 0.3;
+
+float WaveTexel(ivec2 t)
+{
+	uint clut = uint(pc.flags.w) & 0xFFFFu;
+	ivec2 clutOrg = ivec2(int(clut & 63u) * 16, int((clut >> 6) & 511u));
+	t = ivec2(t.x & 127, t.y & 31);
+	uint w = VramWord(ivec2(832 + (t.x >> 2), 224 + t.y));
+	uint word = VramWord(clutOrg + ivec2(int((w >> uint((t.x & 3) * 4)) & 15u), 0));
+	return dot(vec3(float(word & 31u), float((word >> 5) & 31u), float((word >> 10) & 31u)), vec3(0.299, 0.587, 0.114)) / 31.0;
+}
+
+float WaveAt(vec3 P)
+{
+	vec2 uv = vec2(dot(pc.toWorld[0].xyz, P) + pc.toWorld[0].w, dot(pc.toWorld[2].xyz, P) + pc.toWorld[2].w) / WAVE_TEXEL - 0.5;
+	ivec2 i = ivec2(floor(uv));
+	vec2 f = uv - vec2(i);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(WaveTexel(i), WaveTexel(i + ivec2(1, 0)), f.x),
+	           mix(WaveTexel(i + ivec2(0, 1)), WaveTexel(i + ivec2(1, 1)), f.x), f.y);
+}
+
+vec3 WaveNormal(vec3 P, vec3 N)
+{
+	vec3 e1 = normalize(cross(N, (abs(N.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+	vec3 e2 = cross(N, e1);
+	float hx = WaveAt(P + e1 * WAVE_TEXEL) - WaveAt(P - e1 * WAVE_TEXEL);
+	float hy = WaveAt(P + e2 * WAVE_TEXEL) - WaveAt(P - e2 * WAVE_TEXEL);
+	/* Far off a texel is smaller than a pixel and the tilt is only noise. */
+	float tilt = WAVE_TILT * clamp(1800.0 / max(length(P), 1.0), 0.0, 1.0);
+	return normalize(N - (e1 * hx + e2 * hy) * tilt);
+}
+
 bool PixelNormal(ivec2 px, vec3 P, out vec3 N)
 {
 	vec4 l = texelFetch(u_gbuf, max(px - ivec2(1, 0), ivec2(0)), 0);
@@ -412,6 +452,13 @@ void main()
 		{
 			vec3 V = normalize(P);
 			vec3 R = reflect(V, N);
+			if (pc.flags.w != 0 && g.a > 1.5)
+			{
+				vec3 Rw = reflect(V, WaveNormal(P, N));
+				/* A wave cannot throw the ray into the water. */
+				if (dot(Rw, N) > 0.02)
+					R = Rw;
+			}
 			float tmin = pc.bias + length(P) * pc.biasRel;
 			float reach = float(pc.flags.y);
 			/* A surface that is on screen is shown as the screen shows it:

@@ -36,6 +36,7 @@ typedef struct PsyXRtParams
 	int   flashlightOn;  /* what a mirror shows is lit by the flashlight */
 	int   lampOn;        /* a mirror shows the flashlight's own lamp */
 	int   classicStyle;
+	int   waveClut;      /* water in view: its clut word + 0x10000; its mirror rays ripple */
 	int   pointLight;    /* the light shines every way (a flame), not in a cone */
 	float innerCos;
 	float flColor[3];

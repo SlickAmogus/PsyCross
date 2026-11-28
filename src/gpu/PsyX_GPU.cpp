@@ -3880,6 +3880,8 @@ extern "C" void PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, in
 static inline bool RtPageIsArray(short page) { return (page & 0x4000) != 0; }
 static inline bool RtPageUntextured(short page) { return !RtPageIsArray(page) && (page & TEXCOORD_PAGE_UNTEXTURED) != 0; }
 
+extern int g_PsyX_RtWaveClut;
+
 static int ReflectLevelFor(const GrVertex* v)
 {
 	const unsigned clut = (unsigned short)v->clut;
@@ -3909,6 +3911,8 @@ static int ReflectLevelFor(const GrVertex* v)
 			int rough    = (int)(r.roughness * 3.0f + 0.5f);
 			strength = strength < 1 ? 1 : (strength > 15 ? 15 : strength);
 			rough    = rough < 0 ? 0 : (rough > 3 ? 3 : rough);
+			if (r.wave)
+				g_PsyX_RtWaveClut = 0x10000 | (int)clut;
 			return strength | (rough << 4) | (r.wave ? 64 : 0);
 		}
 	}
@@ -3920,6 +3924,7 @@ static int TagReflectiveTriangles()
 {
 	int tagged = 0;
 
+	g_PsyX_RtWaveClut = 0;
 	if (s_reflectiveCount == 0)
 		return 0;
 	for (int i = 1; i <= g_splitIndex; i++)

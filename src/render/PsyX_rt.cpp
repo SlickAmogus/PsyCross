@@ -143,6 +143,7 @@ struct RtTracePush
 	float    flColor[4];
 	float    fogColor[4];
 	int32_t  flags[4];
+	float    viewToWorld[12];
 };
 
 struct RtBlurPush
@@ -770,6 +771,13 @@ static int RtCreatePipelines(void)
 	pli.pPushConstantRanges = &range;
 	pli.pSetLayouts = &rt.traceLayout;
 	range.size = sizeof(RtTracePush);
+	{
+		VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+		vkGetPhysicalDeviceProperties2(rt.physical, &props);
+		if (props.properties.limits.maxPushConstantsSize < sizeof(RtTracePush))
+			return RtFail("the GPU takes %u bytes of shader constants, the tracer needs %u",
+			              (unsigned)props.properties.limits.maxPushConstantsSize, (unsigned)sizeof(RtTracePush));
+	}
 	if (vkCreatePipelineLayout(rt.device, &pli, NULL, &rt.tracePipeLayout) != VK_SUCCESS)
 		return 0;
 	pli.pSetLayouts = &rt.blurLayout;
@@ -1299,6 +1307,34 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	tp.fogColor[3] = params->fogStrength;
 	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0) | (params->lampOn ? 16 : 0);
 	tp.flags[1] = (int32_t)params->reflectReach;
+	/* Water ripples by the world position of each point of it, so the
+	 * waves stay on the water as the camera moves: the inverse of the
+	 * world's view transform. Without one (no world sent) it stays flat. */
+	{
+		const float* m = rt.worldToView;
+		const double det = (double)m[0] * (m[5] * m[10] - m[6] * m[9]) - (double)m[1] * (m[4] * m[10] - m[6] * m[8]) +
+		                   (double)m[2] * (m[4] * m[9] - m[5] * m[8]);
+		if (params->waveClut != 0 && fabs(det) > 1e-9)
+		{
+			double inv[9];
+			inv[0] = (m[5] * m[10] - m[6] * m[9]) / det;
+			inv[1] = (m[2] * m[9] - m[1] * m[10]) / det;
+			inv[2] = (m[1] * m[6] - m[2] * m[5]) / det;
+			inv[3] = (m[6] * m[8] - m[4] * m[10]) / det;
+			inv[4] = (m[0] * m[10] - m[2] * m[8]) / det;
+			inv[5] = (m[2] * m[4] - m[0] * m[6]) / det;
+			inv[6] = (m[4] * m[9] - m[5] * m[8]) / det;
+			inv[7] = (m[1] * m[8] - m[0] * m[9]) / det;
+			inv[8] = (m[0] * m[5] - m[1] * m[4]) / det;
+			for (int r = 0; r < 3; r++)
+			{
+				for (int c = 0; c < 3; c++)
+					tp.viewToWorld[r * 4 + c] = (float)inv[r * 3 + c];
+				tp.viewToWorld[r * 4 + 3] = (float)-(inv[r * 3 + 0] * m[3] + inv[r * 3 + 1] * m[7] + inv[r * 3 + 2] * m[11]);
+			}
+			tp.flags[3] = params->waveClut;
+		}
+	}
 	{
 		uint32_t packed = 0;
 		for (int i = 0; i < 3; i++)
