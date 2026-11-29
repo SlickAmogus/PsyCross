@@ -3309,6 +3309,21 @@ int g_PsxFogToBlack = 0;
 	"				if (flFade > 1.5) { flFade -= 2.0; if (u_flashlightOn < 2) cone *= smoothstep(0.0, 16.0, dot(flP - u_flLightPos, flDir)); }\n"\
 	"				vec3 fl = u_flColor * (cone * atten * ndl * shadow);\n"\
 	"				fragColor.rgb += flAlbedo * fl * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
+	/* A surface listed in rt_materials.txt gleams where the light catches it: a highlight from the flashlight or the flame, as tight as its roughness allows and as strong as its strength. Seen from above in the dark, its reflection holds only the unlit ceiling, and the gleam is what reads as metal or a wet floor. Water has its own look and goes without. */\
+	"#ifndef SH_LEAN\n"\
+	"				if (v_texcoord.w > 1.5 && v_texcoord.w < 128.0) {\n"\
+	"					float spTag = floor(v_texcoord.w * 0.5);\n"\
+	"					float spStr = (spTag - floor(spTag / 16.0) * 16.0) / 15.0;\n"\
+	"					float spRough = (floor(spTag / 16.0) - floor(spTag / 64.0) * 4.0) / 3.0;\n"\
+	"					vec3 spN = cross(dFdx(flP), dFdy(flP));\n"\
+	"					spN = (dot(spN, spN) > 1e-12) ? normalize(spN) : vec3(0.0, 0.0, -1.0);\n"\
+	"					if (dot(spN, flP) > 0.0) spN = -spN;\n"\
+	"					vec3 spH = normalize(L + normalize(-flP));\n"\
+	"					float spShin = mix(256.0, 12.0, spRough);\n"\
+	"					float sp = pow(max(dot(spN, spH), 0.0), spShin) * (spShin + 8.0) / 25.0;\n"\
+	"					fragColor.rgb += u_flColor * (cone * atten * shadow * spStr * sp * 0.5 * (1.0 - clamp(flFade, 0.0, 1.0)));\n"\
+	"				}\n"\
+	"#endif\n"\
 	"			}\n"\
 	"		}\n"\
 	/* Ray-traced reflection on a tagged surface (v_texcoord.w carries the tag above the dither bit). Weak head-on and strong at a glancing angle, except on a full mirror. */\
