@@ -67,6 +67,19 @@ void main()
 	}
 
 	int kind = Kind(g.a);
+	/* How far apart neighbouring pixels of this surface lie, the smaller of
+	 * each side's step so an edge does not count. A railing a hand in front
+	 * of a wall is another surface: a tolerance that scaled with depth alone
+	 * let each take the other's history, and the railing trailed. */
+	float fp = 0.0;
+	for (int a = 0; a < 2; a++)
+	{
+		ivec2 o = (a == 0) ? ivec2(1, 0) : ivec2(0, 1);
+		float s0 = length(texelFetch(u_gbuf, clamp(px + o, ivec2(0), pc.size - 1), 0).xyz - g.xyz);
+		float s1 = length(texelFetch(u_gbuf, clamp(px - o, ivec2(0), pc.size - 1), 0).xyz - g.xyz);
+		fp = max(fp, min(s0, s1));
+	}
+	fp = min(fp, 0.03 * g.z);
 	vec4 hist = vec4(0.0);
 	vec3 giHist = vec3(0.0);
 	float found = 0.0;
@@ -83,7 +96,7 @@ void main()
 			              pc.prevProj.z * Pp.y / Pp.z + pc.prevProj.w) - 0.5;
 			ivec2 q0 = ivec2(floor(q));
 			vec2 f = q - vec2(q0);
-			float tol = 3.0 + 0.03 * Pp.z;
+			float tol = 3.0 + 2.0 * fp;
 
 			for (int j = 0; j < 2; j++)
 			{
@@ -152,7 +165,8 @@ void main()
 				for (int dx = -2; dx <= 2; dx++)
 				{
 					ivec2 t = clamp(px + ivec2(dx, dy), ivec2(0), pc.size - 1);
-					if (Kind(texelFetch(u_gbuf, t, 0).a) != kind)
+					vec4 gt = texelFetch(u_gbuf, t, 0);
+					if (Kind(gt.a) != kind || length(gt.xyz - g.xyz) > 3.0 + 1.5 * fp * float(abs(dx) + abs(dy)))
 						continue;
 					vec3 s = texelFetch(u_giRaw, t, 0).rgb;
 					g1 += s; g2 += s * s;

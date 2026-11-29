@@ -396,6 +396,18 @@ vec3 ShadeHit(Hit h, vec3 P)
 	return mix(col, pc.fogColor.rgb, fog);
 }
 
+/* Brightness above the knee is rolled off towards cap, hue kept: a light seen
+ * in a mirror stays the brightest thing in it without flaring past it. */
+vec3 SoftCap(vec3 c, float cap)
+{
+	float m = max(c.r, max(c.g, c.b));
+	float knee = 0.6 * cap;
+	if (m <= knee)
+		return c;
+	float over = m - knee;
+	return c * ((knee + over / (1.0 + over / (cap - knee))) / m);
+}
+
 /* The additive prims a ray passes before tmax, summed as the screen adds them:
  * order does not matter to a sum, so none is confirmed and every one is seen. */
 vec3 Glow(vec3 origin, vec3 dir, float tmin, float tmax)
@@ -687,8 +699,11 @@ void main()
 			if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t + (4.0 + hf.t * 0.02)))
 				h = hf;
 			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
+			/* Lights seen in the mirror, kept apart to be capped: summed
+			 * sprites and the halo over them read as a sheen on water. */
+			vec3 lit = vec3(0.0);
 			if ((pc.flags.x & 32) != 0)
-				refl += Glow(P, R, tmin, (h.t >= 0.0) ? h.t : reach);
+				lit += Glow(P, R, tmin, (h.t >= 0.0) ? h.t : reach);
 			/* The flashlight itself: a mirror ray that passes its lens from
 			 * the front, with nothing nearer in the way, shows the lamp. */
 			if ((pc.flags.x & 16) != 0)
@@ -699,7 +714,7 @@ void main()
 				{
 					float d = length(toL - R * tL);
 					float front = smoothstep(0.0, 0.4, dot(-R, pc.coneDir.xyz));
-					refl += pc.flColor.rgb * front * (exp(-d * d / 144.0) + 0.3 * exp(-d * d / 2500.0));
+					lit += pc.flColor.rgb * front * (exp(-d * d / 144.0) + 0.3 * exp(-d * d / 2500.0));
 				}
 			}
 			/* A flame lights the air round it: its glow shows in a mirror
@@ -711,10 +726,15 @@ void main()
 				if (tL > 0.0 && (h.t < 0.0 || tL < h.t + 64.0))
 				{
 					float d = length(toL - R * tL);
-					refl += pc.flColor.rgb * (0.35 * exp(-d * d / 1600.0) + 0.12 * exp(-d * d / 14400.0));
+					lit += pc.flColor.rgb * (0.35 * exp(-d * d / 1600.0) + 0.12 * exp(-d * d / 14400.0));
 				}
 			}
+			bool water = pc.flags.w != 0 && g.a > 1.5;
+			refl += SoftCap(lit, water ? 0.5 : 1.0);
 			refl *= angleWeight;
+			/* Water is dull: nothing in it, light or lit wall, shines like glass. */
+			if (water)
+				refl = SoftCap(refl, 0.7);
 		}
 	}
 
