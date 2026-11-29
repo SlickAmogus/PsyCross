@@ -1038,6 +1038,19 @@ int PsyX_RT_CasterCount(void)
 	return rt.numTris;
 }
 
+int PsyX_RT_ViewUp(float up[3])
+{
+	const float* m = rt.worldToView;
+	const float  len = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+
+	if (!(len > 1e-6f))
+		return 0;
+	up[0] = m[1] / len;
+	up[1] = m[5] / len;
+	up[2] = m[9] / len;
+	return 1;
+}
+
 /* A triangle's face normal, 10 bits an axis, in the space its positions are in. */
 static uint32_t RtPackNormal(const float* a, const float* b, const float* c)
 {
@@ -1491,6 +1504,7 @@ unsigned    PsyX_RT_MaskTexture(void) { return 0; }
 unsigned    PsyX_RT_AtlasTexture(void) { return 0; }
 void        PsyX_RT_BeginCasters(void) {}
 int         PsyX_RT_CasterCount(void) { return 0; }
+int         PsyX_RT_ViewUp(float up[3]) { (void)up; return 0; }
 void        PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
                               const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3)
 { (void)p0; (void)p1; (void)p2; (void)uv6; (void)pageClut; (void)flags; (void)rgbFog3; }

@@ -4175,14 +4175,40 @@ extern "C" void PsyX_RtAddGlowSprite(const float corners[4][3], const unsigned c
 	s.rgb      = (unsigned)rgb * 0x010101u;
 }
 
+/* The sprite faces the camera, and the ray a level mirror (the water, a
+ * floor) sends up toward it runs nearly along its face whenever the camera
+ * looks down at an angle: it was not seen at all. The mirror is shown the
+ * sprite as it would face the camera's mirror image, the quad reflected
+ * through the level plane, with its rows swapped so the mirror still turns
+ * the flame upside down. */
 static void CollectRtGlowSprites(void)
 {
 	static const int tri[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
+	float up[3];
+	const bool level = PsyX_RT_ViewUp(up) != 0;
 
 	for (int n = 0; n < s_glowSpriteCount; n++)
 	{
-		const RtGlowSprite& s = s_glowSprites[n];
+		RtGlowSprite s = s_glowSprites[n];
 		const unsigned rgbFog[3] = { s.rgb, s.rgb, s.rgb };
+
+		if (level)
+		{
+			static const int swapRow[4] = { 2, 3, 0, 1 };
+			float c[3], corners[4][3];
+
+			for (int a = 0; a < 3; a++)
+				c[a] = (s.corners[0][a] + s.corners[1][a] + s.corners[2][a] + s.corners[3][a]) * 0.25f;
+			for (int k = 0; k < 4; k++)
+			{
+				const float* src = s.corners[swapRow[k]];
+				const float o[3] = { src[0] - c[0], src[1] - c[1], src[2] - c[2] };
+				const float h = o[0] * up[0] + o[1] * up[1] + o[2] * up[2];
+				for (int a = 0; a < 3; a++)
+					corners[k][a] = c[a] + o[a] - 2.0f * h * up[a];
+			}
+			memcpy(s.corners, corners, sizeof(corners));
+		}
 
 		for (int k = 0; k < 2; k++)
 		{

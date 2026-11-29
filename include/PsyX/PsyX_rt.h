@@ -86,6 +86,9 @@ unsigned    PsyX_RT_AtlasTexture(void);
 
 void        PsyX_RT_BeginCasters(void);
 int         PsyX_RT_CasterCount(void);
+/* The world's vertical axis in view space, as the static world was last
+ * placed. 0 = not known yet. */
+int         PsyX_RT_ViewUp(float up[3]);
 void        PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
                               const float* uv6, unsigned pageClut, unsigned flags, const unsigned* rgbFog3);
 

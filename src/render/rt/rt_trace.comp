@@ -624,6 +624,18 @@ void main()
 					refl += pc.flColor.rgb * front * (exp(-d * d / 144.0) + 0.3 * exp(-d * d / 2500.0));
 				}
 			}
+			/* A flame lights the air round it: its glow shows in a mirror
+			 * even where the hand holding it hides the flame itself. */
+			if ((pc.flags.x & 12) == 12)
+			{
+				vec3 toL = pc.lightPos.xyz - P;
+				float tL = dot(toL, R);
+				if (tL > 0.0 && (h.t < 0.0 || tL < h.t + 64.0))
+				{
+					float d = length(toL - R * tL);
+					refl += pc.flColor.rgb * (0.35 * exp(-d * d / 1600.0) + 0.12 * exp(-d * d / 14400.0));
+				}
+			}
 			refl *= angleWeight;
 		}
 	}
