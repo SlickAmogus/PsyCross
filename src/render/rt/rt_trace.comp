@@ -82,10 +82,23 @@ vec3 PrimTexel(Prim p, vec2 bary, out bool solid, out bool blended)
 		 * texture does not bleed in at its edge. */
 		vec2 cell = floor(uv / ATLAS_CELL) * ATLAS_CELL;
 		vec2 inCell = clamp(uv - cell, vec2(0.5), vec2(ATLAS_CELL - 0.5));
-		vec4 c = textureLod(u_atlas, (cell + inCell) / vec2(textureSize(u_atlas, 0)), 0.0);
-		solid = c.a >= 0.5;
-		blended = c.a < 0.99;
-		return c.rgb;
+		/* Weighted by each texel's alpha: a clear texel's colour is whatever
+		 * the image left there (often white), and plain filtering mixed it into
+		 * the cutout edges of a ladder or grating as a bright outline. */
+		vec2 st = cell + inCell - 0.5;
+		ivec2 i0 = ivec2(floor(st));
+		vec2 f = st - vec2(i0);
+		ivec2 hi = ivec2(cell) + ivec2(ATLAS_CELL) - 1;
+		vec4 c00 = texelFetch(u_atlas, min(i0, hi), 0);
+		vec4 c10 = texelFetch(u_atlas, min(i0 + ivec2(1, 0), hi), 0);
+		vec4 c01 = texelFetch(u_atlas, min(i0 + ivec2(0, 1), hi), 0);
+		vec4 c11 = texelFetch(u_atlas, min(i0 + ivec2(1, 1), hi), 0);
+		vec4 wb = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+		vec4 wa = wb * vec4(c00.a, c10.a, c01.a, c11.a);
+		float a = wa.x + wa.y + wa.z + wa.w;
+		solid = a >= 0.5;
+		blended = a < 0.99;
+		return (c00.rgb * wa.x + c10.rgb * wa.y + c01.rgb * wa.z + c11.rgb * wa.w) / max(a, 1e-4);
 	}
 
 	uint page = p.pageClut & 0xFFFFu;
@@ -343,6 +356,13 @@ vec3 ShadeHit(Hit h, vec3 P)
 	if ((pc.flags.x & 4) != 0)
 	{
 		float lit = FlashlightAt(P, h.n);
+		/* Only the side facing the lamp: the classic beam ignores which way a
+		 * surface faces, which on screen never matters, but the water under a
+		 * floor grating mirrors the grating's underside, and it lit up yellow
+		 * through every hole. The shadow ray cannot catch this, as it leaves
+		 * from the surface itself. */
+		if (dot(h.n, pc.conePos.xyz - P) <= 0.0)
+			lit = 0.0;
 		/* A character lit per pixel is lit on screen by the game's light and
 		 * the fill the lit shaders compute, neither of which its vertex
 		 * colours carry: it keeps a level near the one it is seen at instead
