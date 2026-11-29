@@ -4273,6 +4273,14 @@ static void DrawRt(bool shadows, bool reflections, bool ao)
 	for (int i = 1; i <= g_splitIndex; i++)
 	{
 		const GPUDrawSplit& s = g_splits[i];
+		/* A skinned character (the stock cast's face-animated head and
+		 * torso, an add-on character) is a mesh of its own: without it here
+		 * the tracer took what stands behind it for the character. */
+		if (s.kind == GPU_SPLIT_MODERN && (s.modernHandle & 0x80000000u))
+		{
+			GR_DrawModernMesh(s.modernHandle, &s.drawenv);
+			continue;
+		}
 		if (!ShadowSplitCanCast(s) || !s.drawenv.dfe)
 			continue;
 		if (s.blendMode == BM_NONE)
