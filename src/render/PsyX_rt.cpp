@@ -163,6 +163,7 @@ struct RtBlurPush
 	int32_t radius;
 	int32_t roughStep;
 	int32_t aoRadius;
+	int32_t useFrames;
 };
 
 static struct
@@ -206,7 +207,7 @@ static struct
 	RtImage          gbuf, mask, raw, tmp, vram, atlas;
 	/* Frame blending: the blended result, and two each of its history and of
 	 * the G-buffer it was made over, swapped every frame. */
-	RtImage          acc, hist[2], pos[2];
+	RtImage          acc, hist[2], pos[2], frames;
 	int              histParity, histValid;
 	float            prevWorldToView[12];
 	float            prevProj[4];
@@ -748,6 +749,7 @@ static int RtCreatePipelines(void)
 		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 	};
 	const VkDescriptorSetLayoutBinding temporalBindings[] = {
 		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
@@ -757,11 +759,12 @@ static int RtCreatePipelines(void)
 		{ 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 	};
 	const VkDescriptorPoolSize poolSizes[] = {
 		{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },
-		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     17 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              10 },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     20 },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              12 },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             2 },
 	};
 	VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
@@ -787,11 +790,11 @@ static int RtCreatePipelines(void)
 	li.pBindings = traceBindings;
 	if (vkCreateDescriptorSetLayout(rt.device, &li, NULL, &rt.traceLayout) != VK_SUCCESS)
 		return 0;
-	li.bindingCount = 3;
+	li.bindingCount = 4;
 	li.pBindings = blurBindings;
 	if (vkCreateDescriptorSetLayout(rt.device, &li, NULL, &rt.blurLayout) != VK_SUCCESS)
 		return 0;
-	li.bindingCount = 7;
+	li.bindingCount = 8;
 	li.pBindings = temporalBindings;
 	if (vkCreateDescriptorSetLayout(rt.device, &li, NULL, &rt.temporalLayout) != VK_SUCCESS)
 		return 0;
@@ -932,13 +935,16 @@ static void RtUpdateDescriptors(void)
 
 	if (rt.acc.view)
 	{
-		VkWriteDescriptorSet t[17];
-		VkDescriptorImageInfo ti[17];
+		VkWriteDescriptorSet t[22];
+		VkDescriptorImageInfo ti[22];
 		int n = 0;
 
 		RtWriteImage(&t[n], &ti[n], rt.blurSetHAcc, 0, sampled, rt.gbuf.view, ro); n++;
 		RtWriteImage(&t[n], &ti[n], rt.blurSetHAcc, 1, sampled, rt.acc.view, gen); n++;
 		RtWriteImage(&t[n], &ti[n], rt.blurSetHAcc, 2, storage, rt.tmp.view, gen); n++;
+		RtWriteImage(&t[n], &ti[n], rt.blurSetHAcc, 3, sampled, rt.frames.view, gen); n++;
+		RtWriteImage(&t[n], &ti[n], rt.blurSetH, 3, sampled, rt.frames.view, gen); n++;
+		RtWriteImage(&t[n], &ti[n], rt.blurSetV, 3, sampled, rt.frames.view, gen); n++;
 		/* Set k reads history k and writes history 1-k. */
 		for (int k = 0; k < 2; k++)
 		{
@@ -949,6 +955,7 @@ static void RtUpdateDescriptors(void)
 			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 4, storage, rt.hist[1 - k].view, gen); n++;
 			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 5, storage, rt.pos[1 - k].view, gen); n++;
 			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 6, storage, rt.acc.view, gen); n++;
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 7, storage, rt.frames.view, gen); n++;
 		}
 		vkUpdateDescriptorSets(rt.device, (uint32_t)n, t, 0, NULL);
 	}
@@ -1038,6 +1045,7 @@ int PsyX_RT_SetSize(int width, int height)
 	RtDestroyImage(&rt.raw);
 	RtDestroyImage(&rt.tmp);
 	RtDestroyImage(&rt.acc);
+	RtDestroyImage(&rt.frames);
 	for (int k = 0; k < 2; k++)
 	{
 		RtDestroyImage(&rt.hist[k]);
@@ -1051,6 +1059,7 @@ int PsyX_RT_SetSize(int width, int height)
 	    !RtCreateImage(&rt.raw, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0) ||
 	    !RtCreateImage(&rt.tmp, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0) ||
 	    !RtCreateImage(&rt.acc, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0) ||
+	    !RtCreateImage(&rt.frames, width, height, VK_FORMAT_R16_SFLOAT, privateUsage, 0, 0) ||
 	    !RtCreateImage(&rt.hist[0], width, height, VK_FORMAT_R16G16B16A16_SFLOAT, privateUsage, 0, 0) ||
 	    !RtCreateImage(&rt.hist[1], width, height, VK_FORMAT_R16G16B16A16_SFLOAT, privateUsage, 0, 0) ||
 	    !RtCreateImage(&rt.pos[0], width, height, VK_FORMAT_R32G32B32A32_SFLOAT, privateUsage, 0, 0) ||
@@ -1377,6 +1386,8 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 		               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
 		RtImageBarrier(rt.acc.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 		               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
+		RtImageBarrier(rt.frames.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
 		for (int k = 0; k < 2; k++)
 		{
 			RtImageBarrier(rt.hist[k].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -1540,6 +1551,7 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	bp.roughStep = params->reflections ? ((rt.height + 180) / 360) : 0;
 	/* Few rays a pixel leave grain; this is what takes it out. */
 	bp.aoRadius = (params->aoSamples > 0) ? 4 : 0;
+	bp.useFrames = blend;
 	vkCmdBindPipeline(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipe);
 	vkCmdBindDescriptorSets(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipeLayout, 0, 1,
 	                        blend ? &rt.blurSetHAcc : &rt.blurSetH, 0, NULL);
@@ -1608,6 +1620,7 @@ void PsyX_RT_Shutdown(void)
 		RtDestroyImage(&rt.raw);
 		RtDestroyImage(&rt.tmp);
 		RtDestroyImage(&rt.acc);
+		RtDestroyImage(&rt.frames);
 		for (int k = 0; k < 2; k++)
 		{
 			RtDestroyImage(&rt.hist[k]);
