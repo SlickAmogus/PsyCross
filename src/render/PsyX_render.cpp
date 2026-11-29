@@ -333,6 +333,7 @@ float g_PcHudRect[4] = { -160.0f, 160.0f, -120.0f, 120.0f };
  * (pc_pick.c) reads it. Defaults to the 4:3 frame until the first latch. */
 float g_PcWorldOrthoRect[4] = { -160.0f, 160.0f, -120.0f, 120.0f };
 extern "C" void PsyX_GetDrawEnvOffset(float* x, float* y);
+extern "C" float g_PgxpGteOfx, g_PgxpGteOfy, g_PgxpGteH;
 
 int g_cfg_pgxpTextureCorrection = 1;
 int g_cfg_pgxpZBuffer = 1;
@@ -2390,6 +2391,7 @@ int   g_PsyX_UseRtReflections = 0;
  * surface is closed in by what is near it. */
 int   g_PsyX_UseRtAo          = 0;
 int   g_PsyX_RtAoSamples      = 4;
+int   g_PsyX_RtDenoise        = 1;
 float g_PsyX_RtAoRadius       = 256.0f;
 float g_PsyX_RtAoStrength     = 0.8f;
 /* 2 = the tracer works at half the picture's size each way. */
@@ -4423,8 +4425,16 @@ int GR_InitialisePSX()
 	return 1;
 }
 
+/* The ortho last installed, so the ray tracer can map view space to its
+ * pixels without asking the driver. */
+static float s_orthoL = 0.0f, s_orthoR = 1.0f, s_orthoB = 1.0f, s_orthoT = 0.0f;
+
 void GR_Ortho2D(float left, float right, float bottom, float top, float znear, float zfar)
 {
+	s_orthoL = left;
+	s_orthoR = right;
+	s_orthoB = bottom;
+	s_orthoT = top;
 	float a = 2.0f / (right - left);
 	float b = 2.0f / (top - bottom);
 	float c = 2.0f / (znear - zfar);
@@ -7368,6 +7378,26 @@ void GR_RtPassEnd(int shadows, int reflections, int ao)
 	float dir[3] = { g_PsyX_FlashlightDir[0], g_PsyX_FlashlightDir[1], g_PsyX_FlashlightDir[2] };
 	const float apex = g_PsyX_FlashlightStyle ? 39.0f : 0.0f;
 
+	/* Where a view-space point lands in the receiver image: the GTE's
+	 * projection (sx = OFX + H * x / z, plus the draw offset), then the ortho
+	 * and the viewport the receivers were drawn with. Read before the
+	 * viewport divisor is dropped, so it is the receiver image's. */
+	memset(&p, 0, sizeof(p));
+	if (s_orthoR != s_orthoL && s_orthoT != s_orthoB && s_vpCache[2] > 0 && s_vpCache[3] > 0)
+	{
+		float dox = 0.0f, doy = 0.0f;
+		const float ax = 2.0f / (s_orthoR - s_orthoL), xo = (s_orthoL + s_orthoR) / (s_orthoL - s_orthoR);
+		const float ay = 2.0f / (s_orthoT - s_orthoB), yo = (s_orthoB + s_orthoT) / (s_orthoB - s_orthoT);
+		const float hw = 0.5f * (float)s_vpCache[2], hh = 0.5f * (float)s_vpCache[3];
+
+		PsyX_GetDrawEnvOffset(&dox, &doy);
+		p.proj[0]   = hw * ax * g_PgxpGteH;
+		p.proj[1]   = (float)s_vpCache[0] + hw * (ax * (g_PgxpGteOfx + dox) + xo + 1.0f);
+		p.proj[2]   = hh * ay * g_PgxpGteH;
+		p.proj[3]   = (float)s_vpCache[1] + hh * (ay * (g_PgxpGteOfy + doy) + yo + 1.0f);
+		p.projValid = 1;
+	}
+
 	s_rtGbufPass = 0;
 	s_screenFboOverride = 0;
 	s_rtViewDiv = 1;
@@ -7377,7 +7407,7 @@ void GR_RtPassEnd(int shadows, int reflections, int ao)
 	if (flOuter > 0.999f) flOuter = 0.999f;
 	if (flInner < 0.05f)  flInner = 0.05f;
 
-	memset(&p, 0, sizeof(p));
+	p.denoise      = g_PsyX_RtDenoise;
 	p.shadows      = shadows;
 	p.reflections  = reflections;
 	p.flashlightOn = (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? 1 : 0;

@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 out=PsyX_rt_spv.inc
 : > "$out"
-for name in rt_trace rt_blur; do
+for name in rt_trace rt_blur rt_temporal; do
 	glslc --target-env=vulkan1.2 -O -fshader-stage=compute "$name.comp" -o "$name.spv"
 	python - "$name" >> "$out" <<'EOF'
 import struct, sys

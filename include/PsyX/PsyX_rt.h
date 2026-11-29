@@ -45,6 +45,11 @@ typedef struct PsyXRtParams
 	float fogColor[3];
 	float fogStrength;
 	float reflectReach;  /* how far a mirror ray looks, view units */
+	/* View space to the traced image's pixels: x = proj[0] * vx / vz + proj[1],
+	 * y = proj[2] * vy / vz + proj[3], GL rows (bottom up). projValid 0 = unknown. */
+	float proj[4];
+	int   projValid;
+	int   denoise;       /* blend shadows and occlusion with the frames before */
 } PsyXRtParams;
 
 /* One triangle of the static world, beside its three positions. Colours are

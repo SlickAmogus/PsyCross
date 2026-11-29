@@ -147,6 +147,15 @@ struct RtTracePush
 	float    ao[4];
 };
 
+struct RtTemporalPush
+{
+	int32_t size[2];
+	int32_t historyValid;
+	int32_t maxFrames;
+	float   toPrev[12];
+	float   prevProj[4];
+};
+
 struct RtBlurPush
 {
 	int32_t size[2];
@@ -195,15 +204,21 @@ static struct
 	float            worldAmbient[3];
 
 	RtImage          gbuf, mask, raw, tmp, vram, atlas;
+	/* Frame blending: the blended result, and two each of its history and of
+	 * the G-buffer it was made over, swapped every frame. */
+	RtImage          acc, hist[2], pos[2];
+	int              histParity, histValid;
+	float            prevWorldToView[12];
+	float            prevProj[4];
 	int              privateLayoutsSet;
 	int              width, height;
 	VkSampler        sampler, linearSampler;
 
-	VkDescriptorSetLayout traceLayout, blurLayout;
-	VkPipelineLayout tracePipeLayout, blurPipeLayout;
-	VkPipeline       tracePipe, blurPipe;
+	VkDescriptorSetLayout traceLayout, blurLayout, temporalLayout;
+	VkPipelineLayout tracePipeLayout, blurPipeLayout, temporalPipeLayout;
+	VkPipeline       tracePipe, blurPipe, temporalPipe;
 	VkDescriptorPool descPool;
-	VkDescriptorSet  traceSet, blurSetH, blurSetV;
+	VkDescriptorSet  traceSet, blurSetH, blurSetV, blurSetHAcc, temporalSet[2];
 
 	uint32_t         frame;
 } rt;
@@ -734,10 +749,19 @@ static int RtCreatePipelines(void)
 		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 		{ 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
 	};
+	const VkDescriptorSetLayoutBinding temporalBindings[] = {
+		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+	};
 	const VkDescriptorPoolSize poolSizes[] = {
 		{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },
-		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     7 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              3 },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,     17 },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              10 },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             2 },
 	};
 	VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
@@ -746,8 +770,8 @@ static int RtCreatePipelines(void)
 	VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-	VkDescriptorSetLayout layouts[3];
-	VkDescriptorSet sets[3];
+	VkDescriptorSetLayout layouts[6];
+	VkDescriptorSet sets[6];
 
 	si.magFilter = VK_FILTER_NEAREST;
 	si.minFilter = VK_FILTER_NEAREST;
@@ -766,6 +790,10 @@ static int RtCreatePipelines(void)
 	li.bindingCount = 3;
 	li.pBindings = blurBindings;
 	if (vkCreateDescriptorSetLayout(rt.device, &li, NULL, &rt.blurLayout) != VK_SUCCESS)
+		return 0;
+	li.bindingCount = 7;
+	li.pBindings = temporalBindings;
+	if (vkCreateDescriptorSetLayout(rt.device, &li, NULL, &rt.temporalLayout) != VK_SUCCESS)
 		return 0;
 
 	pli.setLayoutCount = 1;
@@ -786,12 +814,17 @@ static int RtCreatePipelines(void)
 	range.size = sizeof(RtBlurPush);
 	if (vkCreatePipelineLayout(rt.device, &pli, NULL, &rt.blurPipeLayout) != VK_SUCCESS)
 		return 0;
-
-	if (!RtCreatePipeline(s_spv_rt_trace, sizeof(s_spv_rt_trace), rt.tracePipeLayout, &rt.tracePipe) ||
-	    !RtCreatePipeline(s_spv_rt_blur, sizeof(s_spv_rt_blur), rt.blurPipeLayout, &rt.blurPipe))
+	pli.pSetLayouts = &rt.temporalLayout;
+	range.size = sizeof(RtTemporalPush);
+	if (vkCreatePipelineLayout(rt.device, &pli, NULL, &rt.temporalPipeLayout) != VK_SUCCESS)
 		return 0;
 
-	dpi.maxSets = 3;
+	if (!RtCreatePipeline(s_spv_rt_trace, sizeof(s_spv_rt_trace), rt.tracePipeLayout, &rt.tracePipe) ||
+	    !RtCreatePipeline(s_spv_rt_blur, sizeof(s_spv_rt_blur), rt.blurPipeLayout, &rt.blurPipe) ||
+	    !RtCreatePipeline(s_spv_rt_temporal, sizeof(s_spv_rt_temporal), rt.temporalPipeLayout, &rt.temporalPipe))
+		return 0;
+
+	dpi.maxSets = 6;
 	dpi.poolSizeCount = 4;
 	dpi.pPoolSizes = poolSizes;
 	if (vkCreateDescriptorPool(rt.device, &dpi, NULL, &rt.descPool) != VK_SUCCESS)
@@ -799,14 +832,20 @@ static int RtCreatePipelines(void)
 	layouts[0] = rt.traceLayout;
 	layouts[1] = rt.blurLayout;
 	layouts[2] = rt.blurLayout;
+	layouts[3] = rt.blurLayout;
+	layouts[4] = rt.temporalLayout;
+	layouts[5] = rt.temporalLayout;
 	dai.descriptorPool = rt.descPool;
-	dai.descriptorSetCount = 3;
+	dai.descriptorSetCount = 6;
 	dai.pSetLayouts = layouts;
 	if (vkAllocateDescriptorSets(rt.device, &dai, sets) != VK_SUCCESS)
 		return 0;
 	rt.traceSet = sets[0];
 	rt.blurSetH = sets[1];
 	rt.blurSetV = sets[2];
+	rt.blurSetHAcc = sets[3];
+	rt.temporalSet[0] = sets[4];
+	rt.temporalSet[1] = sets[5];
 	return 1;
 }
 
@@ -890,6 +929,29 @@ static void RtUpdateDescriptors(void)
 	ii[9].sampler = rt.linearSampler;
 
 	vkUpdateDescriptorSets(rt.device, 13, w, 0, NULL);
+
+	if (rt.acc.view)
+	{
+		VkWriteDescriptorSet t[17];
+		VkDescriptorImageInfo ti[17];
+		int n = 0;
+
+		RtWriteImage(&t[n], &ti[n], rt.blurSetHAcc, 0, sampled, rt.gbuf.view, ro); n++;
+		RtWriteImage(&t[n], &ti[n], rt.blurSetHAcc, 1, sampled, rt.acc.view, gen); n++;
+		RtWriteImage(&t[n], &ti[n], rt.blurSetHAcc, 2, storage, rt.tmp.view, gen); n++;
+		/* Set k reads history k and writes history 1-k. */
+		for (int k = 0; k < 2; k++)
+		{
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 0, sampled, rt.gbuf.view, ro); n++;
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 1, sampled, rt.raw.view, gen); n++;
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 2, sampled, rt.hist[k].view, gen); n++;
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 3, sampled, rt.pos[k].view, gen); n++;
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 4, storage, rt.hist[1 - k].view, gen); n++;
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 5, storage, rt.pos[1 - k].view, gen); n++;
+			RtWriteImage(&t[n], &ti[n], rt.temporalSet[k], 6, storage, rt.acc.view, gen); n++;
+		}
+		vkUpdateDescriptorSets(rt.device, (uint32_t)n, t, 0, NULL);
+	}
 }
 
 int PsyX_RT_Init(void* (*glGetProc)(const char* name))
@@ -975,12 +1037,24 @@ int PsyX_RT_SetSize(int width, int height)
 	RtDestroyImage(&rt.mask);
 	RtDestroyImage(&rt.raw);
 	RtDestroyImage(&rt.tmp);
+	RtDestroyImage(&rt.acc);
+	for (int k = 0; k < 2; k++)
+	{
+		RtDestroyImage(&rt.hist[k]);
+		RtDestroyImage(&rt.pos[k]);
+	}
+	rt.histValid = 0;
 	rt.width = rt.height = 0;
 
 	if (!RtCreateImage(&rt.gbuf, width, height, VK_FORMAT_R32G32B32A32_SFLOAT, sharedUsage, 1, GL_RGBA32F) ||
 	    !RtCreateImage(&rt.mask, width, height, VK_FORMAT_R8G8B8A8_UNORM, sharedUsage, 1, GL_RGBA8) ||
 	    !RtCreateImage(&rt.raw, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0) ||
-	    !RtCreateImage(&rt.tmp, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0))
+	    !RtCreateImage(&rt.tmp, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0) ||
+	    !RtCreateImage(&rt.acc, width, height, VK_FORMAT_R8G8B8A8_UNORM, privateUsage, 0, 0) ||
+	    !RtCreateImage(&rt.hist[0], width, height, VK_FORMAT_R16G16B16A16_SFLOAT, privateUsage, 0, 0) ||
+	    !RtCreateImage(&rt.hist[1], width, height, VK_FORMAT_R16G16B16A16_SFLOAT, privateUsage, 0, 0) ||
+	    !RtCreateImage(&rt.pos[0], width, height, VK_FORMAT_R32G32B32A32_SFLOAT, privateUsage, 0, 0) ||
+	    !RtCreateImage(&rt.pos[1], width, height, VK_FORMAT_R32G32B32A32_SFLOAT, privateUsage, 0, 0))
 		return RtFail("the %dx%d shared targets could not be created", width, height);
 
 	rt.width = width;
@@ -1271,6 +1345,7 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 
 	if (rt.state != 1 || rt.width == 0 || rt.numTris <= 0)
 		return 0;
+	const int blend = params->denoise && params->projValid;
 
 	QueryPerformanceCounter(&t0);
 	if (!RtWaitIdle())
@@ -1300,6 +1375,16 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 		               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
 		RtImageBarrier(rt.tmp.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 		               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
+		RtImageBarrier(rt.acc.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
+		for (int k = 0; k < 2; k++)
+		{
+			RtImageBarrier(rt.hist[k].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+			               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
+			RtImageBarrier(rt.pos[k].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+			               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute);
+		}
+		rt.histValid = 0;
 		rt.privateLayoutsSet = 1;
 	}
 	/* Fully rewritten below, so whatever GL left in it is dropped. */
@@ -1328,7 +1413,8 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	memcpy(tp.fogColor, params->fogColor, 12);
 	tp.fogColor[3] = params->fogStrength;
 	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0) | (params->lampOn ? 16 : 0) |
-	              ((params->reflections && s_glowTris > 0) ? 32 : 0);
+	              ((params->reflections && s_glowTris > 0) ? 32 : 0) |
+	              (blend ? 64 : 0);
 	tp.flags[1] = (int32_t)params->reflectReach;
 	tp.ao[0] = (float)params->aoSamples;
 	tp.ao[1] = params->aoRadius;
@@ -1376,6 +1462,74 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 
 	RtMemoryBarrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, compute, compute);
 
+	if (blend)
+	{
+		RtTemporalPush mp;
+		const float* c = rt.worldToView;
+		const float* pv = rt.prevWorldToView;
+		const double det = (double)c[0] * (c[5] * c[10] - c[6] * c[9]) - (double)c[1] * (c[4] * c[10] - c[6] * c[8]) +
+		                   (double)c[2] * (c[4] * c[9] - c[5] * c[8]);
+
+		memset(&mp, 0, sizeof(mp));
+		mp.size[0] = rt.width;
+		mp.size[1] = rt.height;
+		mp.maxFrames = 12;
+		memcpy(mp.prevProj, rt.prevProj, sizeof(mp.prevProj));
+		/* This frame's view to the last one's: back to the world through this
+		 * frame's camera, then out through the last frame's. Without a world
+		 * placed yet the camera is taken as still. */
+		if (fabs(det) > 1e-9)
+		{
+			double inv[12];
+			inv[0] = (c[5] * c[10] - c[6] * c[9]) / det;
+			inv[1] = (c[2] * c[9] - c[1] * c[10]) / det;
+			inv[2] = (c[1] * c[6] - c[2] * c[5]) / det;
+			inv[4] = (c[6] * c[8] - c[4] * c[10]) / det;
+			inv[5] = (c[0] * c[10] - c[2] * c[8]) / det;
+			inv[6] = (c[2] * c[4] - c[0] * c[6]) / det;
+			inv[8] = (c[4] * c[9] - c[5] * c[8]) / det;
+			inv[9] = (c[1] * c[8] - c[0] * c[9]) / det;
+			inv[10] = (c[0] * c[5] - c[1] * c[4]) / det;
+			for (int r = 0; r < 3; r++)
+				inv[r * 4 + 3] = -(inv[r * 4 + 0] * c[3] + inv[r * 4 + 1] * c[7] + inv[r * 4 + 2] * c[11]);
+			for (int r = 0; r < 3; r++)
+			{
+				for (int k = 0; k < 4; k++)
+				{
+					double v = pv[r * 4 + 0] * inv[0 * 4 + k] + pv[r * 4 + 1] * inv[1 * 4 + k] + pv[r * 4 + 2] * inv[2 * 4 + k];
+					if (k == 3)
+						v += pv[r * 4 + 3];
+					mp.toPrev[r * 4 + k] = (float)v;
+				}
+			}
+		}
+		else
+		{
+			mp.toPrev[0] = mp.toPrev[5] = mp.toPrev[10] = 1.0f;
+		}
+		mp.historyValid = rt.histValid;
+		vkCmdBindPipeline(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.temporalPipe);
+		vkCmdBindDescriptorSets(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.temporalPipeLayout, 0, 1,
+		                        &rt.temporalSet[rt.histParity], 0, NULL);
+		vkCmdPushConstants(rt.cmd, rt.temporalPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp), &mp);
+		vkCmdDispatch(rt.cmd, gx, gy, 1);
+		RtMemoryBarrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, compute, compute);
+
+		rt.histParity ^= 1;
+		rt.histValid = 1;
+		memcpy(rt.prevProj, params->proj, sizeof(rt.prevProj));
+		/* An all-zero transform (no world yet) is the still camera above. */
+		if (fabs(det) > 1e-9)
+			memcpy(rt.prevWorldToView, rt.worldToView, sizeof(rt.prevWorldToView));
+		else
+		{
+			memset(rt.prevWorldToView, 0, sizeof(rt.prevWorldToView));
+			rt.prevWorldToView[0] = rt.prevWorldToView[5] = rt.prevWorldToView[10] = 1.0f;
+		}
+	}
+	else
+		rt.histValid = 0;
+
 	bp.size[0] = rt.width;
 	bp.size[1] = rt.height;
 	bp.dir[0] = 1;
@@ -1387,7 +1541,8 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	/* Few rays a pixel leave grain; this is what takes it out. */
 	bp.aoRadius = (params->aoSamples > 0) ? 4 : 0;
 	vkCmdBindPipeline(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipe);
-	vkCmdBindDescriptorSets(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipeLayout, 0, 1, &rt.blurSetH, 0, NULL);
+	vkCmdBindDescriptorSets(rt.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt.blurPipeLayout, 0, 1,
+	                        blend ? &rt.blurSetHAcc : &rt.blurSetH, 0, NULL);
 	vkCmdPushConstants(rt.cmd, rt.blurPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bp), &bp);
 	vkCmdDispatch(rt.cmd, gx, gy, 1);
 
@@ -1452,12 +1607,21 @@ void PsyX_RT_Shutdown(void)
 		RtDestroyImage(&rt.mask);
 		RtDestroyImage(&rt.raw);
 		RtDestroyImage(&rt.tmp);
+		RtDestroyImage(&rt.acc);
+		for (int k = 0; k < 2; k++)
+		{
+			RtDestroyImage(&rt.hist[k]);
+			RtDestroyImage(&rt.pos[k]);
+		}
 		RtDestroyImage(&rt.vram);
 		RtDestroyImage(&rt.atlas);
 		if (rt.glSemReady) rtglDeleteSemaphores(1, &rt.glSemReady);
 		if (rt.glSemDone)  rtglDeleteSemaphores(1, &rt.glSemDone);
 		if (rt.tracePipe) vkDestroyPipeline(rt.device, rt.tracePipe, NULL);
 		if (rt.blurPipe)  vkDestroyPipeline(rt.device, rt.blurPipe, NULL);
+		if (rt.temporalPipe) vkDestroyPipeline(rt.device, rt.temporalPipe, NULL);
+		if (rt.temporalPipeLayout) vkDestroyPipelineLayout(rt.device, rt.temporalPipeLayout, NULL);
+		if (rt.temporalLayout) vkDestroyDescriptorSetLayout(rt.device, rt.temporalLayout, NULL);
 		if (rt.tracePipeLayout) vkDestroyPipelineLayout(rt.device, rt.tracePipeLayout, NULL);
 		if (rt.blurPipeLayout)  vkDestroyPipelineLayout(rt.device, rt.blurPipeLayout, NULL);
 		if (rt.traceLayout) vkDestroyDescriptorSetLayout(rt.device, rt.traceLayout, NULL);

@@ -120,6 +120,8 @@ extern int							GR_RtWarmUp(void);
 extern int							g_PsyX_UseRtReflections;
 extern int							g_PsyX_UseRtAo;
 extern int							g_PsyX_RtAoSamples;
+/* Ray-traced shadows and occlusion are blended with the frames before. */
+extern int							g_PsyX_RtDenoise;
 extern float						g_PsyX_RtAoRadius;
 extern float						g_PsyX_RtAoStrength;
 extern int							g_PsyX_RtScaleDiv;
