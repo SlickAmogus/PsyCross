@@ -3903,6 +3903,8 @@ static int ReflectLevelFor(const GrVertex* v)
 		else
 		{
 			match = (clut & 0x3F) == r.clutX6 && row < (unsigned)(r.rows ? r.rows : 16);
+			if (match && r.uvBound)
+				match = v[0].ulo >= r.uvLo[0] && v[0].uhi <= r.uvHi[0] && v[0].vlo >= r.uvLo[1] && v[0].vhi <= r.uvHi[1];
 		}
 		if (match)
 		{

@@ -139,6 +139,7 @@ typedef struct PsyXReflectiveTexture
 	unsigned char	wave;		/* water: the reflection ripples */
 	unsigned char	page5;		/* tpage X/Y, GrVertex page bits 0-4 */
 	unsigned char	uvLo[2], uvHi[2];
+	unsigned char	uvBound;	/* a palette rule kept to the prims whose texel rectangle lies inside uvLo..uvHi: one picture of a page that holds several */
 } PsyXReflectiveTexture;
 extern void							PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, int count);
 /* The tracer reads texels from PSX VRAM. A pool texture (clut bit 15) has
