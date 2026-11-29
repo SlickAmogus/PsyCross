@@ -3066,12 +3066,15 @@ int g_PsxFogToBlack = 0;
 	"	#define RT_MODE (u_shadowOn - (u_shadowOn / 64) * 64)\n"\
 	"	uniform sampler2D u_shadowTex;\n"\
 	"	uniform sampler2D u_rtTex;\n"\
+	/* The receiver pass's own target: its alpha says what the tracer's image holds at a pixel, a reflection (above 1) or ambient occlusion. */\
+	"	uniform sampler2D u_rtGbuf;\n"\
 	"	uniform mat4 u_shadowMatrix;\n"\
 	"	uniform float u_shadowBias;\n"\
 	"	uniform vec2 u_shadowTexel;\n"\
 	/* The tracer's image may be half the picture's size: read by position, filtered. u_shadowTexel.y = 2 * that divisor + the ambient occlusion strength. */\
 	"	#define RT_DIV floor(u_shadowTexel.y * 0.5)\n"\
 	"	#define RT_READ textureLod(u_rtTex, gl_FragCoord.xy / (vec2(textureSize(u_rtTex, 0)) * RT_DIV), 0.0)\n"\
+	"	#define RT_PX ivec2(gl_FragCoord.xy / RT_DIV)\n"\
 	"	uniform float u_shadowNormalOffset;\n"\
 	"	uniform float u_shadowStrength;\n"\
 	"	uniform vec2 u_shadowClip;\n"\
@@ -3188,7 +3191,11 @@ int g_PsxFogToBlack = 0;
 	/* Ray-traced ambient occlusion on the light the game baked in, before the flashlight adds its own: a corner is dark to the room, not to a lamp shone into it. Opaque world surfaces that reflect nothing (those hold a reflection in these channels). */\
 	"#ifndef SH_LEAN\n"\
 	"		if (u_shadowOn >= 64 && u_fogToBlack == 0 && v_texcoord.w <= 1.5 && v_shadowViewPos.w > 0.0 && v_geom3d > 0.5)\n"\
-	"			fragColor.rgb *= mix(1.0, RT_READ.r, u_shadowTexel.y - 2.0 * RT_DIV);\n"\
+	/* Only where the image holds occlusion: under the water it holds the water's reflection, and the floor beneath was darkened by that. */\
+	"		{\n"\
+	"			float rtG = texelFetch(u_rtGbuf, RT_PX, 0).a;\n"\
+	"			if (rtG > 0.5 && rtG < 1.004) fragColor.rgb *= mix(1.0, texelFetch(u_rtTex, RT_PX, 0).r, u_shadowTexel.y - 2.0 * RT_DIV);\n"\
+	"		}\n"\
 	"#endif\n"\
 	"		if (u_flashlightOn > 0 && u_fogToBlack == 0) {\n"\
 	"			vec3 flP = v_viewpos;\n"\
@@ -3315,7 +3322,14 @@ int g_PsxFogToBlack = 0;
 	/* Water's angle is the tracer's to weigh, by the one level normal it mirrors with: taken per triangle here, each triangle of the surface reflected at its own strength and showed its outline. */\
 	"			if (rtTag >= 64.0) rtFresnel = 1.0;\n"\
 	"			float rtWeight = rtStrength * mix(rtFresnel, 1.0, smoothstep(0.85, 1.0, rtStrength));\n"\
-	"			vec3 rtCol = RT_READ.rgb;\n"\
+	/* A reflection is read only where the tracer made one. Between two quads of a surface the receiver pass can leave a hairline it did not cover, holding the floor beneath and so occlusion, not a reflection: the nearest neighbour that holds one stands in. */\
+	"			ivec2 rtQ = RT_PX;\n"\
+	"			if (texelFetch(u_rtGbuf, rtQ, 0).a < 1.004) {\n"\
+	"				ivec2 rtS = textureSize(u_rtTex, 0) - ivec2(1);\n"\
+	"				ivec2 rtN[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));\n"\
+	"				for (int k = 0; k < 4; k++) { ivec2 q = clamp(rtQ + rtN[k], ivec2(0), rtS); if (texelFetch(u_rtGbuf, q, 0).a > 1.004) { rtQ = q; break; } }\n"\
+	"			}\n"\
+	"			vec3 rtCol = (texelFetch(u_rtGbuf, rtQ, 0).a > 1.004) ? texelFetch(u_rtTex, rtQ, 0).rgb : vec3(0.0);\n"\
 	/* Water ripples in the tracer: its mirror rays leave a surface bent by the game's own wave tile (rt_trace.comp). */\
 	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit); 16 and up is the part of it under the surface's own blend, 12 the part over. */\
 	/* Water is not glass: what it mirrors comes back through the murk, brown-green and a little dimmer. */\
@@ -4169,13 +4183,16 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		GLint sloc = glGetUniformLocation(sh->shader, "u_shadowTex");
 		GLint rloc = glGetUniformLocation(sh->shader, "u_rtTex");
-		if (sloc != -1 || rloc != -1)
+		GLint gloc = glGetUniformLocation(sh->shader, "u_rtGbuf");
+		if (sloc != -1 || rloc != -1 || gloc != -1)
 		{
 			glUseProgram(sh->shader);
 			if (sloc != -1)
 				glUniform1i(sloc, 1);
 			if (rloc != -1)
 				glUniform1i(rloc, 3);
+			if (gloc != -1)
+				glUniform1i(gloc, 4);
 			glUseProgram(prevProg);
 		}
 	}
@@ -4977,6 +4994,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 				static GLuint s_filtered = 0;
 				const GLuint  mask = (GLuint)PsyX_RT_MaskTexture();
 
+				glActiveTexture(GL_TEXTURE4);
+				glBindTexture(GL_TEXTURE_2D, (GLuint)PsyX_RT_GBufferTexture());
 				glActiveTexture(GL_TEXTURE3);
 				glBindTexture(GL_TEXTURE_2D, mask);
 				/* Read filtered, for an image smaller than the picture; at
