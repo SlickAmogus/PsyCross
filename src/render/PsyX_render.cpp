@@ -3075,6 +3075,8 @@ int g_PsxFogToBlack = 0;
 	"	#define RT_DIV floor(u_shadowTexel.y * 0.5)\n"\
 	"	#define RT_READ textureLod(u_rtTex, gl_FragCoord.xy / (vec2(textureSize(u_rtTex, 0)) * RT_DIV), 0.0)\n"\
 	"	#define RT_PX ivec2(gl_FragCoord.xy / RT_DIV)\n"\
+	/* Whether the tracer's image at this pixel is about this fragment: a character (lit per pixel) must find a character there (receiver alpha 0.75). The receiver pass can hold what stands behind one where it was drawn over it, and the character then showed that thing's shadow, in its shape. */\
+	"	#define RT_MINE (v_ppN.w < 16.0 || abs(texelFetch(u_rtGbuf, RT_PX, 0).a - 0.75) < 0.01)\n"\
 	"	uniform float u_shadowNormalOffset;\n"\
 	"	uniform float u_shadowStrength;\n"\
 	"	uniform vec2 u_shadowClip;\n"\
@@ -3194,7 +3196,7 @@ int g_PsxFogToBlack = 0;
 	/* Only where the image holds occlusion: under the water it holds the water's reflection, and the floor beneath was darkened by that. */\
 	"		{\n"\
 	"			float rtG = texelFetch(u_rtGbuf, RT_PX, 0).a;\n"\
-	"			if (rtG > 0.5 && rtG < 1.004) fragColor.rgb *= mix(1.0, texelFetch(u_rtTex, RT_PX, 0).r, u_shadowTexel.y - 2.0 * RT_DIV);\n"\
+	"			if (rtG > 0.5 && rtG < 1.004 && RT_MINE) fragColor.rgb *= mix(1.0, texelFetch(u_rtTex, RT_PX, 0).r, u_shadowTexel.y - 2.0 * RT_DIV);\n"\
 	"		}\n"\
 	"#endif\n"\
 	"		if (u_flashlightOn > 0 && u_fogToBlack == 0) {\n"\
@@ -3252,7 +3254,7 @@ int g_PsxFogToBlack = 0;
 	/* u_shadowOn: low two bits 1 = shadow map, 2 = ray traced (alpha of u_rtTex, the tracer's image for this frame); +4 = that image's rgb holds reflections. */\
 	"				int shMode = RT_MODE - (RT_MODE / 4) * 4;\n"\
 	"				if (shMode == 2) {\n"\
-	"					shadow = 1.0 - u_shadowStrength * (1.0 - RT_READ.a);\n"\
+	"					shadow = RT_MINE ? 1.0 - u_shadowStrength * (1.0 - RT_READ.a) : 1.0;\n"\
 	"				} else if (shMode == 1) {\n"\
 	/* Perspective-correct shadow receiver (PR#8): correctness for BOTH styles -- same shadow shapes, just stable under motion. */\
 	"					vec3 flShadowP = v_shadowViewPos.xyz / max(v_shadowViewPos.w, 1e-9);\n"\
@@ -9201,6 +9203,14 @@ void GR_EnableDepth(int enable)
  * GL_LEQUAL init default and this never runs. State-cached like the siblings. */
 void GR_SetDepthFuncAlways(int enable)
 {
+	/* The ray tracer's receiver pass keeps the true nearest surface at every
+	 * pixel. Under the painter rule a piece of the world drawn after a
+	 * character took the character's pixels there (a ladder's rungs crossed
+	 * Harry standing in front of it), and the character was shadowed and
+	 * reflected as the thing behind it. The colour pass hides the same order
+	 * with the depth it keeps for characters. */
+	if (s_rtGbufPass)
+		enable = 0;
 	enable = enable ? 1 : 0;
 	if (g_PreviousDepthFuncAlways == enable)
 		return;
