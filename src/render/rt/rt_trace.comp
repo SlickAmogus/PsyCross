@@ -19,7 +19,7 @@ struct Prim
 	vec4 uv01;       /* u0 v0 u1 v1: PSX texel units, or atlas texels (flag 8) */
 	vec2 uv2;
 	uint pageClut;   /* GrVertex page (low 16) | clut (high 16) */
-	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas, 16 = a character lit per pixel */
+	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas, 16 = a character lit per pixel, 32 = additive (a mirror adds it), 64 = additive at a quarter */
 	uint rgbFog[3];  /* per vertex: r | g << 8 | b << 16 | fog << 24 (fog 0..127) */
 	uint normal;     /* face normal, 10 bits an axis, in the space the triangle was given in */
 };
@@ -46,7 +46,7 @@ layout(push_constant) uniform Params
 	float innerCos;
 	vec4  flColor;    /* rgb, w = style: 0 modern, 1 classic */
 	vec4  fogColor;   /* rgb, w = fog strength */
-	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on, 8 it is a point light (a flame). y: reflection reach. z: world vertex colour, rgb8. w: the water's clut word + 0x10000, 0 = no ripples */
+	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on, 8 it is a point light (a flame), 32 the frame has additive prims a mirror shows. y: reflection reach. z: world vertex colour, rgb8. w: the water's clut word + 0x10000, 0 = no ripples */
 	vec4  toWorld[3]; /* rows of view -> world, for the water's ripples */
 	vec4  ao;         /* x = ambient occlusion rays per pixel (0 = off), y = their reach, view units */
 } pc;
@@ -264,6 +264,8 @@ Hit Nearest(uint mask, vec3 origin, vec3 dir, float tmin, float tmax)
 		{
 			Prim p = GetPrim(mask, rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
 			bool solid = true, blended;
+			if ((p.flags & 32u) != 0u)
+				continue;
 			/* What a mirror shows is what is drawn: a blended prim counts
 			 * wherever it has a texel at all. */
 			if ((p.flags & 1u) == 0u)
@@ -390,6 +392,40 @@ vec3 ShadeHit(Hit h, vec3 P)
 	float fog = clamp(vc.a * (255.0 / 127.0) * pc.fogColor.w, 0.0, 1.0);
 	fog = max(fog, smoothstep(0.75, 1.0, h.t / float(pc.flags.y)));
 	return mix(col, pc.fogColor.rgb, fog);
+}
+
+/* The additive prims a ray passes before tmax, summed as the screen adds them:
+ * order does not matter to a sum, so none is confirmed and every one is seen. */
+vec3 Glow(vec3 origin, vec3 dir, float tmin, float tmax)
+{
+	rayQueryEXT rq;
+	vec3 sum = vec3(0.0);
+
+	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, MASK_FRAME, origin, tmin, dir, tmax);
+	while (rayQueryProceedEXT(rq))
+	{
+		if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT)
+			continue;
+		Prim p = framePrims[rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)];
+		if ((p.flags & 32u) == 0u)
+			continue;
+		vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+		vec4 vc = unpackUnorm4x8(p.rgbFog[0]) * (1.0 - bary.x - bary.y) +
+		          unpackUnorm4x8(p.rgbFog[1]) * bary.x + unpackUnorm4x8(p.rgbFog[2]) * bary.y;
+		vec3 c = vc.rgb;
+		if ((p.flags & 1u) == 0u)
+		{
+			bool solid, blended;
+			vec3 t = PrimTexel(p, bary, solid, blended);
+			if (!solid)
+				continue;
+			c = min(t * vc.rgb * 2.0, vec3(1.0));
+		}
+		if ((p.flags & 64u) != 0u)
+			c *= 0.25;
+		sum += c * (1.0 - clamp(vc.a * (255.0 / 127.0) * pc.fogColor.w, 0.0, 1.0));
+	}
+	return sum;
 }
 
 /* The surface normal at a pixel from its neighbours' positions, taking on each
@@ -573,6 +609,8 @@ void main()
 			if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t + (4.0 + hf.t * 0.02)))
 				h = hf;
 			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
+			if ((pc.flags.x & 32) != 0)
+				refl += Glow(P, R, tmin, (h.t >= 0.0) ? h.t : reach);
 			/* The flashlight itself: a mirror ray that passes its lens from
 			 * the front, with nothing nearer in the way, shows the lamp. */
 			if ((pc.flags.x & 16) != 0)

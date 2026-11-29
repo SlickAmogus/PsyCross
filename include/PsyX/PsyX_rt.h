@@ -62,6 +62,8 @@ typedef struct PsyXRtWorldPrim
 #define PSYX_RT_PRIM_NOSHADOW   4u   /* shown in mirrors, casts nothing */
 #define PSYX_RT_PRIM_ATLAS      8u   /* its UVs are texels of the atlas, not of VRAM */
 #define PSYX_RT_PRIM_CHARA      16u  /* a character the lit shaders light per pixel: its vertex colours are not its light */
+#define PSYX_RT_PRIM_GLOW       32u  /* drawn additive: a mirror adds it over what lies behind it */
+#define PSYX_RT_PRIM_GLOW_QUARTER 64u /* additive at a quarter of the source */
 
 /* The atlas holds the textures that have no texels in PSX VRAM (replacement
  * and pool textures), one square cell each, so the tracer can read them. */

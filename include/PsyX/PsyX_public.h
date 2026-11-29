@@ -142,6 +142,12 @@ typedef struct PsyXReflectiveTexture
 	unsigned char	uvBound;	/* a palette rule kept to the prims whose texel rectangle lies inside uvLo..uvHi: one picture of a page that holds several */
 } PsyXReflectiveTexture;
 extern void							PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, int count);
+/* An additive sprite the game places from screen offsets alone (the match
+ * flame), so its prim has no 3D corners: the game gives them in view space,
+ * corners in POLY_FT4 order, and the next ray-traced frame shows it in mirrors.
+ * Does nothing while ray-traced reflections are off. */
+extern void							PsyX_RtAddGlowSprite(const float corners[4][3], const unsigned char uv[4][2],
+										 unsigned short tpage, unsigned short clut, unsigned char rgb);
 /* The tracer reads texels from PSX VRAM. A pool texture (clut bit 15) has
  * none there; the game says which GL texture a clut word draws from, the
  * pixel size its UVs are measured in, and a stamp that changes with its

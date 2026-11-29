@@ -1020,12 +1020,17 @@ unsigned PsyX_RT_AtlasTexture(void)
 unsigned PsyX_RT_GBufferTexture(void) { return rt.gbuf.glTexture; }
 unsigned PsyX_RT_MaskTexture(void)    { return rt.mask.glTexture; }
 
+/* The trace sends a second ray per mirrored pixel for additive prims only on
+ * a frame that has any. */
+static int s_glowTris = 0;
+
 void PsyX_RT_BeginCasters(void)
 {
 	/* The previous trace reads the buffers the casters are written into. */
 	if (rt.state == 1)
 		RtWaitIdle();
 	rt.numTris = 0;
+	s_glowTris = 0;
 }
 
 int PsyX_RT_CasterCount(void)
@@ -1067,6 +1072,8 @@ void PsyX_RT_AddCaster(const float* p0, const float* p1, const float* p2,
 	p->flags = flags;
 	memcpy(p->rgbFog, rgbFog3, sizeof(p->rgbFog));
 	p->pad = RtPackNormal(p0, p1, p2);
+	if (flags & PSYX_RT_PRIM_GLOW)
+		s_glowTris++;
 	rt.numTris++;
 }
 
@@ -1307,7 +1314,8 @@ int PsyX_RT_Trace(const PsyXRtParams* params, const unsigned short* vram)
 	tp.flColor[3] = params->classicStyle ? 1.0f : 0.0f;
 	memcpy(tp.fogColor, params->fogColor, 12);
 	tp.fogColor[3] = params->fogStrength;
-	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0) | (params->lampOn ? 16 : 0);
+	tp.flags[0] = (params->shadows ? 1 : 0) | (params->reflections ? 2 : 0) | (params->flashlightOn ? 4 : 0) | (params->pointLight ? 8 : 0) | (params->lampOn ? 16 : 0) |
+	              ((params->reflections && s_glowTris > 0) ? 32 : 0);
 	tp.flags[1] = (int32_t)params->reflectReach;
 	tp.ao[0] = (float)params->aoSamples;
 	tp.ao[1] = params->aoRadius;

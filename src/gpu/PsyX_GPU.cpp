@@ -4071,7 +4071,7 @@ static bool MirrorTriangleValid(const GrVertex* vertex)
 static double s_rtColourSum[3];
 static int    s_rtColourCount;
 
-static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
+static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors, bool forGlow)
 {
 	const bool semi = (split.blendMode != BM_NONE);
 	const bool additive = (split.blendMode == BM_ADD || split.blendMode == BM_ADD_QUATER_SOURCE);
@@ -4091,9 +4091,13 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 		 * it, in the shape of the flame's texture. */
 		if (additive || !ShadowTriangleCanCast(v, semi))
 		{
-			if (!forMirrors || semi || !MirrorTriangleValid(v))
+			/* An additive prim is shown in a mirror as light over what lies
+			 * behind it: the flame of the match over the sewer water. */
+			if (!forMirrors || (semi && !(additive && forGlow)) || !MirrorTriangleValid(v))
 				continue;
 			flags |= PSYX_RT_PRIM_NOSHADOW;
+			if (additive)
+				flags |= PSYX_RT_PRIM_GLOW | ((split.blendMode == BM_ADD_QUATER_SOURCE) ? PSYX_RT_PRIM_GLOW_QUARTER : 0u);
 		}
 		for (int i = 0; i < 3; i++)
 		{
@@ -4142,6 +4146,51 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 		}
 		PsyX_RT_AddCaster(&v[0].vsx, &v[1].vsx, &v[2].vsx, uv,
 		                  (unsigned)(unsigned short)v[0].page | ((unsigned)(unsigned short)v[0].clut << 16), flags, rgbFog);
+	}
+}
+
+struct RtGlowSprite
+{
+	float          corners[4][3];
+	float          uv[4][2];
+	unsigned       pageClut;
+	unsigned       rgb;
+};
+static RtGlowSprite s_glowSprites[4];
+static int          s_glowSpriteCount = 0;
+
+extern "C" void PsyX_RtAddGlowSprite(const float corners[4][3], const unsigned char uv[4][2],
+                                     unsigned short tpage, unsigned short clut, unsigned char rgb)
+{
+	if (!GR_RtReflectionsEnabled() || s_glowSpriteCount >= 4)
+		return;
+	RtGlowSprite& s = s_glowSprites[s_glowSpriteCount++];
+	memcpy(s.corners, corners, sizeof(s.corners));
+	for (int i = 0; i < 4; i++)
+	{
+		s.uv[i][0] = (float)uv[i][0] + 0.5f;
+		s.uv[i][1] = (float)uv[i][1] + 0.5f;
+	}
+	s.pageClut = (unsigned)(unsigned short)TexcoordPage(tpage) | ((unsigned)clut << 16);
+	s.rgb      = (unsigned)rgb * 0x010101u;
+}
+
+static void CollectRtGlowSprites(void)
+{
+	static const int tri[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
+
+	for (int n = 0; n < s_glowSpriteCount; n++)
+	{
+		const RtGlowSprite& s = s_glowSprites[n];
+		const unsigned rgbFog[3] = { s.rgb, s.rgb, s.rgb };
+
+		for (int k = 0; k < 2; k++)
+		{
+			const float uv[6] = { s.uv[tri[k][0]][0], s.uv[tri[k][0]][1], s.uv[tri[k][1]][0], s.uv[tri[k][1]][1],
+			                      s.uv[tri[k][2]][0], s.uv[tri[k][2]][1] };
+			PsyX_RT_AddCaster(s.corners[tri[k][0]], s.corners[tri[k][1]], s.corners[tri[k][2]], uv, s.pageClut,
+			                  PSYX_RT_PRIM_SEMI | PSYX_RT_PRIM_NOSHADOW | PSYX_RT_PRIM_GLOW, rgbFog);
+		}
 	}
 }
 
@@ -4245,10 +4294,12 @@ static void DrawRt(bool shadows, bool reflections, bool ao)
 	for (int i = 1; i <= g_splitIndex; i++)
 	{
 		if (ShadowSplitCanCast(g_splits[i]))
-			CollectRtCasters(g_splits[i], reflections || ao);
+			CollectRtCasters(g_splits[i], reflections || ao, reflections);
 		else if (reflections && g_splits[i].kind == GPU_SPLIT_MODERN && (g_splits[i].modernHandle & 0x80000000u))
 			CollectRtSkin(g_splits[i].modernHandle);
 	}
+	if (reflections)
+		CollectRtGlowSprites();
 	if (reflections && s_rtColourCount > 0)
 	{
 		/* Eased: what is on screen changes with every step of the camera,
@@ -4377,6 +4428,10 @@ void DrawAllSplits()
 		 * that has a reflective surface in it, or both in one pass. */
 		if (rtShadows || rtReflections || rtAo)
 			DrawRt(rtShadows, rtReflections, rtAo);
+		/* The sprites the game gave belong to the world batch it drew them
+		 * in, traced or not. */
+		if (g_splitIndex > 8)
+			s_glowSpriteCount = 0;
 		if (shadows && !rtShadows)
 		{
 			bool passBegun = false;
