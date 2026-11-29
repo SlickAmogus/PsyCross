@@ -2392,6 +2392,12 @@ int   g_PsyX_UseRtReflections = 0;
 int   g_PsyX_UseRtAo          = 0;
 int   g_PsyX_RtAoSamples      = 4;
 int   g_PsyX_RtDenoise        = 1;
+/* Bounce light: rays a pixel, strength, and how far a bounce ray looks
+ * (view units, 256 = 1 m). */
+int   g_PsyX_UseRtGi          = 0;
+int   g_PsyX_RtGiSamples      = 2;
+float g_PsyX_RtGiStrength     = 1.0f;
+float g_PsyX_RtGiReach        = 1536.0f;
 float g_PsyX_RtAoRadius       = 256.0f;
 float g_PsyX_RtAoStrength     = 0.8f;
 /* 2 = the tracer works at half the picture's size each way. */
@@ -2405,6 +2411,7 @@ static int    s_rtGbufPass = 0;
 static int    s_rtMaskValid = 0;
 static int    s_rtReflValid = 0;
 static int    s_rtAoValid = 0;
+static int    s_rtGiValid = 0;
 static int    s_rtImageDiv = 1; /* the size the image in use was traced at */
 
 /* The tracer's texture atlas: one cell per GL texture that has no texels in
@@ -2499,7 +2506,8 @@ extern "C" void PsyX_RtAtlasUnpinAll(void)
 /* What u_shadowOn carries. Low two bits: 0 none, 1 shadow map, 2 ray-traced
  * visibility, 3 the receiver pass itself. +4: the tracer's image holds this
  * frame's reflections. +64: it holds ambient occlusion (the shaders read the
- * rest through RT_MODE, which leaves this out). */
+ * rest through RT_MODE, which leaves this out). +128: the bounce light image
+ * holds this frame's bounce. */
 /* 0: a tagged surface mixes its reflection in. 1: this draw shows none.
  * 2 and 3: this draw shows the reflection and nothing else, the part over
  * the surface's own blend and the part under it. A blended surface is drawn
@@ -2524,6 +2532,8 @@ static int GR_ShadowMode(void)
 		mode += (s_rtReflLayer == 1) ? 0 : ((s_rtReflLayer == 2) ? 12 : ((s_rtReflLayer == 3) ? 16 : 4));
 	if (g_PsyX_UseRtAo && s_rtAoValid && g_PsxUsePgxp && !g_PsxPresentLastFrame)
 		mode += 64;
+	if (g_PsyX_UseRtGi && s_rtGiValid && g_PsxUsePgxp && !g_PsxPresentLastFrame && g_PsyX_FlashlightActive)
+		mode += 128;
 	return mode;
 }
 
@@ -3070,6 +3080,7 @@ int g_PsxFogToBlack = 0;
 	"	uniform sampler2D u_rtTex;\n"\
 	/* The receiver pass's own target: its alpha says what the tracer's image holds at a pixel, a reflection (above 1) or ambient occlusion. */\
 	"	uniform sampler2D u_rtGbuf;\n"\
+	"	uniform sampler2D u_rtGi;\n"\
 	"	uniform mat4 u_shadowMatrix;\n"\
 	"	uniform float u_shadowBias;\n"\
 	"	uniform vec2 u_shadowTexel;\n"\
@@ -3194,7 +3205,7 @@ int g_PsxFogToBlack = 0;
 	 * near Harry blow out in the per-pixel modes while Classic was clean. */\
 	/* Ray-traced ambient occlusion on the light the game baked in, before the flashlight adds its own: a corner is dark to the room, not to a lamp shone into it. Opaque world surfaces that reflect nothing (those hold a reflection in these channels). */\
 	"#ifndef SH_LEAN\n"\
-	"		if (u_shadowOn >= 64 && u_fogToBlack == 0 && v_texcoord.w <= 1.5 && v_shadowViewPos.w > 0.0 && v_geom3d > 0.5)\n"\
+	"		if ((u_shadowOn / 64) - (u_shadowOn / 128) * 2 == 1 && u_fogToBlack == 0 && v_texcoord.w <= 1.5 && v_shadowViewPos.w > 0.0 && v_geom3d > 0.5)\n"\
 	/* Only where the image holds occlusion: under the water it holds the water's reflection, and the floor beneath was darkened by that. */\
 	"		{\n"\
 	"			float rtG = texelFetch(u_rtGbuf, RT_PX, 0).a;\n"\
@@ -3311,6 +3322,13 @@ int g_PsxFogToBlack = 0;
 	"				if (flFade > 1.5) { flFade -= 2.0; if (u_flashlightOn < 2) cone *= smoothstep(0.0, 16.0, dot(flP - u_flLightPos, flDir)); }\n"\
 	"				vec3 fl = u_flColor * (cone * atten * ndl * shadow);\n"\
 	"				fragColor.rgb += flAlbedo * fl * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
+	/* Bounce light: the beam off what it lights, onto opaque world surfaces (the tracer leaves mirrors and characters out). Tinted by this surface like the beam itself. */\
+	"#ifndef SH_LEAN\n"\
+	"				if (u_shadowOn >= 128 && v_texcoord.w <= 1.5 && v_geom3d > 0.5) {\n"\
+	"					float giG = texelFetch(u_rtGbuf, RT_PX, 0).a;\n"\
+	"					if (giG > 0.9 && giG < 1.004) fragColor.rgb += flAlbedo * texelFetch(u_rtGi, RT_PX, 0).rgb * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
+	"				}\n"\
+	"#endif\n"\
 	/* A surface listed in rt_materials.txt gleams where the light catches it: a highlight from the flashlight or the flame, as tight as its roughness allows and as strong as its strength. Seen from above in the dark, its reflection holds only the unlit ceiling, and the gleam is what reads as metal or a wet floor. Water has its own look and goes without. */\
 	"#ifndef SH_LEAN\n"\
 	"				if (v_texcoord.w > 1.5 && v_texcoord.w < 128.0) {\n"\
@@ -4203,7 +4221,8 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 		GLint sloc = glGetUniformLocation(sh->shader, "u_shadowTex");
 		GLint rloc = glGetUniformLocation(sh->shader, "u_rtTex");
 		GLint gloc = glGetUniformLocation(sh->shader, "u_rtGbuf");
-		if (sloc != -1 || rloc != -1 || gloc != -1)
+		GLint iloc = glGetUniformLocation(sh->shader, "u_rtGi");
+		if (sloc != -1 || rloc != -1 || gloc != -1 || iloc != -1)
 		{
 			glUseProgram(sh->shader);
 			if (sloc != -1)
@@ -4212,6 +4231,8 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 				glUniform1i(rloc, 3);
 			if (gloc != -1)
 				glUniform1i(gloc, 4);
+			if (iloc != -1)
+				glUniform1i(iloc, 5);
 			glUseProgram(prevProg);
 		}
 	}
@@ -5007,7 +5028,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			if (u_shadowTexelLoc != -1)
 			{
 				/* y: twice the size divisor of the tracer's image, plus the ambient occlusion strength (0..1). */
-				const float ao = (shadowOn >= 64) ? (g_PsyX_RtAoStrength < 0.0f ? 0.0f : (g_PsyX_RtAoStrength > 1.0f ? 1.0f : g_PsyX_RtAoStrength)) : 0.0f;
+				const float ao = (shadowOn & 64) ? (g_PsyX_RtAoStrength < 0.0f ? 0.0f : (g_PsyX_RtAoStrength > 1.0f ? 1.0f : g_PsyX_RtAoStrength)) : 0.0f;
 				UC_2f(u_shadowTexelLoc, 1.0f / (float)PSYX_SHADOW_MAP_SIZE, (float)(s_rtImageDiv * 2) + ao);
 			}
 			if ((shadowOn & 3) == 1)
@@ -5025,6 +5046,12 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 				glBindTexture(GL_TEXTURE_2D, (GLuint)PsyX_RT_GBufferTexture());
 				glActiveTexture(GL_TEXTURE3);
 				glBindTexture(GL_TEXTURE_2D, mask);
+				if (shadowOn & 128)
+				{
+					glActiveTexture(GL_TEXTURE5);
+					glBindTexture(GL_TEXTURE_2D, (GLuint)PsyX_RT_GiTexture());
+					glActiveTexture(GL_TEXTURE3);
+				}
 				/* Read filtered, for an image smaller than the picture; at
 				 * the picture's own size every read lands on a texel centre. */
 				if (mask != s_filtered)
@@ -7172,6 +7199,12 @@ int GR_RtAoActive(void)
 	return (g_PsyX_UseRtAo && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
 }
 
+int GR_RtGiActive(void)
+{
+	return (g_PsyX_UseRtGi && g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive && g_PsyX_ShadowsAllowed &&
+	        !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
+}
+
 int GR_RtReflectionsActive(void)
 {
 	return (GR_RtReflectionsEnabled() && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame) ? 1 : 0;
@@ -7366,7 +7399,7 @@ int GR_RtPassBegin(void)
 	return 1;
 }
 
-void GR_RtPassEnd(int shadows, int reflections, int ao)
+void GR_RtPassEnd(int shadows, int reflections, int ao, int gi)
 {
 	PsyXRtParams p;
 	const float* srcPos = g_PsyX_FlashlightFpsMode ? g_PsyX_FlashlightShadowPos : g_PsyX_FlashlightPos;
@@ -7408,6 +7441,10 @@ void GR_RtPassEnd(int shadows, int reflections, int ao)
 	if (flInner < 0.05f)  flInner = 0.05f;
 
 	p.denoise      = g_PsyX_RtDenoise;
+	p.gi           = gi;
+	p.giSamples    = g_PsyX_RtGiSamples < 1 ? 1 : (g_PsyX_RtGiSamples > 8 ? 8 : g_PsyX_RtGiSamples);
+	p.giReach      = g_PsyX_RtGiReach;
+	p.giStrength   = g_PsyX_RtGiStrength < 0.0f ? 0.0f : g_PsyX_RtGiStrength;
 	p.shadows      = shadows;
 	p.reflections  = reflections;
 	p.flashlightOn = (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? 1 : 0;
@@ -7461,6 +7498,7 @@ void GR_RtPassEnd(int shadows, int reflections, int ao)
 		s_rtMaskValid = traced && shadows;
 		s_rtReflValid = traced && reflections;
 		s_rtAoValid   = traced && ao;
+		s_rtGiValid   = traced && gi && p.flashlightOn;
 		if (traced)
 			s_rtImageDiv = (g_PsyX_RtScaleDiv > 1) ? 2 : 1;
 	}
@@ -7483,7 +7521,8 @@ int  GR_RtReflectionsEnabled(void) { return 0; }
 int  GR_RtReflectionsActive(void) { return 0; }
 int  GR_RtPassBegin(void) { return 0; }
 int  GR_RtAoActive(void) { return 0; }
-void GR_RtPassEnd(int shadows, int reflections, int ao) { (void)shadows; (void)reflections; (void)ao; }
+void GR_RtPassEnd(int shadows, int reflections, int ao, int gi) { (void)shadows; (void)reflections; (void)ao; (void)gi; }
+int  GR_RtGiActive(void) { return 0; }
 int  GR_FlashlightShadowActive(void) { return 0; }
 void GR_ShadowPassBegin(void) {}
 void GR_ShadowPassDraw(int startVertex, int numVerts) { (void)startVertex; (void)numVerts; }

@@ -401,8 +401,10 @@ extern int			GR_RtReflectionsDrawn(void);
 extern void			GR_RtReflLayer(int layer);
 extern void			GR_RtReceiverOffset(int on);
 extern int			GR_RtPassBegin(void);
-extern void			GR_RtPassEnd(int shadows, int reflections, int ao);
+extern void			GR_RtPassEnd(int shadows, int reflections, int ao, int gi);
 extern int			GR_RtAoActive(void);
+/* Bounce light: on, and a flashlight or flame is lit to bounce. */
+extern int			GR_RtGiActive(void);
 
 extern void			GR_PushDebugLabel(const char* label);
 extern void			GR_PopDebugLabel();

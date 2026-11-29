@@ -50,6 +50,10 @@ typedef struct PsyXRtParams
 	float proj[4];
 	int   projValid;
 	int   denoise;       /* blend shadows and occlusion with the frames before */
+	int   gi;            /* trace the flashlight's light bouncing off what it lights */
+	int   giSamples;     /* bounce rays per pixel */
+	float giReach;       /* how far a bounce ray looks, view units */
+	float giStrength;    /* the bounce light's scale, applied before the renderer reads it */
 } PsyXRtParams;
 
 /* One triangle of the static world, beside its three positions. Colours are
@@ -85,6 +89,8 @@ void        PsyX_RT_Shutdown(void);
 int         PsyX_RT_SetSize(int width, int height);
 unsigned    PsyX_RT_GBufferTexture(void);
 unsigned    PsyX_RT_MaskTexture(void);
+/* The flashlight's bounce light at each pixel (rgb), when traced. */
+unsigned    PsyX_RT_GiTexture(void);
 /* The atlas as a GL texture the renderer draws cells into; created on first
  * call, 0 when it cannot be. */
 unsigned    PsyX_RT_AtlasTexture(void);

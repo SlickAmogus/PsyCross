@@ -122,6 +122,10 @@ extern int							g_PsyX_UseRtAo;
 extern int							g_PsyX_RtAoSamples;
 /* Ray-traced shadows and occlusion are blended with the frames before. */
 extern int							g_PsyX_RtDenoise;
+/* The flashlight's (or the flame's) light bouncing off what it lights. */
+extern int							g_PsyX_UseRtGi;
+extern int							g_PsyX_RtGiSamples;
+extern float						g_PsyX_RtGiStrength;
 extern float						g_PsyX_RtAoRadius;
 extern float						g_PsyX_RtAoStrength;
 extern int							g_PsyX_RtScaleDiv;

@@ -25,6 +25,9 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D u_histOut;
 layout(set = 0, binding = 5, rgba32f) uniform writeonly image2D u_posOut;
 layout(set = 0, binding = 6, rgba8) uniform writeonly image2D u_out;
 layout(set = 0, binding = 7, r16f) uniform writeonly image2D u_frames;  /* how many frames each pixel holds, for the blur */
+layout(set = 0, binding = 8) uniform sampler2D u_giRaw;                  /* this frame's bounce light */
+layout(set = 0, binding = 9) uniform sampler2D u_giHistIn;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D u_giHistOut;
 
 layout(push_constant) uniform Params
 {
@@ -33,6 +36,7 @@ layout(push_constant) uniform Params
 	int   maxFrames;
 	vec4  toPrev[3];   /* rows: this frame's view -> the previous frame's view */
 	vec4  prevProj;    /* the previous frame's view -> pixel, as PsyXRtParams.proj */
+	int   gi;          /* the bounce light was traced: blend it too */
 } pc;
 
 /* What kind of surface a G-buffer alpha is: a character, the world, or a
@@ -57,11 +61,14 @@ void main()
 		imageStore(u_out, px, raw);
 		imageStore(u_histOut, px, vec4(raw.r, raw.a, 0.0, 0.0));
 		imageStore(u_frames, px, vec4(1.0));
+		if (pc.gi != 0)
+			imageStore(u_giHistOut, px, vec4(0.0));
 		return;
 	}
 
 	int kind = Kind(g.a);
 	vec4 hist = vec4(0.0);
+	vec3 giHist = vec3(0.0);
 	float found = 0.0;
 
 	if (pc.historyValid != 0)
@@ -90,6 +97,8 @@ void main()
 						continue;
 					float w = ((i == 0) ? 1.0 - f.x : f.x) * ((j == 0) ? 1.0 - f.y : f.y);
 					hist += texelFetch(u_histIn, t, 0) * w;
+					if (pc.gi != 0)
+						giHist += texelFetch(u_giHistIn, t, 0).rgb * w;
 					found += w;
 				}
 			}
@@ -99,6 +108,7 @@ void main()
 	float frames = 1.0;
 	float vis = raw.a;
 	float ao = raw.r;
+	vec3 gi = (pc.gi != 0) ? texelFetch(u_giRaw, px, 0).rgb : vec3(0.0);
 
 	if (found > 0.05)
 	{
@@ -130,9 +140,15 @@ void main()
 		float alpha = 1.0 / frames;
 		vis = mix(hv, raw.a, alpha);
 		ao  = mix(ha, raw.r, alpha);
+		/* Bounce light is too sparse a pixel to bound by its neighbours; the
+		 * frame cap alone keeps it following the light. */
+		if (pc.gi != 0)
+			gi = mix(giHist / found, gi, alpha);
 	}
 
 	imageStore(u_histOut, px, vec4(ao, vis, frames, 0.0));
 	imageStore(u_frames, px, vec4(frames));
+	if (pc.gi != 0)
+		imageStore(u_giHistOut, px, vec4(gi, 1.0));
 	imageStore(u_out, px, vec4((kind == 2) ? raw.rgb : vec3(ao), vis));
 }

@@ -4310,7 +4310,7 @@ static void DrawReflectiveReceivers(const GPUDrawSplit& split, int splitIndex)
 	}
 }
 
-static void DrawRt(bool shadows, bool reflections, bool ao)
+static void DrawRt(bool shadows, bool reflections, bool ao, bool gi)
 {
 	const unsigned int perfSplits = g_PsxPerfSplits;
 
@@ -4320,7 +4320,7 @@ static void DrawRt(bool shadows, bool reflections, bool ao)
 	for (int i = 1; i <= g_splitIndex; i++)
 	{
 		if (ShadowSplitCanCast(g_splits[i]))
-			CollectRtCasters(g_splits[i], reflections || ao, reflections);
+			CollectRtCasters(g_splits[i], reflections || ao || gi, reflections);
 		else if (reflections && g_splits[i].kind == GPU_SPLIT_MODERN && (g_splits[i].modernHandle & 0x80000000u))
 			CollectRtSkin(g_splits[i].modernHandle);
 	}
@@ -4367,7 +4367,7 @@ static void DrawRt(bool shadows, bool reflections, bool ao)
 		else if (reflections)
 			DrawReflectiveReceivers(s, i);
 	}
-	GR_RtPassEnd(shadows ? 1 : 0, reflections ? 1 : 0, ao ? 1 : 0);
+	GR_RtPassEnd(shadows ? 1 : 0, reflections ? 1 : 0, ao ? 1 : 0, gi ? 1 : 0);
 	g_PsxPerfSplits = perfSplits;
 }
 
@@ -4447,13 +4447,14 @@ void DrawAllSplits()
 		const bool rtShadows    = shadows && GR_RtShadowsActive();
 		const bool rtReflections = reflectiveTris > 0 && GR_RtReflectionsActive();
 		const bool rtAo         = GR_RtAoActive() != 0;
+		const bool rtGi         = GR_RtGiActive() != 0;
 
-		if (shadows || rtReflections || rtAo)
+		if (shadows || rtReflections || rtAo || rtGi)
 			GR_GpuBucket(0);
 		/* The ray tracer runs for its shadows, for reflections on a frame
 		 * that has a reflective surface in it, or both in one pass. */
-		if (rtShadows || rtReflections || rtAo)
-			DrawRt(rtShadows, rtReflections, rtAo);
+		if (rtShadows || rtReflections || rtAo || rtGi)
+			DrawRt(rtShadows, rtReflections, rtAo, rtGi);
 		/* The sprites the game gave belong to the world batch it drew them
 		 * in, traced or not. */
 		if (g_splitIndex > 8)
