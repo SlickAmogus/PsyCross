@@ -23,7 +23,7 @@ layout(push_constant) uniform Params
 
 bool TakesBounce(float a)
 {
-	return a > 0.9 && a < 1.004;
+	return (a > 0.9 && a < 1.004) || a >= 8.0;
 }
 
 void main()

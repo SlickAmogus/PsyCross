@@ -628,7 +628,7 @@ void main()
 		 * are blended), each to the nearest surface on screen or, past the
 		 * picture, in the static world. Opaque world surfaces only: a mirror
 		 * holds its reflection, and a character is lit by the game. */
-		if ((pc.flags.x & 128) != 0 && g.a > 0.9 && g.a < 1.004)
+		if ((pc.flags.x & 128) != 0 && ((g.a > 0.9 && g.a < 1.004) || g.a >= 8.0))
 		{
 			vec3 Ng;
 			vec3 bounce = vec3(0.0);
@@ -668,7 +668,7 @@ void main()
 			vec3 V = normalize(P);
 			vec3 R = reflect(V, N);
 			float angleWeight = 1.0;
-			if (pc.flags.w != 0 && g.a > 1.5)
+			if (pc.flags.w != 0 && g.a > 1.5 && g.a < 8.0)
 			{
 				/* Water lies level. The normal worked out from its pixels
 				 * follows each of its triangles, whose corners are only as
@@ -686,6 +686,21 @@ void main()
 				/* A wave cannot throw the ray into the water. */
 				if (dot(Rw, N) > 0.02)
 					R = Rw;
+			}
+			if (g.a >= 8.0)
+			{
+				/* A surface with a normal map mirrors by it (the receiver pass
+				 * packed it: octahedral, 10 bits an axis). A bump cannot throw
+				 * the ray into the surface it is on. */
+				int enc = int(g.a - 8.0 + 0.5);
+				vec2 o = vec2(float(enc & 1023), float((enc >> 10) & 1023)) / 1023.0 * 2.0 - 1.0;
+				vec3 m = vec3(o, 1.0 - abs(o.x) - abs(o.y));
+				if (m.z < 0.0)
+					m.xy = (1.0 - abs(m.yx)) * vec2((m.x >= 0.0) ? 1.0 : -1.0, (m.y >= 0.0) ? 1.0 : -1.0);
+				m = normalize(m);
+				vec3 Rm = reflect(V, m);
+				if (dot(m, N) > 0.1 && dot(Rm, N) > 0.02)
+					R = Rm;
 			}
 			float tmin = pc.bias + length(P) * pc.biasRel;
 			float reach = float(pc.flags.y);
@@ -729,7 +744,7 @@ void main()
 					lit += pc.flColor.rgb * (0.35 * exp(-d * d / 1600.0) + 0.12 * exp(-d * d / 14400.0));
 				}
 			}
-			bool water = pc.flags.w != 0 && g.a > 1.5;
+			bool water = pc.flags.w != 0 && g.a > 1.5 && g.a < 8.0;
 			refl += SoftCap(lit, water ? 0.5 : 1.0);
 			refl *= angleWeight;
 			/* Water is dull: nothing in it, light or lit wall, shines like glass. */

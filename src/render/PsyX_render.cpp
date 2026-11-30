@@ -3185,6 +3185,17 @@ int g_PsxFogToBlack = 0;
 	/* Alpha 0.75 marks a character (per-pixel lighting kind 2) with no reflective tag: the tracer spares it the shadows of its own facets. */\
 	"			float rcvTag = floor(v_texcoord.w * 0.5);\n"\
 	"			float rcvA = (rcvTag < 0.5 && v_ppN.w >= 16.0) ? 0.75 : 1.0 + rcvTag / 127.0;\n"\
+	/* A surface with PBR maps hands the tracer its mapped normal and roughness: alpha 8 and up = 8 + the normal (octahedral, 10 bits an axis) + the blur level << 20. It reflects by its roughness map alone, or by its tag with only a normal map. */\
+	"#ifdef SH_PBR\n"\
+	"			if (u_pbr > 0 && rcvTag < 63.5 && v_shadowViewPos.w > 0.0 && (rcvTag > 0.5 || (u_pbr >= 2 && pbrOrm.g < 0.8))) {\n"\
+	"				vec3 rn = PbrNormal(v_shadowViewPos.xyz / v_shadowViewPos.w, pbrUv, pbrTN);\n"\
+	"				vec2 ro = rn.xy / (abs(rn.x) + abs(rn.y) + abs(rn.z));\n"\
+	"				if (rn.z < 0.0) ro = (1.0 - abs(ro.yx)) * vec2((ro.x >= 0.0) ? 1.0 : -1.0, (ro.y >= 0.0) ? 1.0 : -1.0);\n"\
+	"				vec2 rq = floor(clamp(ro * 0.5 + 0.5, 0.0, 1.0) * 1023.0 + 0.5);\n"\
+	"				float rl = (u_pbr >= 2) ? ((pbrOrm.g < 0.15) ? 0.0 : ((pbrOrm.g < 0.35) ? 1.0 : ((pbrOrm.g < 0.6) ? 2.0 : 3.0))) : mod(floor(rcvTag / 16.0), 4.0);\n"\
+	"				rcvA = 8.0 + rq.x + rq.y * 1024.0 + rl * 1048576.0;\n"\
+	"			}\n"\
+	"#endif\n"\
 	"			fragColor = (v_shadowViewPos.w > 0.0) ? vec4(v_shadowViewPos.xyz / v_shadowViewPos.w, rcvA) : vec4(0.0);\n"\
 	"			return;\n"\
 	"		}\n"\
@@ -3348,7 +3359,7 @@ int g_PsxFogToBlack = 0;
 	"#ifndef SH_LEAN\n"\
 	"				if (u_shadowOn >= 128 && v_texcoord.w <= 1.5 && v_geom3d > 0.5) {\n"\
 	"					float giG = texelFetch(u_rtGbuf, RT_PX, 0).a;\n"\
-	"					if (giG > 0.9 && giG < 1.004) fragColor.rgb += flAlbedo * texelFetch(u_rtGi, RT_PX, 0).rgb * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
+	"					if ((giG > 0.9 && giG < 1.004) || giG >= 8.0) fragColor.rgb += flAlbedo * texelFetch(u_rtGi, RT_PX, 0).rgb * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
 	"				}\n"\
 	"#endif\n"\
 	/* A surface listed in rt_materials.txt gleams where the light catches it: a highlight from the flashlight or the flame, as tight as its roughness allows and as strong as its strength. Seen from above in the dark, its reflection holds only the unlit ceiling, and the gleam is what reads as metal or a wet floor. Water has its own look and goes without. */\
@@ -3381,7 +3392,11 @@ int g_PsxFogToBlack = 0;
 	"		}\n"\
 	/* Ray-traced reflection on a tagged surface (v_texcoord.w carries the tag above the dither bit). Weak head-on and strong at a glancing angle, except on a full mirror. */\
 	"#ifndef SH_LEAN\n"\
-	"		if (RT_MODE > 3 && v_texcoord.w > 1.5 && v_shadowViewPos.w > 0.0) {\n"\
+	"		bool rtPbr = false;\n"\
+	"#ifdef SH_PBR\n"\
+	"		rtPbr = u_pbr >= 2 && pbrOrm.g < 0.8 && v_texcoord.w < 128.0;\n"\
+	"#endif\n"\
+	"		if (RT_MODE > 3 && (v_texcoord.w > 1.5 || rtPbr) && v_shadowViewPos.w > 0.0) {\n"\
 	"			float rtTag = floor(v_texcoord.w * 0.5);\n"\
 	"			float rtStrength = (rtTag - floor(rtTag / 16.0) * 16.0) / 15.0;\n"\
 	"			vec3 rtP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
@@ -3392,6 +3407,20 @@ int g_PsxFogToBlack = 0;
 	/* Water's angle is the tracer's to weigh, by the one level normal it mirrors with: taken per triangle here, each triangle of the surface reflected at its own strength and showed its outline. */\
 	"			if (rtTag >= 64.0) rtFresnel = 1.0;\n"\
 	"			float rtWeight = rtStrength * mix(rtFresnel, 1.0, smoothstep(0.85, 1.0, rtStrength));\n"\
+	/* With a roughness/metal map the surface says for itself how much it mirrors: Schlick's curve from its own F0 (4% where it is not metal, its colour where it is), less as it gets rougher. A tag still counts, held back where the map says rough. Metal tints what it mirrors. */\
+	"			vec3 rtTint = vec3(1.0);\n"\
+	"#ifdef SH_PBR\n"\
+	"			if (u_pbr >= 2) {\n"\
+	"				float rtS = 1.0 - pbrOrm.g;\n"\
+	/* The colour here is already dimmed by the room's vertex light, so metal takes its hue alone and mirrors at full strength. */\
+	"				vec3 rtHue = flAlbedo / max(max(flAlbedo.r, max(flAlbedo.g, flAlbedo.b)), 1e-4);\n"\
+	"				vec3 rtF0 = mix(vec3(0.04), rtHue, pbrOrm.b);\n"\
+	"				vec3 rtF = rtF0 + (1.0 - rtF0) * pow(1.0 - rtFacing, 5.0);\n"\
+	"				float rtFm = max(rtF.r, max(rtF.g, rtF.b));\n"\
+	"				rtTint = rtF / max(rtFm, 1e-4);\n"\
+	"				rtWeight = max(rtWeight * rtS, rtS * rtS * rtFm);\n"\
+	"			}\n"\
+	"#endif\n"\
 	/* A reflection is read only where the tracer made one. Between two quads of a surface the receiver pass can leave a hairline it did not cover, holding the floor beneath and so occlusion, not a reflection: the nearest neighbour that holds one stands in. */\
 	"			ivec2 rtQ = RT_PX;\n"\
 	"			if (texelFetch(u_rtGbuf, rtQ, 0).a < 1.004) {\n"\
@@ -3399,7 +3428,7 @@ int g_PsxFogToBlack = 0;
 	"				ivec2 rtN[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));\n"\
 	"				for (int k = 0; k < 4; k++) { ivec2 q = clamp(rtQ + rtN[k], ivec2(0), rtS); if (texelFetch(u_rtGbuf, q, 0).a > 1.004) { rtQ = q; break; } }\n"\
 	"			}\n"\
-	"			vec3 rtCol = (texelFetch(u_rtGbuf, rtQ, 0).a > 1.004) ? texelFetch(u_rtTex, rtQ, 0).rgb : vec3(0.0);\n"\
+	"			vec3 rtCol = (texelFetch(u_rtGbuf, rtQ, 0).a > 1.004) ? texelFetch(u_rtTex, rtQ, 0).rgb * rtTint : vec3(0.0);\n"\
 	/* Water ripples in the tracer: its mirror rays leave a surface bent by the game's own wave tile (rt_trace.comp). */\
 	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit); 16 and up is the part of it under the surface's own blend, 12 the part over. */\
 	/* Water is not glass: what it mirrors comes back through the murk, brown-green and a little dimmer. */\
@@ -3619,6 +3648,20 @@ const char* gte_shader_32_rgba =
 	"	uniform int u_pbr;\n"\
 	"	uniform sampler2D s_pbrN;\n"\
 	"	uniform sampler2D s_pbrOrm;\n"\
+	/* The mapped normal at a fragment, in the space P is in: the frame comes from the surface's own screen-space derivatives (the cotangent frame), signed so a mirrored or back-facing triangle keeps its bumps the right way out. Green up: up in the image is toward smaller v. */\
+	"	vec3 PbrNormal(vec3 P, vec2 uv, vec3 tn) {\n"\
+	"		vec3 pdx = dFdx(P), pdy = dFdy(P);\n"\
+	"		vec3 gN = cross(pdx, pdy);\n"\
+	"		gN = (dot(gN, gN) > 1e-12) ? normalize(gN) : vec3(0.0, 0.0, -1.0);\n"\
+	"		if (dot(gN, P) > 0.0) gN = -gN;\n"\
+	"		vec2 tdx = dFdx(uv), tdy = dFdy(uv);\n"\
+	"		vec3 pyPerp = cross(pdy, gN), pxPerp = cross(gN, pdx);\n"\
+	"		float pSign = (dot(pdx, pyPerp) < 0.0) ? -1.0 : 1.0;\n"\
+	"		vec3 pT = (pyPerp * tdx.x + pxPerp * tdy.x) * pSign;\n"\
+	"		vec3 pB = (pyPerp * tdx.y + pxPerp * tdy.y) * pSign;\n"\
+	"		float pInv = inversesqrt(max(max(dot(pT, pT), dot(pB, pB)), 1e-30));\n"\
+	"		return normalize(pT * (pInv * tn.x) - pB * (pInv * tn.y) + gN * tn.z);\n"\
+	"	}\n"\
 	"	uniform int bilinearFilter;\n"\
 	"	uniform float u_ditherForce;\n"\
 	"	uniform vec2 u_ditherScale;\n"\

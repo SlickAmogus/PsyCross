@@ -4429,7 +4429,16 @@ void DrawAllSplits()
 #endif // _DEBUG
 
 	/* Both read or write the frame's vertices, so before they are uploaded. */
-	const int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
+	int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
+	/* A surface with a roughness map reflects by it, tagged or not. */
+	if (GR_RtReflectionsEnabled())
+	{
+		for (int i = 1; i <= g_splitIndex; i++)
+		{
+			if (g_splits[i].ormTextureId != 0)
+				reflectiveTris += g_splits[i].numVerts / 3;
+		}
+	}
 	{
 		/* Says when a reflective surface comes into or leaves the picture, so
 		 * a "nothing reflects" report can be told from "nothing was tagged". */

@@ -33,6 +33,9 @@ layout(push_constant) uniform Params
  * ripple bit. */
 int RoughLevel(float a)
 {
+	/* 8 and up: a surface with PBR maps (the receiver pass packs its level above the normal). */
+	if (a >= 8.0)
+		return (int(a - 8.0 + 0.5) >> 20) & 3;
 	return (a > 1.004) ? ((int((a - 1.0) * 127.0 + 0.5) >> 4) & 3) : -1;
 }
 
