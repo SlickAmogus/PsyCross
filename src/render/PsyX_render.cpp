@@ -2272,6 +2272,7 @@ typedef struct
 	GLint fbStpLoc;
 	GLint texOffsetLoc;
 	GLint hiresHalfLoc;
+	GLint pbrLoc;
 	GLint fogColorLoc;
 	GLint voidProbeLoc;
 	GLint fogToBlackLoc;
@@ -2335,6 +2336,7 @@ GLint u_fbInvSizeLoc = -1;
 GLint u_fbStpLoc = -1;
 GLint u_texOffsetLoc;
 GLint u_hiresHalfLoc;
+GLint u_pbrLoc = -1;
 GLint u_fogColorLoc;
 GLint u_voidProbeLoc;
 extern "C" int g_PsxVoidProbeArmed;
@@ -3261,6 +3263,26 @@ int g_PsxFogToBlack = 0;
 	"					ndl = 0.15 + 0.85 * max(dot(N, L), 0.0);\n"\
 	"					atten = clamp(1.0 - d / u_flRange, 0.0, 1.0);\n"\
 	"				}\n"\
+	/* PBR normal map (a loose replacement's "_n" image): the surface's frame comes from its own screen-space derivatives (Schüler's cotangent frame), signed so a mirrored or back-facing triangle does not turn its bumps inside out. Applied as the ratio to the face's own angle, so every flashlight style keeps its own falloff and only gains the relief. */\
+	"#ifdef SH_PBR\n"\
+	"				vec3 pbrN = vec3(0.0, 0.0, -1.0);\n"\
+	"				if (u_pbr > 0) {\n"\
+	"					vec3 pdx = dFdx(flP), pdy = dFdy(flP);\n"\
+	"					vec3 gN = cross(pdx, pdy);\n"\
+	"					gN = (dot(gN, gN) > 1e-12) ? normalize(gN) : vec3(0.0, 0.0, -1.0);\n"\
+	"					if (dot(gN, flP) > 0.0) gN = -gN;\n"\
+	"					vec2 tdx = dFdx(pbrUv), tdy = dFdy(pbrUv);\n"\
+	"					vec3 pyPerp = cross(pdy, gN), pxPerp = cross(gN, pdx);\n"\
+	"					float pSign = (dot(pdx, pyPerp) < 0.0) ? -1.0 : 1.0;\n"\
+	"					vec3 pT = (pyPerp * tdx.x + pxPerp * tdy.x) * pSign;\n"\
+	"					vec3 pB = (pyPerp * tdx.y + pxPerp * tdy.y) * pSign;\n"\
+	"					float pInv = inversesqrt(max(max(dot(pT, pT), dot(pB, pB)), 1e-30));\n"\
+	/* Green up (the OpenGL convention): up in the image is toward smaller v. */\
+	"					pbrN = normalize(pT * (pInv * pbrTN.x) - pB * (pInv * pbrTN.y) + gN * pbrTN.z);\n"\
+	"					float pb0 = max(dot(gN, L), 0.0), pb1 = max(dot(pbrN, L), 0.0);\n"\
+	"					ndl *= (0.15 + 0.85 * pb1) / (0.15 + 0.85 * pb0);\n"\
+	"				}\n"\
+	"#endif\n"\
 	/* Bilinearly interpolated 3x3 PCF avoids kernel jumps as the projected receiver crosses shadow texels. */\
 	"				float shadow = 1.0;\n"\
 	"#ifndef SH_LEAN\n"\
@@ -3342,6 +3364,17 @@ int g_PsxFogToBlack = 0;
 	"					float spShin = mix(256.0, 12.0, spRough);\n"\
 	"					float sp = pow(max(dot(spN, spH), 0.0), spShin) * (spShin + 8.0) / 25.0;\n"\
 	"					fragColor.rgb += u_flColor * (cone * atten * shadow * spStr * sp * 0.5 * (1.0 - clamp(flFade, 0.0, 1.0)));\n"\
+	"				}\n"\
+	"#endif\n"\
+	/* PBR roughness and metal (a loose replacement's "_orm" image): the flashlight's highlight, normalised Blinn-Phong at the exponent GGX's roughness maps to, tinted by the surface where it is metal. */\
+	"#ifdef SH_PBR\n"\
+	"				if (u_pbr >= 2) {\n"\
+	"					float pr = clamp(pbrOrm.g, 0.04, 1.0);\n"\
+	"					float pShin = min(2.0 / (pr * pr * pr * pr) - 2.0, 2048.0);\n"\
+	"					vec3 pH = normalize(L + normalize(-flP));\n"\
+	"					float pSp = pow(max(dot(pbrN, pH), 0.0), pShin) * (pShin + 8.0) / 25.13;\n"\
+	"					vec3 pF0 = mix(vec3(0.04), flAlbedo, pbrOrm.b);\n"\
+	"					fragColor.rgb += u_flColor * pF0 * (cone * atten * shadow * pSp * max(dot(pbrN, L), 0.0) * (1.0 - clamp(flFade, 0.0, 1.0)));\n"\
 	"				}\n"\
 	"#endif\n"\
 	"			}\n"\
@@ -3580,7 +3613,12 @@ const char* gte_shader_32_rgba =
 	"#ifdef VERTEX\n"
 	GTE_VERTEX_SHADER
 	"#else\n"
+	"#define SH_PBR\n"
 	"	uniform sampler2D s_texture;\n"\
+	/* u_pbr: +1 a normal map on s_pbrN, +2 an occlusion/roughness/metal map on s_pbrOrm (GR_SetPbrTextures). */\
+	"	uniform int u_pbr;\n"\
+	"	uniform sampler2D s_pbrN;\n"\
+	"	uniform sampler2D s_pbrOrm;\n"\
 	"	uniform int bilinearFilter;\n"\
 	"	uniform float u_ditherForce;\n"\
 	"	uniform vec2 u_ditherScale;\n"\
@@ -3665,6 +3703,12 @@ const char* gte_shader_32_rgba =
 	 * fade: the fog-faded bullet decals dissolve instead of darkening.
 	 * Applied after the discard so the cutout shape is unchanged. */\
 	"		fragColor.a *= v_color.a;\n"\
+	/* The frame comes from the unclamped coordinate: tc holds still near each native texel's edge (u_hiresHalf), and its derivatives jumped there in a comb of streaks. */\
+	"		vec2 pbrUv = uvn * texelSize;\n"\
+	"		vec3 pbrTN = vec3(0.0, 0.0, 1.0);\n"\
+	"		vec3 pbrOrm = vec3(1.0, 1.0, 0.0);\n"\
+	"		if (u_pbr - (u_pbr / 2) * 2 == 1) pbrTN = texture2D(s_pbrN, tc).rgb * 2.0 - 1.0;\n"\
+	"		if (u_pbr >= 2) { pbrOrm = texture2D(s_pbrOrm, tc).rgb; fragColor.rgb *= pbrOrm.r; }\n"\
 	GPU_LIT_TAIL\
 	GPU_DITHERING_NO_VCOLOR\
 	"		if (u_fogToBlack > 0) fragColor.a = 1.0;\n"\
@@ -3715,6 +3759,8 @@ int GR_Shader_CheckProgramStatus(GLuint program)
  * built; g_PsxPoolArrayTex is the GL_TEXTURE_2D_ARRAY it fills (hires_override.c).
  * Units 3-5 belong to the replacement character meshes. */
 #define PSYX_POOL_ARRAY_UNIT 6
+#define PSYX_PBR_NORMAL_UNIT 8
+#define PSYX_PBR_ORM_UNIT    9
 extern "C" { int g_PsxPoolArray = 0; unsigned int g_PsxPoolArrayTex = 0; }
 
 void GR_BindPoolArray(void)
@@ -4169,6 +4215,16 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->fbStpLoc = glGetUniformLocation(sh->shader, "u_fbStp");
 	sh->texOffsetLoc = glGetUniformLocation(sh->shader, "u_texOffset");
 	sh->hiresHalfLoc = glGetUniformLocation(sh->shader, "u_hiresHalf");
+	sh->pbrLoc = glGetUniformLocation(sh->shader, "u_pbr");
+	if (sh->pbrLoc != -1)
+	{
+		GLint prevProg = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+		glUseProgram(sh->shader);
+		glUniform1i(glGetUniformLocation(sh->shader, "s_pbrN"), PSYX_PBR_NORMAL_UNIT);
+		glUniform1i(glGetUniformLocation(sh->shader, "s_pbrOrm"), PSYX_PBR_ORM_UNIT);
+		glUseProgram(prevProg);
+	}
 	sh->fogColorLoc = glGetUniformLocation(sh->shader, "u_fogColor");
 	sh->voidProbeLoc = glGetUniformLocation(sh->shader, "u_voidProbe");
 	sh->fogToBlackLoc = glGetUniformLocation(sh->shader, "u_fogToBlack");
@@ -4686,6 +4742,7 @@ static GTEShader* GR_LeanShaderFor(GTEShader* shader)
 static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShader* shader)
 {
 	shader = GR_LeanShaderFor(shader);
+	u_pbrLoc = -1;
 
 	switch (texFormat)
 	{
@@ -4817,6 +4874,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		break;
 	case TF_32_BIT_RGBA:
 		GR_SetShader(shader->shader);
+		u_pbrLoc = shader->pbrLoc;
 		/* Upstream 5b70144: the 32-bit RGBA (hi-res override) path now honours
 		 * menu_filter, so this must be the shader's REAL bilinearFilter location
 		 * rather than -1. Read it off the parameterised shader so the modern-mesh
@@ -5229,6 +5287,27 @@ void GR_SetOverrideTextureSize(int width, int height, int offsetX, int offsetY,
 		hh[1] = (hy > 0.5f) ? 0.5f : hy;
 		UC_2fv(u_hiresHalfLoc, hh);
 	}
+}
+
+/* A replacement texture's PBR maps, for the 32-bit program just bound by
+ * GR_SetTexture. Units past the pool array's; 0 binds nothing. */
+extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
+{
+	if (u_pbrLoc == -1)
+		return;
+	if (nrm != 0)
+	{
+		glActiveTexture(GL_TEXTURE0 + PSYX_PBR_NORMAL_UNIT);
+		glBindTexture(GL_TEXTURE_2D, nrm);
+	}
+	if (orm != 0)
+	{
+		glActiveTexture(GL_TEXTURE0 + PSYX_PBR_ORM_UNIT);
+		glBindTexture(GL_TEXTURE_2D, orm);
+	}
+	if (nrm != 0 || orm != 0)
+		glActiveTexture(GL_TEXTURE0);
+	UC_1i(u_pbrLoc, ((nrm != 0) ? 1 : 0) + ((orm != 0) ? 2 : 0));
 }
 
 void GR_DestroyTexture(TextureID texture)

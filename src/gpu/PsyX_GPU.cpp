@@ -901,10 +901,10 @@ DRAWENV activeDrawEnv;
 
 static const char* currentSplitDebugText = nullptr;
 TextureID overrideTexture = 0;
-/* Companion normal map for overrideTexture (0 = none). No producer yet — the
- * flashlight normal-map path sets it. Declared here so the batch key can
- * account for it before anything binds it. */
+/* PBR companions of overrideTexture (0 = none): a loose replacement's normal
+ * map and occlusion/roughness/metal map (HiresOverride_PbrLookup). */
 TextureID overrideNormalTexture = 0;
+TextureID overrideOrmTexture = 0;
 int overrideTextureWidth = 0;
 int overrideTextureHeight = 0;
 int overrideTextureOffsetX = 0;
@@ -941,6 +941,13 @@ HiresOverride_LookupByTpageClut(int tpage, int clut, int* outW, int* outH,
 {
 	(void)tpage; (void)clut; (void)outW; (void)outH; (void)outOffX; (void)outOffY;
 	(void)outHiresW; (void)outHiresH;
+	return 0;
+}
+
+extern "C" int __attribute__((weak))
+HiresOverride_PbrLookup(unsigned int color, unsigned int* nrm, unsigned int* orm)
+{
+	(void)color; (void)nrm; (void)orm;
 	return 0;
 }
 
@@ -1025,10 +1032,13 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 
 	g_PsxPoolLayerOut = -1;
 	unsigned int hi = HiresOverride_LookupByTpageClut(tpage, clut, &nW, &nH, &offX, &offY, &hiW, &hiH);
+	unsigned int pbrN = 0, pbrOrm = 0;
+	const int pbr = (hi != 0) ? HiresOverride_PbrLookup(hi, &pbrN, &pbrOrm) : 0;
 	s_primPoolLayer = -1;
 	/* A pool row that lives in the texture array draws through the all-format
-	 * program like a VRAM texture, so it no longer ends the batch it sits in. */
-	if (hi != 0 && g_PsxPoolLayerOut >= 0 && drPsyxTexOverride == 0 && g_PsxMixedShader && g_PsxMixedShaderOk)
+	 * program like a VRAM texture, so it no longer ends the batch it sits in.
+	 * One with PBR maps keeps its own texture: the array program has no maps. */
+	if (hi != 0 && !pbr && g_PsxPoolLayerOut >= 0 && drPsyxTexOverride == 0 && g_PsxMixedShader && g_PsxMixedShaderOk)
 	{
 		s_primPoolLayer = g_PsxPoolLayerOut;
 		s_primPoolTpage = (unsigned short)tpage;
@@ -1039,6 +1049,8 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 		s_primPoolDims[4] = hiW;  s_primPoolDims[5] = hiH;
 		hi = 0;
 	}
+	overrideNormalTexture = (hi != 0) ? (TextureID)pbrN : 0;
+	overrideOrmTexture    = (hi != 0) ? (TextureID)pbrOrm : 0;
 	if (hi != 0) {
 		overrideTexture        = (TextureID)hi;
 		overrideTextureWidth   = nW;
@@ -2141,6 +2153,7 @@ struct GPUDrawSplit
 	TexFormat		texFormat;
 	TextureID		textureId;
 	TextureID		normalTextureId;
+	TextureID		ormTextureId;
 
 	int				drawPrimMode;
 	int				depthMode; /* SplitDepthMode; always DISABLED when PGXP off (byte-identical) */
@@ -2192,6 +2205,8 @@ void ClearSplits()
 	 * DR_PSYX_TEX packet state (instead of zeroing) keeps that path's
 	 * persist-until-changed semantics; it's a no-op when unused. */
 	overrideTexture = drPsyxTexOverride;
+	overrideNormalTexture = 0;
+	overrideOrmTexture = 0;
 	overrideTextureWidth = drPsyxTexOverrideWidth;
 	overrideTextureHeight = drPsyxTexOverrideHeight;
 	overrideTextureOffsetX = 0;
@@ -3459,6 +3474,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	 * global: an ungated read would key untextured/white splits on override
 	 * state they never sample, fragmenting them once normal maps exist. */
 	TextureID normalTextureId = (textured && overrideTexture != 0) ? overrideNormalTexture : 0;
+	TextureID ormTextureId    = (textured && overrideTexture != 0) ? overrideOrmTexture : 0;
 
 	/* Every VRAM format and untextured prims share one program, so only a
 	 * hi-res override (its own texture) still splits on texture. Tpage format
@@ -3478,6 +3494,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		/* a second bound texture needs its own key term: two surfaces sharing
 		 * one colour texture but wanting different normal maps must not batch. */
 		curSplit.normalTextureId == normalTextureId &&
+		curSplit.ormTextureId == ormTextureId &&
 		/* keep world-painter prims out of non-world batches (else GL_ALWAYS
 		 * would leak onto actors sharing a texture). Always DISABLED when off. */
 		curSplit.depthMode == depthMode &&
@@ -3507,7 +3524,8 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		else if (curSplit.blendMode != blendMode)
 			why = 1;
 		else if (curSplit.texFormat != texFormat || curSplit.textureId != textureId ||
-				 curSplit.normalTextureId != normalTextureId || curSplit.mixed != mixed)
+				 curSplit.normalTextureId != normalTextureId || curSplit.ormTextureId != ormTextureId ||
+				 curSplit.mixed != mixed)
 			why = 2;
 		else if (curSplit.depthMode != depthMode)
 			why = 3;
@@ -3542,6 +3560,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	split.texFormat = texFormat;
 	split.textureId = textureId;
 	split.normalTextureId = normalTextureId;
+	split.ormTextureId = ormTextureId;
 	split.drawPrimMode = g_DrawPrimMode;
 	split.depthMode = depthMode;
 	split.drawenv = activeDrawEnv;
@@ -3739,6 +3758,7 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 		                          split.drawenv.tw.x, split.drawenv.tw.y,
 		                          split.overrideHiresW, split.overrideHiresH);
 		GR_SetFeedbackScreenSample(split.fbScreen);
+		GR_SetPbrTextures(split.normalTextureId, split.ormTextureId);
 	}
 
 	const bool drawOnScreen = split.drawenv.dfe;
@@ -5318,6 +5338,8 @@ static int ProcessTileAndSprt(P_TAG* polyTag)
 				if (fbTex != 0 && mode != 0)
 				{
 					overrideTexture        = (TextureID)fbTex;
+					overrideNormalTexture  = 0;
+					overrideOrmTexture     = 0;
 					overrideTextureWidth   = natW;
 					overrideTextureHeight  = natH;
 					overrideTextureOffsetX = offX;
@@ -5610,7 +5632,7 @@ struct FarTexMemo
 	unsigned  key;
 	unsigned  gen;
 	unsigned char drop, glyph, special, _pad;
-	TextureID tex;
+	TextureID tex, nrm, orm;
 	int       w, h, ox, oy, hw, hh;
 	int       poolLayer; /* texture pool array layer, -1 = none */
 	/* With a layer: the row's own texture, for a draw that cannot use the array. */
@@ -5737,6 +5759,8 @@ static const FarTexMemo* FarTexLookup(unsigned short tpage, unsigned short clut)
 			m->special = (s_curPrimIsFeedback || s_curPrimIsScratch) ? 1 : 0;
 			m->glyph   = (unsigned char)s_curPrimIsGlyph;
 			m->tex = overrideTexture;
+			m->nrm = overrideNormalTexture;
+			m->orm = overrideOrmTexture;
 			m->w   = overrideTextureWidth;
 			m->h   = overrideTextureHeight;
 			m->ox  = overrideTextureOffsetX;
@@ -5801,6 +5825,8 @@ static void EmitFarChain(int first)
 			s_curPrimIsScratch  = 0;
 			s_curPrimIsGlyph    = m->glyph;
 			overrideTexture        = m->tex;
+			overrideNormalTexture  = m->nrm;
+			overrideOrmTexture     = m->orm;
 			overrideTextureWidth   = m->w;
 			overrideTextureHeight  = m->h;
 			overrideTextureOffsetX = m->ox;
@@ -6045,6 +6071,8 @@ static int ProcessPsyXPrims(P_TAG* polyTag)
 	{
 		DR_PSYX_TEX* psytex = (DR_PSYX_TEX*)polyTag;
 		overrideTexture = psytex->code[0] & 0xFFFFFF;
+		overrideNormalTexture = 0;
+		overrideOrmTexture = 0;
 		overrideTextureWidth = psytex->code[1] & 0xFFF;
 		overrideTextureHeight = psytex->code[1] >> 16 & 0xFFF;
 		overrideTextureHiresW = 0; /* unknown upscale: shader clamp off */
