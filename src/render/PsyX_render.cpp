@@ -2273,6 +2273,7 @@ typedef struct
 	GLint texOffsetLoc;
 	GLint hiresHalfLoc;
 	GLint pbrLoc;
+	GLint pbrDepthLoc;
 	GLint fogColorLoc;
 	GLint voidProbeLoc;
 	GLint fogToBlackLoc;
@@ -2337,6 +2338,7 @@ GLint u_fbStpLoc = -1;
 GLint u_texOffsetLoc;
 GLint u_hiresHalfLoc;
 GLint u_pbrLoc = -1;
+GLint u_pbrDepthLoc = -1;
 GLint u_fogColorLoc;
 GLint u_voidProbeLoc;
 extern "C" int g_PsxVoidProbeArmed;
@@ -3648,6 +3650,8 @@ const char* gte_shader_32_rgba =
 	"	uniform int u_pbr;\n"\
 	"	uniform sampler2D s_pbrN;\n"\
 	"	uniform sampler2D s_pbrOrm;\n"\
+	/* u_pbrDepth > 0: the alpha of s_pbrN is a height map (1 = the surface, 0 = that many view units below it). */\
+	"	uniform float u_pbrDepth;\n"\
 	/* The mapped normal at a fragment, in the space P is in: the frame comes from the surface's own screen-space derivatives (the cotangent frame), signed so a mirrored or back-facing triangle keeps its bumps the right way out. Green up: up in the image is toward smaller v. */\
 	"	vec3 PbrNormal(vec3 P, vec2 uv, vec3 tn) {\n"\
 	"		vec3 pdx = dFdx(P), pdy = dFdy(P);\n"\
@@ -3719,6 +3723,48 @@ const char* gte_shader_32_rgba =
 	 * own native texel — full hires detail within the cell, zero cross-cell
 	 * bleed at cell edges. (0,0) = free linear, no clamp (no-override path). */
 	"		vec2 uvn = v_texcoord.xy + u_texOffset;\n"\
+	"		vec2 uvFlat = uvn;\n"\
+	/* Parallax occlusion: walk the line of sight down through the height map and draw the texel it lands on. The step across the texture per unit of depth comes from the same screen-space frame the normal map uses. Fewer steps looking straight on, where the line barely moves. Held inside the image, which for a piece is the picture itself. */\
+	"		if (u_pbrDepth > 0.0 && v_shadowViewPos.w > 0.0) {\n"\
+	"			vec3 poP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
+	"			vec3 poDx = dFdx(poP), poDy = dFdy(poP);\n"\
+	"			vec3 poN = cross(poDx, poDy);\n"\
+	"			vec2 poUv = uvn * texelSize;\n"\
+	"			vec2 poTdx = dFdx(poUv), poTdy = dFdy(poUv);\n"\
+	"			float poDet = dot(poDx, cross(poDy, poN));\n"\
+	"			if (dot(poN, poN) > 1e-12 && abs(poDet) > 1e-12) {\n"\
+	"				vec3 poGu = (cross(poDy, poN) * poTdx.x + cross(poN, poDx) * poTdy.x) / poDet;\n"\
+	"				vec3 poGv = (cross(poDy, poN) * poTdx.y + cross(poN, poDx) * poTdy.y) / poDet;\n"\
+	"				poN = normalize(poN);\n"\
+	"				if (dot(poN, poP) > 0.0) poN = -poN;\n"\
+	"				vec3 poV = normalize(poP);\n"\
+	"				float poCos = max(-dot(poV, poN), 0.2);\n"\
+	"				vec3 poIn = (poV + poN * dot(-poV, poN)) * (u_pbrDepth / poCos);\n"\
+	"				vec2 poSpan = vec2(dot(poGu, poIn), dot(poGv, poIn));\n"\
+	"				float poSteps = floor(mix(24.0, 8.0, poCos));\n"\
+	"				vec2 poStep = poSpan / poSteps;\n"\
+	"				vec2 poAt = poUv;\n"\
+	"				float poRay = 0.0, poSurf = 1.0 - textureGrad(s_pbrN, poAt, poTdx, poTdy).a;\n"\
+	"				for (int i = 0; i < 24; i++) {\n"\
+	"					if (poRay >= poSurf) break;\n"\
+	"					poAt = clamp(poAt + poStep, vec2(0.0), vec2(1.0));\n"\
+	"					poRay += 1.0 / poSteps;\n"\
+	"					poSurf = 1.0 - textureGrad(s_pbrN, poAt, poTdx, poTdy).a;\n"\
+	"				}\n"\
+	/* Then halve the last step a few times onto the surface: the walk alone left the edge of every step in the picture. */\
+	"				if (poRay > 0.0) {\n"\
+	"					vec2 poHalf = poStep * 0.5;\n"\
+	"					float poHalfRay = 0.5 / poSteps;\n"\
+	"					poAt -= poHalf; poRay -= poHalfRay;\n"\
+	"					for (int i = 0; i < 5; i++) {\n"\
+	"						poHalf *= 0.5; poHalfRay *= 0.5;\n"\
+	"						if (poRay >= 1.0 - textureGrad(s_pbrN, poAt, poTdx, poTdy).a) { poAt -= poHalf; poRay -= poHalfRay; }\n"\
+	"						else { poAt += poHalf; poRay += poHalfRay; }\n"\
+	"					}\n"\
+	"				}\n"\
+	"				uvn = clamp(poAt, vec2(0.0), vec2(1.0)) / texelSize;\n"\
+	"			}\n"\
+	"		}\n"\
 	"		vec2 cell = floor(uvn);\n"\
 	"		vec2 tc = (cell + clamp(uvn - cell, u_hiresHalf, vec2(1.0) - u_hiresHalf)) * texelSize;\n"\
 	/* Filtering off for this prim class (0 = whole 2D/menu frame, 1 = 3D frame but
@@ -3747,7 +3793,7 @@ const char* gte_shader_32_rgba =
 	 * Applied after the discard so the cutout shape is unchanged. */\
 	"		fragColor.a *= v_color.a;\n"\
 	/* The frame comes from the unclamped coordinate: tc holds still near each native texel's edge (u_hiresHalf), and its derivatives jumped there in a comb of streaks. */\
-	"		vec2 pbrUv = uvn * texelSize;\n"\
+	"		vec2 pbrUv = uvFlat * texelSize;\n"\
 	"		vec3 pbrTN = vec3(0.0, 0.0, 1.0);\n"\
 	"		vec3 pbrOrm = vec3(1.0, 1.0, 0.0);\n"\
 	"		if (u_pbr - (u_pbr / 2) * 2 == 1) pbrTN = texture2D(s_pbrN, tc).rgb * 2.0 - 1.0;\n"\
@@ -4259,6 +4305,7 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->texOffsetLoc = glGetUniformLocation(sh->shader, "u_texOffset");
 	sh->hiresHalfLoc = glGetUniformLocation(sh->shader, "u_hiresHalf");
 	sh->pbrLoc = glGetUniformLocation(sh->shader, "u_pbr");
+	sh->pbrDepthLoc = glGetUniformLocation(sh->shader, "u_pbrDepth");
 	if (sh->pbrLoc != -1)
 	{
 		GLint prevProg = 0;
@@ -4786,6 +4833,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 {
 	shader = GR_LeanShaderFor(shader);
 	u_pbrLoc = -1;
+	u_pbrDepthLoc = -1;
 
 	switch (texFormat)
 	{
@@ -4918,6 +4966,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 	case TF_32_BIT_RGBA:
 		GR_SetShader(shader->shader);
 		u_pbrLoc = shader->pbrLoc;
+		u_pbrDepthLoc = shader->pbrDepthLoc;
 		/* Upstream 5b70144: the 32-bit RGBA (hi-res override) path now honours
 		 * menu_filter, so this must be the shader's REAL bilinearFilter location
 		 * rather than -1. Read it off the parameterised shader so the modern-mesh
@@ -5334,6 +5383,15 @@ void GR_SetOverrideTextureSize(int width, int height, int offsetX, int offsetY,
 
 /* A replacement texture's PBR maps, for the 32-bit program just bound by
  * GR_SetTexture. Units past the pool array's; 0 binds nothing. */
+/* How deep a height map's black lies under its white, in view units (1/256 m);
+ * 0 turns parallax off. Host: pbr_parallax_depth. */
+extern "C" { float g_PsyX_ParallaxDepth = 6.0f; }
+extern "C" int __attribute__((weak)) HiresOverride_PbrHasHeight(unsigned int nrm)
+{
+	(void)nrm;
+	return 0;
+}
+
 extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
 {
 	if (u_pbrLoc == -1)
@@ -5351,6 +5409,11 @@ extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
 	if (nrm != 0 || orm != 0)
 		glActiveTexture(GL_TEXTURE0);
 	UC_1i(u_pbrLoc, ((nrm != 0) ? 1 : 0) + ((orm != 0) ? 2 : 0));
+	if (u_pbrDepthLoc != -1)
+	{
+		const float depth = (nrm != 0 && g_PsyX_ParallaxDepth > 0.0f && HiresOverride_PbrHasHeight(nrm)) ? g_PsyX_ParallaxDepth : 0.0f;
+		UC_1f(u_pbrDepthLoc, depth);
+	}
 }
 
 void GR_DestroyTexture(TextureID texture)
