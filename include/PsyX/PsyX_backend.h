@@ -100,6 +100,11 @@ extern void			PsyX_Backend_OnContextLost(const char* where);
  * keeps seeing the game as running; exits with the new process's code. */
 extern void			PsyX_Backend_RelaunchAtExit(void);
 
+/* Quit and start the game again with the same command line (a setting or an
+ * installed file that is only read at start-up changed). Returns 0 where that
+ * is not possible; the caller then asks the player to restart. */
+extern int			PsyX_Backend_RequestRelaunch(void);
+
 /* Which GLSL dialect a shader body is written in. The PC port has both. */
 typedef enum
 {
