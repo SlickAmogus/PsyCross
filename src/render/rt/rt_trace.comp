@@ -606,7 +606,10 @@ void main()
 				vec3 up = (abs(Na.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
 				vec3 T = normalize(cross(up, Na));
 				vec3 B = cross(Na, T);
-				float tmin = pc.bias + length(P) * pc.biasRel;
+				/* A wider start than the shadow rays take: the game lays a board or a
+				 * poster a few units behind the wall it is drawn over, and its rays
+				 * met that wall at once, in dark wedges that moved with the camera. */
+				float tmin = 8.0 + length(P) * pc.biasRel;
 				float skip = (g.a < 0.9) ? pc.ao.y : 0.0;
 				float open = 0.0;
 
