@@ -944,6 +944,31 @@ HiresOverride_LookupByTpageClut(int tpage, int clut, int* outW, int* outH,
 	return 0;
 }
 
+/* One picture of a texture page replaced by a texture of its own, picked by
+ * the texel box of the polygon's UVs (host: hires_override.c). */
+extern "C" unsigned int __attribute__((weak))
+HiresOverride_PieceLookup(int setIdx, int u0, int v0, int u1, int v1, int* outW, int* outH,
+                          int* outOffX, int* outOffY, int* outHiresW, int* outHiresH)
+{
+	(void)setIdx; (void)u0; (void)v0; (void)u1; (void)v1; (void)outW; (void)outH;
+	(void)outOffX; (void)outOffY; (void)outHiresW; (void)outHiresH;
+	return 0;
+}
+/* The piece set of the pool row the host's lookup served, or -1; and the UV
+ * box of the polygon about to be looked up, set by the polygon cases alone. */
+extern "C" { int g_PsxPoolPieceSetOut = -1; }
+static int s_primUvBox[4];
+static int s_primUvBoxValid = 0;
+#define PRIM_UV_BOX3(p) do { \
+	s_primUvBox[0] = (p)->u0 < (p)->u1 ? ((p)->u0 < (p)->u2 ? (p)->u0 : (p)->u2) : ((p)->u1 < (p)->u2 ? (p)->u1 : (p)->u2); \
+	s_primUvBox[1] = (p)->v0 < (p)->v1 ? ((p)->v0 < (p)->v2 ? (p)->v0 : (p)->v2) : ((p)->v1 < (p)->v2 ? (p)->v1 : (p)->v2); \
+	s_primUvBox[2] = (p)->u0 > (p)->u1 ? ((p)->u0 > (p)->u2 ? (p)->u0 : (p)->u2) : ((p)->u1 > (p)->u2 ? (p)->u1 : (p)->u2); \
+	s_primUvBox[3] = (p)->v0 > (p)->v1 ? ((p)->v0 > (p)->v2 ? (p)->v0 : (p)->v2) : ((p)->v1 > (p)->v2 ? (p)->v1 : (p)->v2); \
+	s_primUvBoxValid = 1; } while (0)
+#define PRIM_UV_BOX4(p) do { PRIM_UV_BOX3(p); \
+	if ((p)->u3 < s_primUvBox[0]) s_primUvBox[0] = (p)->u3; if ((p)->v3 < s_primUvBox[1]) s_primUvBox[1] = (p)->v3; \
+	if ((p)->u3 > s_primUvBox[2]) s_primUvBox[2] = (p)->u3; if ((p)->v3 > s_primUvBox[3]) s_primUvBox[3] = (p)->v3; } while (0)
+
 extern "C" int __attribute__((weak))
 HiresOverride_PbrLookup(unsigned int color, unsigned int* nrm, unsigned int* orm)
 {
@@ -1031,7 +1056,21 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 	}
 
 	g_PsxPoolLayerOut = -1;
+	g_PsxPoolPieceSetOut = -1;
 	unsigned int hi = HiresOverride_LookupByTpageClut(tpage, clut, &nW, &nH, &offX, &offY, &hiW, &hiH);
+	if (hi != 0 && g_PsxPoolPieceSetOut >= 0 && s_primUvBoxValid)
+	{
+		int pW = 0, pH = 0, pX = 0, pY = 0, phW = 0, phH = 0;
+		const unsigned int piece = HiresOverride_PieceLookup(g_PsxPoolPieceSetOut, s_primUvBox[0], s_primUvBox[1],
+		                                                     s_primUvBox[2], s_primUvBox[3], &pW, &pH, &pX, &pY, &phW, &phH);
+		if (piece != 0)
+		{
+			hi = piece;
+			nW = pW; nH = pH; offX = pX; offY = pY; hiW = phW; hiH = phH;
+			g_PsxPoolLayerOut = -1;
+		}
+	}
+	s_primUvBoxValid = 0;
 	unsigned int pbrN = 0, pbrOrm = 0;
 	const int pbr = (hi != 0) ? HiresOverride_PbrLookup(hi, &pbrN, &pbrOrm) : 0;
 	s_primPoolLayer = -1;
@@ -5034,6 +5073,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 		// It is an official hack from SCE devs to not use DR_TPAGE and instead use null polygon
 		if (!IsNull(poly) && !ShouldDropForClut("FT3", poly->tpage, poly->clut))
 		{
+			PRIM_UV_BOX3(poly);
 			ApplyHiresOverride(poly->tpage, poly->clut);
 
 			AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -5092,6 +5132,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 			return 9;  /* skip rendering, advance past prim */
 
 		activeDrawEnv.tpage = poly->tpage;
+		PRIM_UV_BOX4(poly);
 		ApplyHiresOverride(poly->tpage, poly->clut);
 
 		AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -5158,6 +5199,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 		activeDrawEnv.tpage = poly->tpage;
 		if (!ShouldDropForClut("GT3", poly->tpage, poly->clut))
 		{
+			PRIM_UV_BOX3(poly);
 			ApplyHiresOverride(poly->tpage, poly->clut);
 
 			AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -5235,6 +5277,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 		WM_CYC(1, gt4Drop = ShouldDropForClut("GT4", poly->tpage, poly->clut));
 		if (!gt4Drop)
 		{
+			PRIM_UV_BOX4(poly);
 			WM_CYC(2, ApplyHiresOverride(poly->tpage, poly->clut));
 
 			WM_CYC(3, AddSplit(semiTrans, true, SplitDepthForPrim(polyTag)));
