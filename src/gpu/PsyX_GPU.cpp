@@ -3,6 +3,7 @@
 #include "PsyX/PsyX_public.h"
 #include "PsyX/PsyX_globals.h"
 #include "PsyX/PsyX_render.h"
+#include "PsyX/PsyX_rt.h"
 
 #include "../PsyX_main.h"
 
@@ -935,10 +936,10 @@ DRAWENV activeDrawEnv;
 
 static const char* currentSplitDebugText = nullptr;
 TextureID overrideTexture = 0;
-/* Companion normal map for overrideTexture (0 = none). No producer yet — the
- * flashlight normal-map path sets it. Declared here so the batch key can
- * account for it before anything binds it. */
+/* PBR companions of overrideTexture (0 = none): a loose replacement's normal
+ * map and occlusion/roughness/metal map (HiresOverride_PbrLookup). */
 TextureID overrideNormalTexture = 0;
+TextureID overrideOrmTexture = 0;
 int overrideTextureWidth = 0;
 int overrideTextureHeight = 0;
 int overrideTextureOffsetX = 0;
@@ -975,6 +976,38 @@ HiresOverride_LookupByTpageClut(int tpage, int clut, int* outW, int* outH,
 {
 	(void)tpage; (void)clut; (void)outW; (void)outH; (void)outOffX; (void)outOffY;
 	(void)outHiresW; (void)outHiresH;
+	return 0;
+}
+
+/* One picture of a texture page replaced by a texture of its own, picked by
+ * the texel box of the polygon's UVs (host: hires_override.c). */
+extern "C" unsigned int __attribute__((weak))
+HiresOverride_PieceLookup(int setIdx, int u0, int v0, int u1, int v1, int* outW, int* outH,
+                          int* outOffX, int* outOffY, int* outHiresW, int* outHiresH)
+{
+	(void)setIdx; (void)u0; (void)v0; (void)u1; (void)v1; (void)outW; (void)outH;
+	(void)outOffX; (void)outOffY; (void)outHiresW; (void)outHiresH;
+	return 0;
+}
+/* The piece set of the pool row the host's lookup served, or -1; and the UV
+ * box of the polygon about to be looked up, set by the polygon cases alone. */
+extern "C" { int g_PsxPoolPieceSetOut = -1; }
+static int s_primUvBox[4];
+static int s_primUvBoxValid = 0;
+#define PRIM_UV_BOX3(p) do { \
+	s_primUvBox[0] = (p)->u0 < (p)->u1 ? ((p)->u0 < (p)->u2 ? (p)->u0 : (p)->u2) : ((p)->u1 < (p)->u2 ? (p)->u1 : (p)->u2); \
+	s_primUvBox[1] = (p)->v0 < (p)->v1 ? ((p)->v0 < (p)->v2 ? (p)->v0 : (p)->v2) : ((p)->v1 < (p)->v2 ? (p)->v1 : (p)->v2); \
+	s_primUvBox[2] = (p)->u0 > (p)->u1 ? ((p)->u0 > (p)->u2 ? (p)->u0 : (p)->u2) : ((p)->u1 > (p)->u2 ? (p)->u1 : (p)->u2); \
+	s_primUvBox[3] = (p)->v0 > (p)->v1 ? ((p)->v0 > (p)->v2 ? (p)->v0 : (p)->v2) : ((p)->v1 > (p)->v2 ? (p)->v1 : (p)->v2); \
+	s_primUvBoxValid = 1; } while (0)
+#define PRIM_UV_BOX4(p) do { PRIM_UV_BOX3(p); \
+	if ((p)->u3 < s_primUvBox[0]) s_primUvBox[0] = (p)->u3; if ((p)->v3 < s_primUvBox[1]) s_primUvBox[1] = (p)->v3; \
+	if ((p)->u3 > s_primUvBox[2]) s_primUvBox[2] = (p)->u3; if ((p)->v3 > s_primUvBox[3]) s_primUvBox[3] = (p)->v3; } while (0)
+
+extern "C" int __attribute__((weak))
+HiresOverride_PbrLookup(unsigned int color, unsigned int* nrm, unsigned int* orm)
+{
+	(void)color; (void)nrm; (void)orm;
 	return 0;
 }
 
@@ -1058,11 +1091,28 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 	}
 
 	g_PsxPoolLayerOut = -1;
+	g_PsxPoolPieceSetOut = -1;
 	unsigned int hi = HiresOverride_LookupByTpageClut(tpage, clut, &nW, &nH, &offX, &offY, &hiW, &hiH);
+	if (hi != 0 && g_PsxPoolPieceSetOut >= 0 && s_primUvBoxValid)
+	{
+		int pW = 0, pH = 0, pX = 0, pY = 0, phW = 0, phH = 0;
+		const unsigned int piece = HiresOverride_PieceLookup(g_PsxPoolPieceSetOut, s_primUvBox[0], s_primUvBox[1],
+		                                                     s_primUvBox[2], s_primUvBox[3], &pW, &pH, &pX, &pY, &phW, &phH);
+		if (piece != 0)
+		{
+			hi = piece;
+			nW = pW; nH = pH; offX = pX; offY = pY; hiW = phW; hiH = phH;
+			g_PsxPoolLayerOut = -1;
+		}
+	}
+	s_primUvBoxValid = 0;
+	unsigned int pbrN = 0, pbrOrm = 0;
+	const int pbr = (hi != 0) ? HiresOverride_PbrLookup(hi, &pbrN, &pbrOrm) : 0;
 	s_primPoolLayer = -1;
 	/* A pool row that lives in the texture array draws through the all-format
-	 * program like a VRAM texture, so it no longer ends the batch it sits in. */
-	if (hi != 0 && g_PsxPoolLayerOut >= 0 && drPsyxTexOverride == 0 && g_PsxMixedShader && g_PsxMixedShaderOk)
+	 * program like a VRAM texture, so it no longer ends the batch it sits in.
+	 * One with PBR maps keeps its own texture: the array program has no maps. */
+	if (hi != 0 && !pbr && g_PsxPoolLayerOut >= 0 && drPsyxTexOverride == 0 && g_PsxMixedShader && g_PsxMixedShaderOk)
 	{
 		s_primPoolLayer = g_PsxPoolLayerOut;
 		s_primPoolTpage = (unsigned short)tpage;
@@ -1073,6 +1123,8 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 		s_primPoolDims[4] = hiW;  s_primPoolDims[5] = hiH;
 		hi = 0;
 	}
+	overrideNormalTexture = (hi != 0) ? (TextureID)pbrN : 0;
+	overrideOrmTexture    = (hi != 0) ? (TextureID)pbrOrm : 0;
 	if (hi != 0) {
 		overrideTexture        = (TextureID)hi;
 		overrideTextureWidth   = nW;
@@ -2175,6 +2227,7 @@ struct GPUDrawSplit
 	TexFormat		texFormat;
 	TextureID		textureId;
 	TextureID		normalTextureId;
+	TextureID		ormTextureId;
 
 	int				drawPrimMode;
 	int				depthMode; /* SplitDepthMode; always DISABLED when PGXP off (byte-identical) */
@@ -2226,6 +2279,8 @@ void ClearSplits()
 	 * DR_PSYX_TEX packet state (instead of zeroing) keeps that path's
 	 * persist-until-changed semantics; it's a no-op when unused. */
 	overrideTexture = drPsyxTexOverride;
+	overrideNormalTexture = 0;
+	overrideOrmTexture = 0;
 	overrideTextureWidth = drPsyxTexOverrideWidth;
 	overrideTextureHeight = drPsyxTexOverrideHeight;
 	overrideTextureOffsetX = 0;
@@ -3493,6 +3548,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	 * global: an ungated read would key untextured/white splits on override
 	 * state they never sample, fragmenting them once normal maps exist. */
 	TextureID normalTextureId = (textured && overrideTexture != 0) ? overrideNormalTexture : 0;
+	TextureID ormTextureId    = (textured && overrideTexture != 0) ? overrideOrmTexture : 0;
 
 	/* Every VRAM format and untextured prims share one program, so only a
 	 * hi-res override (its own texture) still splits on texture. Tpage format
@@ -3512,6 +3568,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		/* a second bound texture needs its own key term: two surfaces sharing
 		 * one colour texture but wanting different normal maps must not batch. */
 		curSplit.normalTextureId == normalTextureId &&
+		curSplit.ormTextureId == ormTextureId &&
 		/* keep world-painter prims out of non-world batches (else GL_ALWAYS
 		 * would leak onto actors sharing a texture). Always DISABLED when off. */
 		curSplit.depthMode == depthMode &&
@@ -3541,7 +3598,8 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		else if (curSplit.blendMode != blendMode)
 			why = 1;
 		else if (curSplit.texFormat != texFormat || curSplit.textureId != textureId ||
-				 curSplit.normalTextureId != normalTextureId || curSplit.mixed != mixed)
+				 curSplit.normalTextureId != normalTextureId || curSplit.ormTextureId != ormTextureId ||
+				 curSplit.mixed != mixed)
 			why = 2;
 		else if (curSplit.depthMode != depthMode)
 			why = 3;
@@ -3576,6 +3634,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	split.texFormat = texFormat;
 	split.textureId = textureId;
 	split.normalTextureId = normalTextureId;
+	split.ormTextureId = ormTextureId;
 	split.drawPrimMode = g_DrawPrimMode;
 	split.depthMode = depthMode;
 	split.drawenv = activeDrawEnv;
@@ -3660,10 +3719,84 @@ unsigned PsyX_PerfUs(void);
 
 static bool s_itemTransparencyPass = false;
 
+void DrawSplit(const GPUDrawSplit& split, int splitIndex);
+
+/* A blended reflective surface is being drawn into the ray tracer's receiver
+ * pass (DrawReflectiveReceivers). */
+static bool s_rtReceiverRun = false;
+
+/* A reflective surface that is drawn blended (the sewer water is a
+ * subtractive layer, a window an averaged one) cannot carry its reflection
+ * inside its own colour: the blend would subtract or halve it, and a bright
+ * thing would mirror dark. It is drawn as it always was, and its reflective
+ * triangles once more as light added on top. */
+static bool s_inReflLayer = false;
+
+static bool DrawSplitWithReflectionLayer(const GPUDrawSplit& split, int splitIndex)
+{
+	int first = -1;
+
+	if (s_inReflLayer || split.blendMode == BM_NONE || split.numVerts < 3 || !GR_RtReflectionsDrawn())
+		return false;
+	for (int offset = 0; offset + 2 < split.numVerts; offset += 3)
+	{
+		if ((g_vertexBuffer[split.startVertex + offset].dither >> 1) != 0)
+		{
+			first = offset;
+			break;
+		}
+	}
+	if (first < 0)
+		return false;
+
+	/* Part of the reflection goes down first and the surface's own blend over
+	 * it, so the water's pattern lies on top of what it mirrors; the rest goes
+	 * over the pattern, which alone hides a subtractive surface's reflection
+	 * almost entirely. */
+	s_inReflLayer = true;
+	for (int pass = 0; pass < 2; pass++)
+	{
+		int runStart = -1;
+
+		GR_RtReflLayer(pass == 0 ? 3 : 2);
+
+		for (int offset = first; offset <= split.numVerts; offset += 3)
+		{
+			const bool tagged = (offset + 2 < split.numVerts) &&
+			                    (g_vertexBuffer[split.startVertex + offset].dither >> 1) != 0;
+			if (tagged)
+			{
+				if (runStart < 0)
+					runStart = offset;
+			}
+			else if (runStart >= 0)
+			{
+				GPUDrawSplit run = split;
+				run.blendMode = BM_ADD;
+				run.startVertex = split.startVertex + runStart;
+				run.numVerts = offset - runStart;
+				DrawSplit(run, splitIndex);
+				runStart = -1;
+			}
+		}
+		if (pass == 0)
+		{
+			GR_RtReflLayer(1);
+			DrawSplit(split, splitIndex);
+		}
+	}
+	GR_RtReflLayer(0);
+	s_inReflLayer = false;
+	return true;
+}
+
 void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 {
 	const unsigned s_splitT0 = PsyX_PerfUs();   /* [PERF4] state setup starts here */
 	const bool isAdditive = (split.blendMode == BM_ADD || split.blendMode == BM_ADD_QUATER_SOURCE);
+
+	if (DrawSplitWithReflectionLayer(split, splitIndex))
+		return;
 
 	g_PsxPerfSplits++;
 
@@ -3703,6 +3836,7 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 		                          split.drawenv.tw.x, split.drawenv.tw.y,
 		                          split.overrideHiresW, split.overrideHiresH);
 		GR_SetFeedbackScreenSample(split.fbScreen);
+		GR_SetPbrTextures(split.normalTextureId, split.ormTextureId);
 	}
 
 	const bool drawOnScreen = split.drawenv.dfe;
@@ -3726,7 +3860,7 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 	 * off the cache is already 0 and GR_SetDepthFuncAlways early-returns without
 	 * touching glDepthFunc, so pixels stay byte-identical. (depthMode is always
 	 * DISABLED when off.) */
-	GR_SetDepthFuncAlways(g_PsxUsePgxp && g_PsxWorldDepthAlways &&
+	GR_SetDepthFuncAlways(g_PsxUsePgxp && g_PsxWorldDepthAlways && !s_rtReceiverRun &&
 	                      split.depthMode == SPLIT_DEPTH_WORLD && split.blendMode == BM_NONE);
 
 	if (g_PsxDbgAddMode == 2 && isAdditive)
@@ -3826,6 +3960,525 @@ static void DrawShadowCasters(const GPUDrawSplit& split, bool& passBegun)
 		ShadowCasterRun(split, semi, passBegun, runStart, split.numVerts - runStart);
 }
 
+static bool ShadowSplitCanCast(const GPUDrawSplit& s)
+{
+	return s.kind == GPU_SPLIT_LEGACY && s.numVerts >= 3 && !s.fbScreen;
+}
+
+/* Reflective texture slots, set by the game for the map in memory. The tag
+ * rides in the spare bits of GrVertex.dither (bit 0 is the PSX dither flag),
+ * which every lit shader already receives as v_texcoord.w. */
+extern "C" { int (*g_PsyX_RtPoolTexture)(int clutWord, unsigned* glTexture, int* nativeW, int* nativeH, unsigned* stamp) = NULL; }
+extern "C" { int (*g_PsyX_RtSkinMesh)(unsigned handle, const void** verts, int* vertCount, const unsigned** indices, int* indexCount, unsigned* glTexture) = NULL; }
+
+static PsyXReflectiveTexture s_reflective[64];
+static int                   s_reflectiveCount = 0;
+
+extern "C" void PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, int count)
+{
+	if (count < 0) count = 0;
+	if (count > 64) count = 64;
+	if (count > 0)
+		memcpy(s_reflective, list, sizeof(s_reflective[0]) * count);
+	s_reflectiveCount = count;
+}
+
+/* A page of 16384 + n is layer n of the texture pool array (TexcoordPageFor),
+ * not tpage bits: its low bits say nothing about VRAM or about being untextured. */
+static inline bool RtPageIsArray(short page) { return (page & 0x4000) != 0; }
+static inline bool RtPageUntextured(short page) { return !RtPageIsArray(page) && (page & TEXCOORD_PAGE_UNTEXTURED) != 0; }
+
+extern int g_PsyX_RtWaveClut;
+
+static int ReflectLevelFor(const GrVertex* v)
+{
+	const unsigned clut = (unsigned short)v->clut;
+
+	if (RtPageUntextured(v->page))
+		return 0;
+	for (int i = 0; i < s_reflectiveCount; i++)
+	{
+		const PsyXReflectiveTexture& r = s_reflective[i];
+		const unsigned row = (clut >> 6) - r.clutRow0;
+		bool match;
+
+		if (r.byPage)
+		{
+			match = !RtPageIsArray(v->page) && (v->page & 0x1F) == r.page5;
+			for (int k = 0; k < 3 && match; k++)
+				match = v[k].u >= r.uvLo[0] && v[k].u <= r.uvHi[0] && v[k].v >= r.uvLo[1] && v[k].v <= r.uvHi[1];
+		}
+		else
+		{
+			match = (clut & 0x3F) == r.clutX6 && row < (unsigned)(r.rows ? r.rows : 16);
+			if (match && r.uvBound)
+				match = v[0].ulo >= r.uvLo[0] && v[0].uhi <= r.uvHi[0] && v[0].vlo >= r.uvLo[1] && v[0].vhi <= r.uvHi[1];
+		}
+		if (match)
+		{
+			/* Four bits of strength, two of roughness above them, then the ripple bit. */
+			int strength = (int)(r.strength * 15.0f + 0.5f);
+			int rough    = (int)(r.roughness * 3.0f + 0.5f);
+			strength = strength < 1 ? 1 : (strength > 15 ? 15 : strength);
+			rough    = rough < 0 ? 0 : (rough > 3 ? 3 : rough);
+			if (r.wave)
+				g_PsyX_RtWaveClut = 0x10000 | (int)clut;
+			return strength | (rough << 4) | (r.wave ? 64 : 0);
+		}
+	}
+	return 0;
+}
+
+/* Returns how many triangles of the batch were tagged. */
+static int TagReflectiveTriangles()
+{
+	int tagged = 0;
+
+	g_PsyX_RtWaveClut = 0;
+	if (s_reflectiveCount == 0)
+		return 0;
+	for (int i = 1; i <= g_splitIndex; i++)
+	{
+		const GPUDrawSplit& s = g_splits[i];
+		if (!ShadowSplitCanCast(s) || !s.drawenv.dfe)
+			continue;
+		for (int offset = 0; offset + 2 < s.numVerts; offset += 3)
+		{
+			GrVertex* v = &g_vertexBuffer[s.startVertex + offset];
+			const int level = (v[0].geom3d > 0.5f) ? ReflectLevelFor(v) : 0;
+			if (level == 0)
+				continue;
+			for (int k = 0; k < 3; k++)
+				v[k].dither = (u_char)((v[k].dither & 1) | (level << 1));
+			tagged++;
+		}
+	}
+	return tagged;
+}
+
+static int           s_pickPending = 0;
+static float         s_pickX = 0.0f, s_pickY = 0.0f;
+static int           s_pickReady = 0;
+static PsyXPickResult s_pickResult;
+
+extern "C" void PsyX_PickRequest(float primX, float primY)
+{
+	s_pickX = primX;
+	s_pickY = primY;
+	/* A frame is several batches (world, UI, ...); the answer is the first
+	 * that has world geometry under the point. */
+	s_pickPending = 8;
+	s_pickReady = 0;
+}
+
+extern "C" int PsyX_PickTake(PsyXPickResult* out)
+{
+	if (!s_pickReady)
+		return 0;
+	*out = s_pickResult;
+	s_pickReady = 0;
+	return 1;
+}
+
+static void ResolvePick()
+{
+	PsyXPickResult best;
+	float bestDepth = 0.0f;
+
+	memset(&best, 0, sizeof(best));
+	for (int i = 1; i <= g_splitIndex; i++)
+	{
+		const GPUDrawSplit& s = g_splits[i];
+		if (!ShadowSplitCanCast(s) || !s.drawenv.dfe)
+			continue;
+		for (int offset = 0; offset + 2 < s.numVerts; offset += 3)
+		{
+			const GrVertex* v = &g_vertexBuffer[s.startVertex + offset];
+			const float ax = v[0].x, ay = v[0].y;
+			const float e1x = v[1].x - ax, e1y = v[1].y - ay;
+			const float e2x = v[2].x - ax, e2y = v[2].y - ay;
+			const float det = e1x * e2y - e1y * e2x;
+			float b1, b2, b0, depth;
+			int hasView;
+
+			if (v[0].geom3d < 0.5f || fabsf(det) < 1e-6f)
+				continue;
+			b1 = ((s_pickX - ax) * e2y - (s_pickY - ay) * e2x) / det;
+			b2 = ((s_pickY - ay) * e1x - (s_pickX - ax) * e1y) / det;
+			b0 = 1.0f - b1 - b2;
+			if (b0 < 0.0f || b1 < 0.0f || b2 < 0.0f)
+				continue;
+
+			/* Only surfaces with a place in the world: glows, fades and other
+			 * screen-space layers lie over everything and would answer every
+			 * click. Among the rest the nearest wins. */
+			hasView = (v[0].ny > 0.5f && v[1].ny > 0.5f && v[2].ny > 0.5f &&
+			           v[0].vsz > 0.0f && v[1].vsz > 0.0f && v[2].vsz > 0.0f);
+			if (!hasView)
+				continue;
+			depth = b0 * v[0].vsz + b1 * v[1].vsz + b2 * v[2].vsz;
+			/* Later in the list is drawn over: what lies on a surface (a
+			 * stain, a decal) is at its depth and must win the tie. */
+			if (best.hit && depth > bestDepth + 1.0f + bestDepth * 0.002f)
+				continue;
+
+			best.hit      = 1;
+			/* A pool array layer in the page is not tpage bits: read as such
+			 * it said "untextured" for every texture of a map drawn that way. */
+			best.pool     = RtPageIsArray(v[0].page) ? 1 : 0;
+			best.page     = best.pool ? 0 : (unsigned short)v[0].page;
+			best.clut     = (unsigned short)v[0].clut;
+			best.blend    = (int)s.blendMode;
+			best.replaced = (s.texFormat == TF_32_BIT_RGBA);
+			for (int k = 0; k < 3; k++)
+			{
+				best.u[k] = v[k].u;
+				best.v[k] = v[k].v;
+			}
+			best.uvLo[0] = v[0].ulo; best.uvLo[1] = v[0].vlo;
+			best.uvHi[0] = v[0].uhi; best.uvHi[1] = v[0].vhi;
+			best.rgb[0] = v[0].r; best.rgb[1] = v[0].g; best.rgb[2] = v[0].b;
+			best.hasView = hasView;
+			best.view[0] = b0 * v[0].vsx + b1 * v[1].vsx + b2 * v[2].vsx;
+			best.view[1] = b0 * v[0].vsy + b1 * v[1].vsy + b2 * v[2].vsy;
+			best.view[2] = depth;
+			best.reflect = (float)((v[0].dither >> 1) & 15) / 15.0f;
+			bestDepth = depth;
+		}
+	}
+
+	if (best.hit || --s_pickPending == 0)
+	{
+		s_pickResult  = best;
+		s_pickReady   = 1;
+		s_pickPending = 0;
+	}
+}
+
+/* Ray-traced shadows take the same casters as the shadow map, as triangles in
+ * view space. A replacement texture has no texels in VRAM to read its holes
+ * from, so its triangles cast whole. */
+/* What a mirror may show beyond what casts a shadow: opaque triangles the
+ * shadow pass leaves out on purpose, the player's own body first of all. Same
+ * geometry sanity as ShadowTriangleCanCast. */
+static bool MirrorTriangleValid(const GrVertex* vertex)
+{
+	for (int i = 0; i < 3; i++)
+	{
+		if (vertex[i].ny < 0.5f || !(vertex[i].vsz > 0.0f) || vertex[i].vsz < g_PgxpNearZ)
+			return false;
+		if (!isfinite(vertex[i].vsx) || !isfinite(vertex[i].vsy) || !isfinite(vertex[i].vsz) ||
+		    fabsf(vertex[i].vsx) > 1.0e6f || fabsf(vertex[i].vsy) > 1.0e6f || vertex[i].vsz > 1.0e6f)
+			return false;
+	}
+	return true;
+}
+
+/* Running sum of the vertex colours of the opaque triangles collected, for
+ * the light level the static world is shown at. */
+static double s_rtColourSum[3];
+static int    s_rtColourCount;
+
+static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors, bool forGlow)
+{
+	const bool semi = (split.blendMode != BM_NONE);
+	const bool additive = (split.blendMode == BM_ADD || split.blendMode == BM_ADD_QUATER_SOURCE);
+	/* A replacement of a texture that IS in VRAM is read there, as the art
+	 * it replaces. */
+	const bool vramTexels = (split.texFormat != TF_32_BIT_RGBA);
+
+	for (int offset = 0; offset + 2 < split.numVerts; offset += 3)
+	{
+		const GrVertex* v = &g_vertexBuffer[split.startVertex + offset];
+		float uv[6];
+		unsigned rgbFog[3];
+		unsigned flags = semi ? PSYX_RT_PRIM_SEMI : 0u;
+
+		/* A prim that only adds light blocks none. The flame of the match is
+		 * one, at the light itself: its opaque texels shadowed whoever held
+		 * it, in the shape of the flame's texture. */
+		if (additive || !ShadowTriangleCanCast(v, semi))
+		{
+			/* An additive prim is shown in a mirror as light over what lies
+			 * behind it: the flame of the match over the sewer water. */
+			if (!forMirrors || (semi && !(additive && forGlow)) || !MirrorTriangleValid(v))
+				continue;
+			flags |= PSYX_RT_PRIM_NOSHADOW;
+			if (additive)
+				flags |= PSYX_RT_PRIM_GLOW | ((split.blendMode == BM_ADD_QUATER_SOURCE) ? PSYX_RT_PRIM_GLOW_QUARTER : 0u);
+		}
+		for (int i = 0; i < 3; i++)
+		{
+			uv[i * 2 + 0] = (float)v[i].u + (float)v[i].tcx * 0.5f;
+			uv[i * 2 + 1] = (float)v[i].v + (float)v[i].tcy * 0.5f;
+			rgbFog[i] = (unsigned)v[i].r | ((unsigned)v[i].g << 8) | ((unsigned)v[i].b << 16) |
+			            ((unsigned)(unsigned char)v[i]._p0 << 24);
+		}
+		{
+			/* The per-pixel lighting side channel says what a vertex is:
+			 * kind 2 is a character. Past the cursor it is not written yet. */
+			const int vi = split.startVertex + offset;
+			if (vi < s_ppLitCursor && g_ppLitBuffer[vi][3] > 1.5f)
+				flags |= PSYX_RT_PRIM_CHARA;
+		}
+		if (RtPageUntextured(v[0].page))
+		{
+			flags |= PSYX_RT_PRIM_UNTEXTURED;
+		}
+		else if ((unsigned short)v[0].clut & 0x8000)
+		{
+			/* A pool texture is not in VRAM: read it from the atlas, or show
+			 * the triangle untextured when it cannot be put there. */
+			unsigned tex = 0, stamp = 0;
+			int nativeW = 0, nativeH = 0;
+
+			if (g_PsyX_RtPoolTexture != NULL &&
+			    g_PsyX_RtPoolTexture((unsigned short)v[0].clut, &tex, &nativeW, &nativeH, &stamp) &&
+			    PsyX_RtAtlasMapUV(tex, stamp, nativeW, nativeH, 0, uv, uv))
+				flags |= PSYX_RT_PRIM_ATLAS;
+			else
+				flags |= PSYX_RT_PRIM_UNTEXTURED;
+		}
+		else if (!vramTexels && ((v[0].page >> 5) & 3) >= 2)
+		{
+			/* A direct-colour replacement (a decal, a feedback page) has no
+			 * palette to find its original by. */
+			flags |= PSYX_RT_PRIM_UNTEXTURED;
+		}
+		if (!(flags & PSYX_RT_PRIM_UNTEXTURED) && !semi)
+		{
+			s_rtColourSum[0] += v[0].r;
+			s_rtColourSum[1] += v[0].g;
+			s_rtColourSum[2] += v[0].b;
+			s_rtColourCount++;
+		}
+		PsyX_RT_AddCaster(&v[0].vsx, &v[1].vsx, &v[2].vsx, uv,
+		                  (unsigned)(unsigned short)v[0].page | ((unsigned)(unsigned short)v[0].clut << 16), flags, rgbFog);
+	}
+}
+
+struct RtGlowSprite
+{
+	float          corners[4][3];
+	float          uv[4][2];
+	unsigned       pageClut;
+	unsigned       rgb;
+};
+static RtGlowSprite s_glowSprites[4];
+static int          s_glowSpriteCount = 0;
+
+extern "C" void PsyX_RtAddGlowSprite(const float corners[4][3], const unsigned char uv[4][2],
+                                     unsigned short tpage, unsigned short clut, unsigned char rgb)
+{
+	if (!GR_RtReflectionsEnabled() || s_glowSpriteCount >= 4)
+		return;
+	RtGlowSprite& s = s_glowSprites[s_glowSpriteCount++];
+	memcpy(s.corners, corners, sizeof(s.corners));
+	for (int i = 0; i < 4; i++)
+	{
+		s.uv[i][0] = (float)uv[i][0] + 0.5f;
+		s.uv[i][1] = (float)uv[i][1] + 0.5f;
+	}
+	s.pageClut = (unsigned)(unsigned short)TexcoordPage(tpage) | ((unsigned)clut << 16);
+	s.rgb      = (unsigned)rgb * 0x010101u;
+}
+
+/* The sprite faces the camera, and the ray a level mirror (the water, a
+ * floor) sends up toward it runs nearly along its face whenever the camera
+ * looks down at an angle: it was not seen at all. The mirror is shown the
+ * sprite as it would face the camera's mirror image, the quad reflected
+ * through the level plane, with its rows swapped so the mirror still turns
+ * the flame upside down. */
+static void CollectRtGlowSprites(void)
+{
+	static const int tri[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
+	float up[3];
+	const bool level = PsyX_RT_ViewUp(up) != 0;
+
+	for (int n = 0; n < s_glowSpriteCount; n++)
+	{
+		RtGlowSprite s = s_glowSprites[n];
+		const unsigned rgbFog[3] = { s.rgb, s.rgb, s.rgb };
+
+		if (level)
+		{
+			static const int swapRow[4] = { 2, 3, 0, 1 };
+			float c[3], corners[4][3];
+
+			for (int a = 0; a < 3; a++)
+				c[a] = (s.corners[0][a] + s.corners[1][a] + s.corners[2][a] + s.corners[3][a]) * 0.25f;
+			for (int k = 0; k < 4; k++)
+			{
+				const float* src = s.corners[swapRow[k]];
+				const float o[3] = { src[0] - c[0], src[1] - c[1], src[2] - c[2] };
+				const float h = o[0] * up[0] + o[1] * up[1] + o[2] * up[2];
+				for (int a = 0; a < 3; a++)
+					corners[k][a] = c[a] + o[a] - 2.0f * h * up[a];
+			}
+			memcpy(s.corners, corners, sizeof(corners));
+		}
+
+		for (int k = 0; k < 2; k++)
+		{
+			const float uv[6] = { s.uv[tri[k][0]][0], s.uv[tri[k][0]][1], s.uv[tri[k][1]][0], s.uv[tri[k][1]][1],
+			                      s.uv[tri[k][2]][0], s.uv[tri[k][2]][1] };
+			PsyX_RT_AddCaster(s.corners[tri[k][0]], s.corners[tri[k][1]], s.corners[tri[k][2]], uv, s.pageClut,
+			                  PSYX_RT_PRIM_SEMI | PSYX_RT_PRIM_NOSHADOW | PSYX_RT_PRIM_GLOW, rgbFog);
+		}
+	}
+}
+
+/* A skinned replacement character is a mesh of its own, outside the split
+ * vertex buffer: without this a mirror shows only the stock parts its skin
+ * keeps (Harry's legs and hands under a replaced torso and head). Shown in
+ * mirrors, casting nothing, as the stock player body does. */
+static void CollectRtSkin(unsigned handle)
+{
+	const void* vp = NULL;
+	const unsigned* idx = NULL;
+	int vertCount = 0, indexCount = 0;
+	unsigned tex = 0;
+
+	if (g_PsyX_RtSkinMesh == NULL || !g_PsyX_RtSkinMesh(handle, &vp, &vertCount, &idx, &indexCount, &tex))
+		return;
+	const GrModernVertex* verts = (const GrModernVertex*)vp;
+
+	for (int t = 0; t + 2 < indexCount; t += 3)
+	{
+		const GrModernVertex* v[3];
+		float uv[6];
+		unsigned rgbFog[3];
+		unsigned flags = PSYX_RT_PRIM_NOSHADOW | PSYX_RT_PRIM_CHARA;
+		bool ok = true;
+
+		for (int i = 0; i < 3; i++)
+		{
+			if (idx[t + i] >= (unsigned)vertCount)
+			{
+				ok = false;
+				break;
+			}
+			v[i] = &verts[idx[t + i]];
+			if (!(v[i]->vsz > 0.0f) || v[i]->vsz < g_PgxpNearZ || !isfinite(v[i]->vsx) || !isfinite(v[i]->vsy) ||
+			    fabsf(v[i]->vsx) > 1.0e6f || fabsf(v[i]->vsy) > 1.0e6f || v[i]->vsz > 1.0e6f)
+			{
+				ok = false;
+				break;
+			}
+			uv[i * 2 + 0] = v[i]->u;
+			uv[i * 2 + 1] = v[i]->v;
+			rgbFog[i] = (unsigned)v[i]->r | ((unsigned)v[i]->g << 8) | ((unsigned)v[i]->b << 16) |
+			            ((unsigned)(unsigned char)v[i]->fog << 24);
+		}
+		if (!ok)
+			continue;
+		if (tex != 0 && PsyX_RtAtlasMapUV(tex, 1u, 256, 256, 0, uv, uv))
+			flags |= PSYX_RT_PRIM_ATLAS;
+		else
+			flags |= PSYX_RT_PRIM_UNTEXTURED;
+		PsyX_RT_AddCaster(&v[0]->vsx, &v[1]->vsx, &v[2]->vsx, uv, 0u, flags, rgbFog);
+	}
+}
+
+/* Water is an additive layer over the floor; as a receiver it is drawn solid,
+ * and only its tagged triangles, so an additive effect sharing the split does
+ * not become a surface. */
+static void DrawReflectiveReceivers(const GPUDrawSplit& split, int splitIndex)
+{
+	int runStart = -1;
+
+	for (int offset = 0; offset <= split.numVerts; offset += 3)
+	{
+		const bool tagged = (offset + 2 < split.numVerts) &&
+		                    (g_vertexBuffer[split.startVertex + offset].dither >> 1) != 0;
+		if (tagged)
+		{
+			if (runStart < 0)
+				runStart = offset;
+		}
+		else if (runStart >= 0)
+		{
+			GPUDrawSplit run = split;
+			run.blendMode = BM_NONE;
+			run.startVertex = split.startVertex + runStart;
+			run.numVerts = offset - runStart;
+			/* Depth tested, never the static world's painter rule: the water
+			 * is drawn late and untested on screen, and as a receiver it took
+			 * every pixel its quads cover. Whoever stood over it (on a grating
+			 * above the sewer water) was then shadowed as the water under
+			 * them is, through the grating. Pulled a little toward the eye,
+			 * since it lies on the floor it covers. */
+			s_rtReceiverRun = true;
+			GR_RtReceiverOffset(1);
+			DrawSplit(run, splitIndex);
+			GR_RtReceiverOffset(0);
+			s_rtReceiverRun = false;
+			runStart = -1;
+		}
+	}
+}
+
+static void DrawRt(bool shadows, bool reflections, bool ao, bool gi)
+{
+	const unsigned int perfSplits = g_PsxPerfSplits;
+
+	PsyX_RT_BeginCasters();
+	s_rtColourSum[0] = s_rtColourSum[1] = s_rtColourSum[2] = 0.0;
+	s_rtColourCount = 0;
+	for (int i = 1; i <= g_splitIndex; i++)
+	{
+		if (ShadowSplitCanCast(g_splits[i]))
+			CollectRtCasters(g_splits[i], reflections || ao || gi, reflections);
+		else if (reflections && g_splits[i].kind == GPU_SPLIT_MODERN && (g_splits[i].modernHandle & 0x80000000u))
+			CollectRtSkin(g_splits[i].modernHandle);
+	}
+	if (reflections)
+		CollectRtGlowSprites();
+	if (reflections && s_rtColourCount > 0)
+	{
+		/* Eased: what is on screen changes with every step of the camera,
+		 * and the level in a mirror must not pulse with it. A jump (a new
+		 * room) is taken at once. */
+		static float ambient[3] = { -1.0f, 0.0f, 0.0f };
+
+		for (int k = 0; k < 3; k++)
+		{
+			const float now = (float)(s_rtColourSum[k] / s_rtColourCount / 255.0);
+			const bool  jump = ambient[0] < 0.0f || fabsf(now - ambient[k]) > 0.2f;
+
+			if (k == 0 && jump)
+				ambient[1] = ambient[2] = -1.0f;
+			ambient[k] = (jump || ambient[k] < 0.0f) ? now : ambient[k] + (now - ambient[k]) * 0.04f;
+		}
+		PsyX_RT_SetWorldAmbient(ambient);
+	}
+	/* A batch with no casters (the UI OT, 2D-only frames) keeps the image the
+	 * world batch traced, as it keeps the shadow map. */
+	if (PsyX_RT_CasterCount() == 0 || !GR_RtPassBegin())
+		return;
+
+	for (int i = 1; i <= g_splitIndex; i++)
+	{
+		const GPUDrawSplit& s = g_splits[i];
+		/* A skinned character (the stock cast's face-animated head and
+		 * torso, an add-on character) is a mesh of its own: without it here
+		 * the tracer took what stands behind it for the character. */
+		if (s.kind == GPU_SPLIT_MODERN && (s.modernHandle & 0x80000000u))
+		{
+			GR_DrawModernMesh(s.modernHandle, &s.drawenv);
+			continue;
+		}
+		if (!ShadowSplitCanCast(s) || !s.drawenv.dfe)
+			continue;
+		if (s.blendMode == BM_NONE)
+			DrawSplit(s, i);
+		else if (reflections)
+			DrawReflectiveReceivers(s, i);
+	}
+	GR_RtPassEnd(shadows ? 1 : 0, reflections ? 1 : 0, ao ? 1 : 0, gi ? 1 : 0);
+	g_PsxPerfSplits = perfSplits;
+}
+
 //
 // Draws all polygons after AggregatePTAG
 //
@@ -3863,6 +4516,32 @@ void DrawAllSplits()
 	}
 #endif // _DEBUG
 
+	/* Both read or write the frame's vertices, so before they are uploaded. */
+	int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
+	/* A surface with a roughness map reflects by it, tagged or not. */
+	if (GR_RtReflectionsEnabled())
+	{
+		for (int i = 1; i <= g_splitIndex; i++)
+		{
+			if (g_splits[i].ormTextureId != 0)
+				reflectiveTris += g_splits[i].numVerts / 3;
+		}
+	}
+	{
+		/* Says when a reflective surface comes into or leaves the picture, so
+		 * a "nothing reflects" report can be told from "nothing was tagged". */
+		static int s_hadReflective = 0, s_reflectLogs = 0;
+
+		if ((reflectiveTris > 0) != s_hadReflective && g_splitIndex > 8 && s_reflectLogs < 24)
+		{
+			s_reflectLogs++;
+			s_hadReflective = (reflectiveTris > 0);
+			eprintf("[RT] reflective surfaces in view: %d triangles\n", reflectiveTris);
+		}
+	}
+	if (s_pickPending)
+		ResolvePick();
+
 	// next code ideally should be called before EndScene
 	{
 		/* [PERF4] The whole frame's vertices in one upload: a stall here is the
@@ -3889,21 +4568,34 @@ void DrawAllSplits()
 	 * BM_AVERAGE muzzle flash that once flashed a gun silhouette on the wall.
 	 * Caster eligibility is checked per triangle so an invalid or suppressed
 	 * vertex cannot stretch the remaining vertices into a false shadow. */
-	if (GR_FlashlightShadowActive())
 	{
-		bool passBegun = false;
-		GR_GpuBucket(0);
-		for (int i = 1; i <= g_splitIndex; i++)
+		const bool shadows      = GR_FlashlightShadowActive() != 0;
+		const bool rtShadows    = shadows && GR_RtShadowsActive();
+		const bool rtReflections = reflectiveTris > 0 && GR_RtReflectionsActive();
+		const bool rtAo         = GR_RtAoActive() != 0;
+		const bool rtGi         = GR_RtGiActive() != 0;
+
+		if (shadows || rtReflections || rtAo || rtGi)
+			GR_GpuBucket(0);
+		/* The ray tracer runs for its shadows, for reflections on a frame
+		 * that has a reflective surface in it, or both in one pass. */
+		if (rtShadows || rtReflections || rtAo || rtGi)
+			DrawRt(rtShadows, rtReflections, rtAo, rtGi);
+		/* The sprites the game gave belong to the world batch it drew them
+		 * in, traced or not. */
+		if (g_splitIndex > 8)
+			s_glowSpriteCount = 0;
+		if (shadows && !rtShadows)
 		{
-			const GPUDrawSplit& s = g_splits[i];
-			if (s.kind != GPU_SPLIT_LEGACY || s.numVerts < 3)
-				continue;
-			if (s.fbScreen)
-				continue;
-			DrawShadowCasters(s, passBegun);
+			bool passBegun = false;
+			for (int i = 1; i <= g_splitIndex; i++)
+			{
+				if (ShadowSplitCanCast(g_splits[i]))
+					DrawShadowCasters(g_splits[i], passBegun);
+			}
+			if (passBegun)
+				GR_ShadowPassEnd();
 		}
-		if (passBegun)
-			GR_ShadowPassEnd();
 	}
 
 	GR_GpuBucket(1);
@@ -4506,6 +5198,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 		// It is an official hack from SCE devs to not use DR_TPAGE and instead use null polygon
 		if (!IsNull(poly) && !ShouldDropForClut("FT3", poly->tpage, poly->clut))
 		{
+			PRIM_UV_BOX3(poly);
 			ApplyHiresOverride(poly->tpage, poly->clut);
 
 			AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -4564,6 +5257,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 			return 9;  /* skip rendering, advance past prim */
 
 		activeDrawEnv.tpage = poly->tpage;
+		PRIM_UV_BOX4(poly);
 		ApplyHiresOverride(poly->tpage, poly->clut);
 
 		AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -4630,6 +5324,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 		activeDrawEnv.tpage = poly->tpage;
 		if (!ShouldDropForClut("GT3", poly->tpage, poly->clut))
 		{
+			PRIM_UV_BOX3(poly);
 			ApplyHiresOverride(poly->tpage, poly->clut);
 
 			AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -4707,6 +5402,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 		WM_CYC(1, gt4Drop = ShouldDropForClut("GT4", poly->tpage, poly->clut));
 		if (!gt4Drop)
 		{
+			PRIM_UV_BOX4(poly);
 			WM_CYC(2, ApplyHiresOverride(poly->tpage, poly->clut));
 
 			WM_CYC(3, AddSplit(semiTrans, true, SplitDepthForPrim(polyTag)));
@@ -4819,6 +5515,8 @@ static int ProcessTileAndSprt(P_TAG* polyTag)
 				if (fbTex != 0 && mode != 0)
 				{
 					overrideTexture        = (TextureID)fbTex;
+					overrideNormalTexture  = 0;
+					overrideOrmTexture     = 0;
 					overrideTextureWidth   = natW;
 					overrideTextureHeight  = natH;
 					overrideTextureOffsetX = offX;
@@ -5111,7 +5809,7 @@ struct FarTexMemo
 	unsigned  key;
 	unsigned  gen;
 	unsigned char drop, glyph, special, _pad;
-	TextureID tex;
+	TextureID tex, nrm, orm;
 	int       w, h, ox, oy, hw, hh;
 	int       poolLayer; /* texture pool array layer, -1 = none */
 	/* With a layer: the row's own texture, for a draw that cannot use the array. */
@@ -5238,6 +5936,8 @@ static const FarTexMemo* FarTexLookup(unsigned short tpage, unsigned short clut)
 			m->special = (s_curPrimIsFeedback || s_curPrimIsScratch) ? 1 : 0;
 			m->glyph   = (unsigned char)s_curPrimIsGlyph;
 			m->tex = overrideTexture;
+			m->nrm = overrideNormalTexture;
+			m->orm = overrideOrmTexture;
 			m->w   = overrideTextureWidth;
 			m->h   = overrideTextureHeight;
 			m->ox  = overrideTextureOffsetX;
@@ -5302,6 +6002,8 @@ static void EmitFarChain(int first)
 			s_curPrimIsScratch  = 0;
 			s_curPrimIsGlyph    = m->glyph;
 			overrideTexture        = m->tex;
+			overrideNormalTexture  = m->nrm;
+			overrideOrmTexture     = m->orm;
 			overrideTextureWidth   = m->w;
 			overrideTextureHeight  = m->h;
 			overrideTextureOffsetX = m->ox;
@@ -5546,6 +6248,8 @@ static int ProcessPsyXPrims(P_TAG* polyTag)
 	{
 		DR_PSYX_TEX* psytex = (DR_PSYX_TEX*)polyTag;
 		overrideTexture = psytex->code[0] & 0xFFFFFF;
+		overrideNormalTexture = 0;
+		overrideOrmTexture = 0;
 		overrideTextureWidth = psytex->code[1] & 0xFFF;
 		overrideTextureHeight = psytex->code[1] >> 16 & 0xFFF;
 		overrideTextureHiresW = 0; /* unknown upscale: shader clamp off */

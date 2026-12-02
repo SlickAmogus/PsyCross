@@ -112,6 +112,94 @@ extern int							g_PsyX_UsePerPixelFlashlight;
  * console). Bias is the light-clip depth-compare epsilon (`shadowbias`). */
 extern int							g_PsyX_UseFlashlightShadows;
 extern float						g_PsyX_FlashlightShadowBias;
+/* Ray-traced flashlight shadows in place of the shadow map: native OpenGL
+ * renderer on a GPU with Vulkan ray query only, the shadow map everywhere else.
+ * Softness is the lens radius in view units (0 = hard); samples are rays per
+ * pixel. GR_RtShadowStatus() says "ready" or why it is not. */
+extern int							g_PsyX_UseRtShadows;
+extern int							g_PsyX_RtShadowSamples;
+extern float						g_PsyX_RtShadowSoftness;
+extern const char*					GR_RtShadowStatus(void);
+/* Starts the tracer ahead of the first frame that would. 1 = usable. */
+extern int							GR_RtWarmUp(void);
+/* Ray-traced reflections on the surfaces PsyX_SetReflectiveTextures names.
+ * Same requirements as the shadows; independent of them and of the flashlight. */
+extern int							g_PsyX_UseRtReflections;
+extern int							g_PsyX_UseRtAo;
+extern int							g_PsyX_RtAoSamples;
+/* Ray-traced shadows and occlusion are blended with the frames before. */
+extern int							g_PsyX_RtDenoise;
+/* The flashlight's (or the flame's) light bouncing off what it lights. */
+extern int							g_PsyX_UseRtGi;
+extern int							g_PsyX_RtGiSamples;
+extern float						g_PsyX_RtGiStrength;
+extern float						g_PsyX_RtAoRadius;
+extern float						g_PsyX_RtAoStrength;
+extern int							g_PsyX_RtScaleDiv;
+
+/* A world texture that reflects, as the prims that use it carry it. A map
+ * texture slot is the clut word's X bits and the first of its 16 palette rows
+ * (see the clut encoding in Material_FsImageApply). A texture at a fixed place
+ * in VRAM (byPage) is its texture page and the texel rectangle inside it. */
+typedef struct PsyXReflectiveTexture
+{
+	unsigned short	clutX6;
+	unsigned short	clutRow0;
+	float			strength;	/* 0..1 */
+	float			roughness;	/* 0 = mirror sharp .. 1 = widest blur */
+	unsigned char	rows;		/* palette rows from clutRow0 that belong to it (16 for a map slot) */
+	unsigned char	byPage;
+	unsigned char	wave;		/* water: the reflection ripples */
+	unsigned char	page5;		/* tpage X/Y, GrVertex page bits 0-4 */
+	unsigned char	uvLo[2], uvHi[2];
+	unsigned char	uvBound;	/* a palette rule kept to the prims whose texel rectangle lies inside uvLo..uvHi: one picture of a page that holds several */
+} PsyXReflectiveTexture;
+extern void							PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, int count);
+/* An additive sprite the game places from screen offsets alone (the match
+ * flame), so its prim has no 3D corners: the game gives them in view space,
+ * corners in POLY_FT4 order, and the next ray-traced frame shows it in mirrors.
+ * Does nothing while ray-traced reflections are off. */
+extern void							PsyX_RtAddGlowSprite(const float corners[4][3], const unsigned char uv[4][2],
+										 unsigned short tpage, unsigned short clut, unsigned char rgb);
+/* The tracer reads texels from PSX VRAM. A pool texture (clut bit 15) has
+ * none there; the game says which GL texture a clut word draws from, the
+ * pixel size its UVs are measured in, and a stamp that changes with its
+ * pixels, and the renderer copies it into the tracer's atlas. */
+extern int							(*g_PsyX_RtPoolTexture)(int clutWord, unsigned* glTexture, int* nativeW, int* nativeH, unsigned* stamp);
+/* A skinned replacement character's mesh as this frame draws it (the modern
+ * mesh handle of one of its materials): GrModernVertex array, triangle
+ * indices, and its colour texture (0 before it is loaded; UVs are 0..256).
+ * Set by the game; the ray tracer shows these in mirrors. */
+extern int							(*g_PsyX_RtSkinMesh)(unsigned handle, const void** verts, int* vertCount, const unsigned** indices, int* indexCount, unsigned* glTexture);
+/* Rewrites a triangle's UVs (3 pairs, texels of that texture) as texels of
+ * the atlas cell holding it, giving it a cell if it has none. pin: the
+ * caller keeps the result past this frame (the static world), so the cell
+ * is not reused until PsyX_RtAtlasUnpinAll. Returns 0 when the atlas is
+ * full; the triangle is then shown untextured. */
+extern int							PsyX_RtAtlasMapUV(unsigned glTexture, unsigned stamp, int nativeW, int nativeH, int pin,
+									                  const float* uvIn6, float* uvOut6);
+extern void							PsyX_RtAtlasUnpinAll(void);
+
+/* What is under a point of the 3D view: the front-most world triangle of the
+ * next world batch drawn. Request with prim coordinates as GrVertex carries
+ * them (draw offset included); take the answer a frame later. */
+typedef struct PsyXPickResult
+{
+	int				hit;
+	int				page;		/* GrVertex page: tpage X/Y bits 0-4, format bits 5-6, bit 7 untextured */
+	int				clut;		/* prim clut word */
+	int				blend;		/* BlendMode of the split */
+	int				replaced;	/* drawn from a replacement (hi-res / pool) texture */
+	int				pool;		/* its texture is a layer of the pool array: page says nothing, the clut word names it */
+	unsigned char	u[3], v[3];
+	unsigned char	uvLo[2], uvHi[2];
+	unsigned char	rgb[3];
+	int				hasView;
+	float			view[3];	/* view-space point under the cursor */
+	float			reflect;	/* reflectivity the triangle was tagged with */
+} PsyXPickResult;
+extern void							PsyX_PickRequest(float primX, float primY);
+extern int							PsyX_PickTake(PsyXPickResult* out);
 /* Normal-offset amount (fraction of distance-to-light) that pushes the receiver
  * off its surface toward the light before the shadow lookup — kills grazing-angle
  * self-shadow acne on flat surfaces. Tunable via `shadownormal`. */
@@ -185,6 +273,12 @@ extern PsyX_SfxOverrideFn			g_PsyX_SfxOverride;
  * g_PsyX_FlashlightActive). g_PsyX_FlashlightActive defaults 0 so nothing is lit
  * until the game pushes a valid light for the frame. */
 extern int							g_PsyX_FlashlightActive;     /* 1 = push light this frame */
+/* 1 = this frame's light is a flame: it shines every way from FlashlightPos,
+ * out to FlashlightPointRange, and only the ray tracer can shadow it. */
+extern int							g_PsyX_FlashlightPoint;
+/* The flashlight is on and its place and aim are set, whatever lights the scene (the classic per-vertex light too): the ray tracer mirrors the lamp. */
+extern int							g_PsyX_RtLampOn;
+extern float						g_PsyX_FlashlightPointRange;
 extern float						g_PsyX_FlashlightPos[3];     /* view-space xyz */
 extern float						g_PsyX_FlashlightShadowPos[3]; /* view-space physical light pos for the shadow map (chest/hand); == FlashlightPos in TPS */
 extern float						g_PsyX_FlashlightDir[3];     /* view-space unit dir the cone points along */
