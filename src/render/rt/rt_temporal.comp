@@ -1,0 +1,195 @@
+#version 460
+
+/* Blends the tracer's shadow visibility and ambient occlusion with what the
+ * same surfaces showed in the frames before, so a few rays a pixel add up to
+ * many over time (the temporal half of SVGF, Schied et al. 2017).
+ *
+ * Each pixel's view position is carried into the previous frame's view by the
+ * camera's motion and projected into the previous image. The history found
+ * there counts only where the surface stored at that spot is the same one:
+ * a character that moved, or anything newly uncovered, starts over instead of
+ * smearing. A reflection rides the receiver's rgb and is passed through: what
+ * a mirror shows moves differently from the mirror.
+ *
+ * The flashlight moves with the player, so shadows do too: history is kept
+ * within the spread of the current frame's neighbourhood, which lets a
+ * shadow edge that has moved on leave at once. */
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_gbuf;
+layout(set = 0, binding = 1) uniform sampler2D u_raw;
+layout(set = 0, binding = 2) uniform sampler2D u_histIn;   /* r occlusion, g visibility, b frames held */
+layout(set = 0, binding = 3) uniform sampler2D u_prevPos;  /* the previous frame's G-buffer */
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D u_histOut;
+layout(set = 0, binding = 5, rgba32f) uniform writeonly image2D u_posOut;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D u_out;
+layout(set = 0, binding = 7, r16f) uniform writeonly image2D u_frames;  /* how many frames each pixel holds, for the blur */
+layout(set = 0, binding = 8) uniform sampler2D u_giRaw;                  /* this frame's bounce light */
+layout(set = 0, binding = 9) uniform sampler2D u_giHistIn;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D u_giHistOut;
+
+layout(push_constant) uniform Params
+{
+	ivec2 size;
+	int   historyValid;
+	int   maxFrames;
+	vec4  toPrev[3];   /* rows: this frame's view -> the previous frame's view */
+	vec4  prevProj;    /* the previous frame's view -> pixel, as PsyXRtParams.proj */
+	int   gi;          /* the bounce light was traced: blend it too */
+} pc;
+
+/* What kind of surface a G-buffer alpha is: a character, the world, or a
+ * surface tagged to reflect. History never crosses between them. */
+int Kind(float a)
+{
+	return (a < 0.9) ? 0 : ((a > 1.004) ? 2 : 1);
+}
+
+void main()
+{
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (px.x >= pc.size.x || px.y >= pc.size.y)
+		return;
+
+	vec4 g = texelFetch(u_gbuf, px, 0);
+	vec4 raw = texelFetch(u_raw, px, 0);
+
+	imageStore(u_posOut, px, g);
+	if (g.a < 0.5 || g.z <= 0.0)
+	{
+		imageStore(u_out, px, raw);
+		imageStore(u_histOut, px, vec4(raw.r, raw.a, 0.0, 0.0));
+		imageStore(u_frames, px, vec4(1.0));
+		if (pc.gi != 0)
+			imageStore(u_giHistOut, px, vec4(0.0));
+		return;
+	}
+
+	int kind = Kind(g.a);
+	/* How far apart neighbouring pixels of this surface lie, the smaller of
+	 * each side's step so an edge does not count. A railing a hand in front
+	 * of a wall is another surface: a tolerance that scaled with depth alone
+	 * let each take the other's history, and the railing trailed. */
+	float fp = 0.0;
+	for (int a = 0; a < 2; a++)
+	{
+		ivec2 o = (a == 0) ? ivec2(1, 0) : ivec2(0, 1);
+		float s0 = length(texelFetch(u_gbuf, clamp(px + o, ivec2(0), pc.size - 1), 0).xyz - g.xyz);
+		float s1 = length(texelFetch(u_gbuf, clamp(px - o, ivec2(0), pc.size - 1), 0).xyz - g.xyz);
+		fp = max(fp, min(s0, s1));
+	}
+	fp = min(fp, 0.03 * g.z);
+	vec4 hist = vec4(0.0);
+	vec3 giHist = vec3(0.0);
+	float found = 0.0;
+
+	if (pc.historyValid != 0)
+	{
+		vec3 P = g.xyz;
+		vec3 Pp = vec3(dot(pc.toPrev[0].xyz, P) + pc.toPrev[0].w,
+		               dot(pc.toPrev[1].xyz, P) + pc.toPrev[1].w,
+		               dot(pc.toPrev[2].xyz, P) + pc.toPrev[2].w);
+		if (Pp.z > 1.0)
+		{
+			vec2 q = vec2(pc.prevProj.x * Pp.x / Pp.z + pc.prevProj.y,
+			              pc.prevProj.z * Pp.y / Pp.z + pc.prevProj.w) - 0.5;
+			ivec2 q0 = ivec2(floor(q));
+			vec2 f = q - vec2(q0);
+			float tol = 3.0 + 2.0 * fp;
+
+			for (int j = 0; j < 2; j++)
+			{
+				for (int i = 0; i < 2; i++)
+				{
+					ivec2 t = q0 + ivec2(i, j);
+					if (t.x < 0 || t.y < 0 || t.x >= pc.size.x || t.y >= pc.size.y)
+						continue;
+					vec4 pp = texelFetch(u_prevPos, t, 0);
+					if (pp.a < 0.5 || Kind(pp.a) != kind || length(pp.xyz - Pp) > tol)
+						continue;
+					float w = ((i == 0) ? 1.0 - f.x : f.x) * ((j == 0) ? 1.0 - f.y : f.y);
+					hist += texelFetch(u_histIn, t, 0) * w;
+					if (pc.gi != 0)
+						giHist += texelFetch(u_giHistIn, t, 0).rgb * w;
+					found += w;
+				}
+			}
+		}
+	}
+
+	float frames = 1.0;
+	float vis = raw.a;
+	float ao = raw.r;
+	vec3 gi = (pc.gi != 0) ? texelFetch(u_giRaw, px, 0).rgb : vec3(0.0);
+
+	if (found > 0.05)
+	{
+		hist /= found;
+		frames = min(hist.b + 1.0, float(pc.maxFrames));
+
+		/* The spread of this frame's own rays round the pixel, on the same
+		 * kind of surface. */
+		float m1 = 0.0, m2 = 0.0, a1 = 0.0, a2 = 0.0, n = 0.0;
+		for (int dy = -1; dy <= 1; dy++)
+		{
+			for (int dx = -1; dx <= 1; dx++)
+			{
+				ivec2 t = clamp(px + ivec2(dx, dy), ivec2(0), pc.size - 1);
+				if (Kind(texelFetch(u_gbuf, t, 0).a) != kind)
+					continue;
+				vec4 s = texelFetch(u_raw, t, 0);
+				m1 += s.a; m2 += s.a * s.a;
+				a1 += s.r; a2 += s.r * s.r;
+				n += 1.0;
+			}
+		}
+		m1 /= n; a1 /= n;
+		float sdV = sqrt(max(m2 / n - m1 * m1, 0.0));
+		float sdA = sqrt(max(a2 / n - a1 * a1, 0.0));
+		float hv = clamp(hist.g, m1 - 1.5 * sdV - 0.05, m1 + 1.5 * sdV + 0.05);
+		float ha = clamp(hist.r, a1 - 2.0 * sdA - 0.08, a1 + 2.0 * sdA + 0.08);
+
+		float alpha = 1.0 / frames;
+		vis = mix(hv, raw.a, alpha);
+		ao  = mix(ha, raw.r, alpha);
+		/* The bounce moves with the flashlight, so its history is bounded too
+		 * or a lit patch trails behind the beam. One pixel's few rays are too
+		 * sparse to bound it, so the window is wider than the shadows'. */
+		if (pc.gi != 0)
+		{
+			vec3 g1 = vec3(0.0), g2 = vec3(0.0);
+			float gn = 0.0;
+			for (int dy = -2; dy <= 2; dy++)
+			{
+				for (int dx = -2; dx <= 2; dx++)
+				{
+					ivec2 t = clamp(px + ivec2(dx, dy), ivec2(0), pc.size - 1);
+					vec4 gt = texelFetch(u_gbuf, t, 0);
+					if (Kind(gt.a) != kind || length(gt.xyz - g.xyz) > 3.0 + 1.5 * fp * float(abs(dx) + abs(dy)))
+						continue;
+					vec3 s = texelFetch(u_giRaw, t, 0).rgb;
+					g1 += s; g2 += s * s;
+					gn += 1.0;
+				}
+			}
+			g1 /= gn;
+			/* Bounded by how sure the window's mean is, not by how far single
+			 * pixels stray: most of a pixel's few rays find nothing lit and a
+			 * few find the beam, so one pixel's spread covers nearly any
+			 * value, held what the light had left, and the bounce slid
+			 * behind the beam (a lamp's shadow on the ceiling trailed). */
+			vec3 sdG = sqrt(max(g2 / gn - g1 * g1, vec3(0.0))) * inversesqrt(gn);
+			vec3 hg = clamp(giHist / found, max(g1 - 2.0 * sdG - 0.004, vec3(0.0)), g1 + 2.0 * sdG + 0.004);
+			/* Four frames at most: the bounce is spread wide afterwards, which
+			 * hides its grain, and every frame held is one the light is behind. */
+			gi = mix(hg, gi, max(alpha, 0.25));
+		}
+	}
+
+	imageStore(u_histOut, px, vec4(ao, vis, frames, 0.0));
+	imageStore(u_frames, px, vec4(frames));
+	if (pc.gi != 0)
+		imageStore(u_giHistOut, px, vec4(gi, 1.0));
+	imageStore(u_out, px, vec4((kind == 2) ? raw.rgb : vec3(ao), vis));
+}
