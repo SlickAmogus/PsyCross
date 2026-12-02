@@ -404,6 +404,7 @@ extern unsigned int	GR_FeedbackSampleTexture(int scratch, int pageX, int pageY, 
                                              int dstX, int dstY, int w, int h,
                                              int* mode, int* offX, int* offY, int* natW, int* natH);
 extern void			GR_SetFeedbackScreenSample(int code);
+extern void			GR_SetPbrTextures(unsigned int nrm, unsigned int orm);
 extern int			g_PsxFeedbackScreen;
 
 /* Widescreen feedback: how far past the 320-wide display buffer the UI ortho
@@ -476,6 +477,25 @@ extern void			GR_ShadowPassDraw(int start_vertex, int num_verts);
 extern void			GR_ShadowPassSplit(TextureID texture, TexFormat texFormat, int mixed, int semi,
 				                   int nativeW, int nativeH, int offsetX, int offsetY);
 extern void			GR_ShadowPassEnd(void);
+
+/* Ray-traced flashlight shadows (see g_PsyX_UseRtShadows), used in place of the
+ * shadow map when GR_RtShadowsActive(). Hand the frame's casters to PsyX_RT,
+ * then GR_RtPassBegin(), draw the opaque on-screen splits as usual, and
+ * GR_RtPassEnd() traces. A failed Begin means nothing was changed. */
+extern int			GR_RtShadowsActive(void);
+/* Enabled: reflective surfaces are tagged and sample the tracer's image.
+ * Active: this frame also traces a new one. A frame that only re-submits what
+ * the last one drew keeps the image it has. */
+extern int			GR_RtReflectionsEnabled(void);
+extern int			GR_RtReflectionsActive(void);
+extern int			GR_RtReflectionsDrawn(void);
+extern void			GR_RtReflLayer(int layer);
+extern void			GR_RtReceiverOffset(int on);
+extern int			GR_RtPassBegin(void);
+extern void			GR_RtPassEnd(int shadows, int reflections, int ao, int gi);
+extern int			GR_RtAoActive(void);
+/* Bounce light: on, and a flashlight or flame is lit to bounce. */
+extern int			GR_RtGiActive(void);
 
 extern void			GR_PushDebugLabel(const char* label);
 extern void			GR_PopDebugLabel();
