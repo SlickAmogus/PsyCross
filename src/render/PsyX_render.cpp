@@ -22,6 +22,7 @@
 #include "PsyX/PsyX_render.h"
 #include "PsyX/PsyX_globals.h"
 #include "PsyX/PsyX_backend.h"
+#include "PsyX/PsyX_rt.h"
 #include "PsyX/util/timer.h"
 
 #if defined(_WIN32) && defined(RENDERER_OGL)
@@ -410,6 +411,7 @@ float g_PcUiRect[4]  = { -160.0f, 160.0f, -120.0f, 120.0f };
  * (pc_pick.c) reads it. Defaults to the 4:3 frame until the first latch. */
 float g_PcWorldOrthoRect[4] = { -160.0f, 160.0f, -120.0f, 120.0f };
 extern "C" void PsyX_GetDrawEnvOffset(float* x, float* y);
+extern "C" float g_PgxpGteOfx, g_PgxpGteOfy, g_PgxpGteH;
 
 int g_cfg_pgxpTextureCorrection = 1;
 int g_cfg_pgxpZBuffer = 1;
@@ -450,10 +452,11 @@ static float s_glMaxAniso = 0.0f;  /* 0 = extension absent */
  * texture holds palette indices, and interpolating an index yields a colour
  * that is in no neighbouring texel, so those are filtered in the shader instead.
  *
- * Trilinear needs mip levels. Rather than assume, level 1 is queried and the
- * mode falls back to plain linear when there is no mip chain -- asking for
- * MIPMAP_LINEAR on a texture without mips renders it undefined. The query is
- * desktop-only, so GLES takes the same safe fallback. */
+ * Trilinear needs mip levels, and asking for MIPMAP_LINEAR on a texture
+ * without them renders it undefined. A texture's maker says whether it built
+ * a chain (GR_NoteTextureMips); for one whose maker said nothing, level 1 is
+ * queried and the mode falls back to plain linear when it is not there. The
+ * query is desktop-only, so GLES takes the same safe fallback. */
 /* Textures that must never be filtered, whatever the mode.
  *
  * Font atlases paint their glyph cells edge to edge with NO gutter, so a linear
@@ -495,6 +498,53 @@ static int GR_TextureIsNearest(TextureID tex)
 	}
 
 	return 0;
+}
+
+/* What a texture's maker said about its mip chain: 0 nothing, 1 none, 2 a full
+ * one. It saves asking the driver, and asking is a round trip that makes a
+ * threaded driver catch up with everything queued: about 45 us each on an
+ * RTX 5060, once per replacement texture per frame, which came to most of the
+ * CPU time of submitting a frame. GL hands deleted names out again, so what
+ * was said about a name is dropped the moment it is deleted; the wrapper below
+ * sits under every glDeleteTextures in the program for that. */
+#define GR_MIPS_NAMES 65536
+static unsigned char s_texMips[GR_MIPS_NAMES];
+static int           s_texMipsTracked = 0;
+
+extern "C" void GR_NoteTextureMips(TextureID tex, int hasMips)
+{
+	if (tex < GR_MIPS_NAMES)
+		s_texMips[tex] = hasMips ? 2 : 1;
+}
+
+#ifdef USE_GLAD
+static PFNGLDELETETEXTURESPROC s_glDeleteTexturesReal = NULL;
+
+static void APIENTRY GR_DeleteTexturesForget(GLsizei n, const GLuint* textures)
+{
+	for (GLsizei i = 0; textures != NULL && i < n; i++)
+	{
+		if (textures[i] < GR_MIPS_NAMES)
+			s_texMips[textures[i]] = 0;
+	}
+	s_glDeleteTexturesReal(n, textures);
+}
+#endif
+
+/* After the GL entry points are loaded: a new context starts its names over,
+ * and loading puts the driver's own glDeleteTextures back in the table. */
+static void GR_TrackTextureMips(void)
+{
+	memset(s_texMips, 0, sizeof(s_texMips));
+	s_texMipsTracked = 0;
+#ifdef USE_GLAD
+	if (glad_glDeleteTextures != NULL && glad_glDeleteTextures != GR_DeleteTexturesForget)
+	{
+		s_glDeleteTexturesReal = glad_glDeleteTextures;
+		glad_glDeleteTextures  = GR_DeleteTexturesForget;
+		s_texMipsTracked       = 1;
+	}
+#endif
 }
 
 extern "C" {
@@ -577,9 +627,12 @@ static void GR_ApplyTextureFilter(TextureID tex, TexFormat texFormat)
 #if !defined(RENDERER_OGLES)
 		if (g_cfg_textureFilter >= 2 && g_grCaps.texLevelParam)
 		{
-			GLint mipW = 0;
-			glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, GL_TEXTURE_WIDTH, &mipW);
-			if (mipW > 0)
+			const int said = (s_texMipsTracked && tex < GR_MIPS_NAMES) ? s_texMips[tex] : 0;
+			GLint     mipW = 0;
+
+			if (said == 0)
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, GL_TEXTURE_WIDTH, &mipW);
+			if (said == 2 || mipW > 0)
 				minFilter = GL_LINEAR_MIPMAP_LINEAR;
 		}
 #endif
@@ -611,11 +664,14 @@ static void GR_ApplyTextureFilter(TextureID tex, TexFormat texFormat)
  * too, because without it every vertex reads as 2D and the 3D world silently
  * stays point-sampled. Kept as one predicate so the five capture sites in
  * PsyX_GPU/PsyX_GTE cannot drift apart. */
+extern "C" int g_PsyX_UseRtReflections;
+extern "C" int g_PsyX_UseRtAo;
 extern "C" int GR_NeedViewSpaceData(void)
 {
 	/* A partner's beam needs the view positions even in the Classic flashlight
 	 * mode with PGXP and filtering off, the defaults. */
 	return (g_PsyX_UsePerPixelFlashlight || g_PsxUsePgxp || g_cfg_textureFilter > 0 || g_PsyX_PpLitActive ||
+	        g_PsyX_UseRtReflections || g_PsyX_UseRtAo ||
 	        g_PsyX_PartnerLightCount > 0) ? 1 : 0;
 }
 /* 1 = bilinear-filter menu / 2D-only frames (those set g_PsxDitherSuppressed),
@@ -715,6 +771,11 @@ static float g_shadowZFar  = 5200.0f;
  * The shader consumes them only when (g_PsyX_UsePerPixelFlashlight &&
  * g_PsyX_FlashlightActive). Defaults make the cone inert (active=0). */
 int   g_PsyX_FlashlightActive   = 0;
+int   g_PsyX_FlashlightPoint    = 0;
+int   g_PsyX_RtLampOn           = 0;
+/* This frame's water: its clut word + 0x10000, 0 with none in view (set where the reflective triangles are tagged). */
+int   g_PsyX_RtWaveClut         = 0;
+float g_PsyX_FlashlightPointRange = 1280.0f;
 /* PC port: shadow depth pre-pass master gate. The game re-arms this to 1 only
  * during settled gameplay (SysState_Gameplay, no screen fade / cutscene) and it
  * is reset to 0 at the top of every frame. The flashlight CONE is fine outside
@@ -1125,10 +1186,21 @@ static int    s_sharpW = 0, s_sharpH = 0;
  * chosen resolution used to get lost. */
 int g_cfgRenderWidth = 0, g_cfgRenderHeight = 0, g_cfgFullscreenMode = 0;
 
+/* render_scale: the scene is drawn into a target this fraction of the size it
+ * would otherwise have and stretched at present. It is the one setting that
+ * lowers pixel count while keeping the window's shape, so widescreen stays
+ * widescreen -- which Native (PSX), always 4:3, cannot offer. */
+/* g_cfg_renderScale is defined above, with the platforms' own render scaling. */
+static float s_renderScaleApplied = 1.0f;
+
 static GLuint s_resolveFBO = 0, s_resolveTex = 0;
 static int    s_suppressWindowMsaa = 0;
 
 extern "C" void GR_MarkTextureNearest(TextureID tex);
+
+/* Set while the ray tracer's receiver pass replays the scene: every site that
+ * binds "the screen" then lands in its G-buffer instead. */
+static GLuint s_screenFboOverride = 0;
 
 /* PSYX_DEFAULT_FBO, not a literal 0, when no internal target is active: on
  * iOS SDL composes into its own framebuffer object and 0 is not the screen.
@@ -1140,12 +1212,16 @@ extern "C" GLuint GR_ScreenFBO(void)
 	 * driver picks, so binding 0 there selects a framebuffer that does not
 	 * exist and every draw is silently discarded. Compile-time 0 elsewhere, so
 	 * the internal-target path is unchanged for every other target. */
+	if (s_screenFboOverride != 0)
+		return s_screenFboOverride;
 	if (s_overlayToWindow)
 		return (GLuint)PSYX_DEFAULT_FBO;
 	return g_internalFBO ? g_internalFBO : (GLuint)PSYX_DEFAULT_FBO;
 }
 
 extern "C" void GR_ApplyPresentSize(int realW, int realH);
+static int GR_FgWantsTarget(void);
+static int GR_FgTargetChanged(void);
 
 /* The scene target as a READ source.
  *
@@ -1517,7 +1593,7 @@ static void GR_ResolveBackend(void)
 
 	if (PsyX_Backend_IsTranslated(requested) && !PsyX_Backend_AngleAvailable())
 	{
-		eprintwarn("Render backend '%s' needs ANGLE (libEGL.dll + libGLESv2.dll) next to the game; falling back to native OpenGL\n",
+		eprintwarn("Render backend '%s' needs ANGLE (libEGL + libGLESv2) next to the game; falling back to native OpenGL\n",
 			PsyX_Backend_GetName(requested));
 		requested = PSYX_BACKEND_GL;
 	}
@@ -1550,6 +1626,13 @@ static void GR_ResolveBackend(void)
 }
 
 #if defined(RENDERER_OGL) || defined(RENDERER_OGLES)
+
+#if defined(__APPLE__)
+/* ANGLE's Metal backend draws into a CAMetalLayer. SDL owns one through a Metal
+ * view on the window; its layer is what eglCreateWindowSurface is handed. */
+static SDL_MetalView s_metalView = NULL;
+#endif
+
 int GR_InitialiseGLContext(char* windowName, int fullscreen)
 {
 	int windowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
@@ -1560,7 +1643,12 @@ int GR_InitialiseGLContext(char* windowName, int fullscreen)
 	 * from our own EGL display instead, and ANGLE wants a plain window to make
 	 * its swapchain against, so the flag is dropped there. */
 	if (PsyX_Backend_IsTranslated(g_grActiveBackend))
+	{
 		windowFlags &= ~SDL_WINDOW_OPENGL;
+#if defined(__APPLE__)
+		windowFlags |= SDL_WINDOW_METAL;
+#endif
+	}
 #endif
 
 #if defined(__ANDROID__)
@@ -1667,6 +1755,12 @@ int GR_InitialiseGLContext(char* windowName, int fullscreen)
 		SDL_VERSION(&wmInfo.version);
 		if (SDL_GetWindowWMInfo(g_window, &wmInfo))
 			nativeWindow = (void*)wmInfo.info.win.window;
+#elif defined(__APPLE__)
+		s_metalView = SDL_Metal_CreateView(g_window);
+		if (s_metalView)
+			nativeWindow = SDL_Metal_GetLayer(s_metalView);
+		else
+			eprintwarn("SDL_Metal_CreateView failed: %s\n", SDL_GetError());
 #endif
 
 		if (!PsyX_Angle_Create(nativeWindow, g_grActiveBackend, g_cfg_msaaSamples))
@@ -1674,6 +1768,15 @@ int GR_InitialiseGLContext(char* windowName, int fullscreen)
 			eprintwarn("Backend '%s' could not be initialised through ANGLE; falling back to native OpenGL\n",
 				PsyX_Backend_GetName(g_grActiveBackend));
 
+#if defined(__APPLE__)
+			if (s_metalView)
+			{
+				SDL_Metal_DestroyView(s_metalView);
+				s_metalView = NULL;
+			}
+			/* SDL refuses a window flagged for both Metal and OpenGL. */
+			windowFlags &= ~SDL_WINDOW_METAL;
+#endif
 			SDL_DestroyWindow(g_window);
 			g_window = NULL;
 
@@ -1888,6 +1991,7 @@ int GR_InitialiseGLExt()
 	if (g_grIsGLES)
 		gladLoadGLES2Loader(loader);
 #endif
+	GR_TrackTextureMips();
 
 #if defined(PSYX_IOS)
 	/* SDL's UIKit backend has its CAEAGLLayer framebuffer bound at this point.
@@ -2037,31 +2141,48 @@ extern "C" void GR_ApplyPresentSize(int realW, int realH)
 		g_PcNativeRender = 0;
 	}
 
-	/* Never on iOS. The internal target exists so borderless can render at a
-	 * chosen resolution and stretch to the desktop; a phone has no window mode
-	 * and no resolution to choose, and g_windowWidth/Height there are the
-	 * panel's real drawable, published back into the config at startup. Letting
-	 * a hand-edited config.cfg set fullscreen = 2 would point the scene at a
-	 * 640x480 target and stretch it, for no gain -- and the row that would let
-	 * anyone pick that is already compiled out of the iOS options menu. */
-#if !defined(PSYX_IOS)
-	if (g_cfgFullscreenMode == 2 && g_cfgRenderWidth > 0 && g_cfgRenderHeight > 0 &&
-	    (g_cfgRenderWidth != realW || g_cfgRenderHeight != realH) &&
-	    GR_SetInternalResolution(g_cfgRenderWidth, g_cfgRenderHeight))
 	{
-		g_windowWidth  = g_cfgRenderWidth;
-		g_windowHeight = g_cfgRenderHeight;
+		int   w = realW, h = realH;
+		int   wanted = GR_SceneAlwaysOffscreen() || GR_FgWantsTarget();
+		float s = g_cfg_renderScale;
 
-		return;
-	}
+		/* Never on iOS: a phone has no window mode and no resolution to choose,
+		 * and g_windowWidth/Height there are the panel's real drawable. A
+		 * hand-edited fullscreen = 2 would only stretch a smaller target. */
+#if !defined(PSYX_IOS)
+		if (g_cfgFullscreenMode == 2 && g_cfgRenderWidth > 0 && g_cfgRenderHeight > 0 &&
+		    (g_cfgRenderWidth != realW || g_cfgRenderHeight != realH))
+		{
+			w = g_cfgRenderWidth;
+			h = g_cfgRenderHeight;
+			wanted = 1;
+		}
 #endif
 
-	if (GR_SceneAlwaysOffscreen() && GR_SetInternalResolution(realW, realH))
-	{
-		g_windowWidth  = realW;
-		g_windowHeight = realH;
+		if (!(s > 0.0f) || s > 1.0f)
+			s = 1.0f;
+		s_renderScaleApplied = g_cfg_renderScale;
+		if (s < 0.999f)
+		{
+			/* Even sizes keep the halved PSX buffer maths and the 2:1 blits off
+			 * half pixels; the floor is the smallest PSX mode. */
+			int sw = (int)((float)w * s + 0.5f) & ~1;
+			int sh = (int)((float)h * s + 0.5f) & ~1;
 
-		return;
+			if (sw < 256) sw = (w < 256) ? w : 256;
+			if (sh < 192) sh = (h < 192) ? h : 192;
+			w = sw;
+			h = sh;
+			wanted = 1;
+		}
+
+		if (wanted && GR_SetInternalResolution(w, h))
+		{
+			g_windowWidth  = w;
+			g_windowHeight = h;
+
+			return;
+		}
 	}
 
 	GR_DestroyInternalTarget();
@@ -2187,6 +2308,9 @@ int GR_InitialiseRender(char* windowName, int width, int height, int fullscreen)
 void GR_Shutdown()
 {
 #if USE_OPENGL
+	/* Its GL textures and memory objects go while the context still exists. */
+	PsyX_RT_Shutdown();
+
 	glDeleteVertexArrays(2, g_glVertexArray);
 	glDeleteBuffers(2, g_glVertexBuffer);
 
@@ -2209,6 +2333,15 @@ void GR_Shutdown()
 	/* After the GL objects above: destroying the EGL context first would make
 	 * every one of those deletes a call with nothing current. */
 	PsyX_Angle_Destroy();
+
+#if defined(__APPLE__) && (defined(RENDERER_OGL) || defined(RENDERER_OGLES))
+	/* The EGL surface held the layer; only now can the view go. */
+	if (s_metalView)
+	{
+		SDL_Metal_DestroyView(s_metalView);
+		s_metalView = NULL;
+	}
+#endif
 }
 
 void GR_UpdateSwapIntervalState(int swapInterval)
@@ -2259,6 +2392,10 @@ static void GR_NativeTrack(void)
  * (GR_SetOffscreenState re-asserts the display viewport each time), and each
  * call is a driver round trip. All PsyCross sites go through these; code that
  * sets either directly must call GR_InvalidateViewScissorCache after. */
+/* The ray tracer's receiver pass may be drawn at half size: its target is
+ * that much smaller, and everything the splits ask for is scaled to it here. */
+static int s_rtViewDiv = 1;
+
 static GLint s_vpCache[4] = { 0, 0, -1, -1 };
 static GLint s_scCache[4] = { 0, 0, -1, -1 };
 /* The decode table on unit 2 is re-asserted once per DrawAllSplits batch
@@ -2267,6 +2404,11 @@ static int s_lutUnitBound = 0;
 
 static void GR_Viewport(GLint x, GLint y, GLint w, GLint h)
 {
+	if (s_rtViewDiv > 1)
+	{
+		x /= s_rtViewDiv; y /= s_rtViewDiv;
+		w = (w + s_rtViewDiv - 1) / s_rtViewDiv; h = (h + s_rtViewDiv - 1) / s_rtViewDiv;
+	}
 	if (s_vpCache[0] == x && s_vpCache[1] == y && s_vpCache[2] == w && s_vpCache[3] == h)
 		return;
 	s_vpCache[0] = x; s_vpCache[1] = y; s_vpCache[2] = w; s_vpCache[3] = h;
@@ -2275,6 +2417,11 @@ static void GR_Viewport(GLint x, GLint y, GLint w, GLint h)
 
 static void GR_Scissor(GLint x, GLint y, GLint w, GLint h)
 {
+	if (s_rtViewDiv > 1)
+	{
+		x /= s_rtViewDiv; y /= s_rtViewDiv;
+		w = (w + s_rtViewDiv - 1) / s_rtViewDiv; h = (h + s_rtViewDiv - 1) / s_rtViewDiv;
+	}
 	if (s_scCache[0] == x && s_scCache[1] == y && s_scCache[2] == w && s_scCache[3] == h)
 		return;
 	s_scCache[0] = x; s_scCache[1] = y; s_scCache[2] = w; s_scCache[3] = h;
@@ -2292,6 +2439,9 @@ void GR_BeginScene()
 	g_lastBoundTexture = 0;
 	GR_InvalidateViewScissorCache();
 	s_lutUnitBound = 0;
+	/* The options slider only writes the value; the target follows here. */
+	if ((g_cfg_renderScale != s_renderScaleApplied || GR_FgTargetChanged()) && g_presentWidth > 0 && g_presentHeight > 0)
+		GR_ApplyPresentSize(g_presentWidth, g_presentHeight);
 	GR_NativeTrack();
 
 #if USE_OPENGL
@@ -2366,6 +2516,8 @@ typedef struct
 	GLint fbStpLoc;
 	GLint texOffsetLoc;
 	GLint hiresHalfLoc;
+	GLint pbrLoc;
+	GLint pbrDepthLoc;
 	GLint fogColorLoc;
 	GLint voidProbeLoc;
 	GLint fogToBlackLoc;
@@ -2403,6 +2555,18 @@ GTEShader g_gte_shader_8;
 GTEShader g_gte_shader_16;
 GTEShader g_gte_shader_32_rgba;
 GTEShader g_gte_shader_mix;
+
+/* The same five programs built with SH_LEAN: no filtered-sampling loop and no
+ * shadow-map taps in the source at all. Direct3D compilers flatten a branch
+ * that holds a sampling loop, so through ANGLE (and so in every Windows
+ * browser) the full programs ran both loops on every pixel with the options
+ * off -- hundreds of fetches where the picture needs two -- and an old
+ * integrated GPU spent 40 ms per screen of fill. Bound whenever neither
+ * feature can affect the split (GR_LeanShaderFor). */
+static GTEShader s_gte_lean_4, s_gte_lean_8, s_gte_lean_16, s_gte_lean_32_rgba, s_gte_lean_mix;
+static int       s_compileLean = 0;
+static int       s_leanShadersOk = 0;
+int              g_PsyX_LeanShaders = 1;
 GTEShader g_modern_shader_4, g_modern_shader_8, g_modern_shader_16, g_modern_shader_32_rgba;
 
 #if USE_OPENGL
@@ -2421,6 +2585,8 @@ GLint u_fbInvSizeLoc = -1;
 GLint u_fbStpLoc = -1;
 GLint u_texOffsetLoc;
 GLint u_hiresHalfLoc;
+GLint u_pbrLoc = -1;
+GLint u_pbrDepthLoc = -1;
 GLint u_fogColorLoc;
 GLint u_voidProbeLoc;
 extern "C" int g_PsxVoidProbeArmed;
@@ -2470,6 +2636,163 @@ static GLint g_shadowDepthModeLoc = -1, g_shadowDepthFmtLoc = -1, g_shadowDepthS
 static GLint g_shadowDepthTexelLoc = -1, g_shadowDepthOffsetLoc = -1;
 static float g_shadowLightMatrix[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 
+/* Ray-traced flashlight shadows (PsyX_rt): the receiver pass draws the opaque
+ * scene into s_rtFBO, the tracer turns that into a screen-space visibility
+ * mask, and the lit shaders sample the mask where they would sample the map. */
+int   g_PsyX_UseRtShadows     = 0;
+int   g_PsyX_RtShadowSamples  = 4;
+float g_PsyX_RtShadowSoftness = 10.0f;
+int   g_PsyX_UseRtReflections = 0;
+/* Ray-traced ambient occlusion: the game's baked light is dimmed where a
+ * surface is closed in by what is near it. */
+int   g_PsyX_UseRtAo          = 0;
+int   g_PsyX_RtAoSamples      = 4;
+int   g_PsyX_RtDenoise        = 1;
+/* Bounce light: rays a pixel, strength, and how far a bounce ray looks
+ * (view units, 256 = 1 m). */
+int   g_PsyX_UseRtGi          = 0;
+int   g_PsyX_RtGiSamples      = 2;
+float g_PsyX_RtGiStrength     = 1.0f;
+float g_PsyX_RtGiReach        = 1536.0f;
+float g_PsyX_RtAoRadius       = 256.0f;
+float g_PsyX_RtAoStrength     = 0.8f;
+/* 2 = the tracer works at half the picture's size each way. */
+int   g_PsyX_RtScaleDiv       = 1;
+/* How far a mirror ray looks, view units (256 = 1 m). Past it the reflection
+ * shows the fog colour, as the world itself does past the fog. */
+float g_PsyX_RtReflectReach   = 8192.0f;
+static GLuint s_rtFBO = 0, s_rtDepthRbo = 0, s_rtFboTex = 0;
+static int    s_rtW = 0, s_rtH = 0;
+static int    s_rtGbufPass = 0;
+static int    s_rtMaskValid = 0;
+static int    s_rtReflValid = 0;
+static int    s_rtAoValid = 0;
+static int    s_rtGiValid = 0;
+static int    s_rtImageDiv = 1; /* the size the image in use was traced at */
+
+/* The tracer's texture atlas: one cell per GL texture that has no texels in
+ * PSX VRAM. Cells are claimed while triangles are collected and drawn into
+ * just before the trace; nothing here runs unless a ray-traced frame asks. */
+#define RT_ATLAS_PER_ROW (PSYX_RT_ATLAS_SIZE / PSYX_RT_ATLAS_CELL)
+#define RT_ATLAS_CELLS   (RT_ATLAS_PER_ROW * RT_ATLAS_PER_ROW)
+struct RtAtlasCell
+{
+	GLuint   tex;
+	unsigned stamp;
+	unsigned lastUse;
+	unsigned char pinned, dirty;
+};
+static RtAtlasCell s_rtAtlas[RT_ATLAS_CELLS];
+static unsigned    s_rtAtlasTick = 1;
+static int         s_rtAtlasDirty = 0;
+static int         s_rtAtlasFailed = 0;
+static GLuint      s_rtAtlasFBO = 0, s_rtAtlasFboTex = 0, s_rtAtlasProgram = 0, s_rtAtlasVAO = 0;
+
+extern "C" int PsyX_RtAtlasMapUV(unsigned glTexture, unsigned stamp, int nativeW, int nativeH, int pin,
+                                 const float* uvIn6, float* uvOut6)
+{
+	int cell = -1, spare = -1;
+
+	if (s_rtAtlasFailed || glTexture == 0 || nativeW <= 0 || nativeH <= 0)
+		return 0;
+	for (int i = 0; i < RT_ATLAS_CELLS; i++)
+	{
+		if (s_rtAtlas[i].tex == glTexture)
+		{
+			cell = i;
+			break;
+		}
+		/* Reusable: never used, or neither pinned nor seen for a while. */
+		if (s_rtAtlas[i].tex == 0)
+		{
+			if (spare < 0 || s_rtAtlas[spare].tex != 0)
+				spare = i;
+		}
+		else if (!s_rtAtlas[i].pinned && s_rtAtlasTick - s_rtAtlas[i].lastUse > 120 &&
+		         (spare < 0 || (s_rtAtlas[spare].tex != 0 && s_rtAtlas[i].lastUse < s_rtAtlas[spare].lastUse)))
+		{
+			spare = i;
+		}
+	}
+	if (cell < 0)
+	{
+		if (spare < 0)
+			return 0;
+		cell = spare;
+		s_rtAtlas[cell].tex    = glTexture;
+		s_rtAtlas[cell].pinned = 0;
+		s_rtAtlas[cell].dirty  = 1;
+		s_rtAtlasDirty = 1;
+	}
+	if (s_rtAtlas[cell].stamp != stamp)
+	{
+		s_rtAtlas[cell].stamp = stamp;
+		s_rtAtlas[cell].dirty = 1;
+		s_rtAtlasDirty = 1;
+	}
+	s_rtAtlas[cell].lastUse = s_rtAtlasTick;
+	if (pin)
+		s_rtAtlas[cell].pinned = 1;
+
+	{
+		const float ox = (float)((cell % RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL);
+		const float oy = (float)((cell / RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL);
+		const float top = (float)PSYX_RT_ATLAS_CELL - 0.01f;
+
+		for (int k = 0; k < 3; k++)
+		{
+			float u = uvIn6[k * 2 + 0] * (float)PSYX_RT_ATLAS_CELL / (float)nativeW;
+			float v = uvIn6[k * 2 + 1] * (float)PSYX_RT_ATLAS_CELL / (float)nativeH;
+
+			u = u < 0.0f ? 0.0f : (u > top ? top : u);
+			v = v < 0.0f ? 0.0f : (v > top ? top : v);
+			uvOut6[k * 2 + 0] = ox + u;
+			uvOut6[k * 2 + 1] = oy + v;
+		}
+	}
+	return 1;
+}
+
+extern "C" void PsyX_RtAtlasUnpinAll(void)
+{
+	for (int i = 0; i < RT_ATLAS_CELLS; i++)
+		s_rtAtlas[i].pinned = 0;
+}
+
+/* What u_shadowOn carries. Low two bits: 0 none, 1 shadow map, 2 ray-traced
+ * visibility, 3 the receiver pass itself. +4: the tracer's image holds this
+ * frame's reflections. +64: it holds ambient occlusion (the shaders read the
+ * rest through RT_MODE, which leaves this out). +128: the bounce light image
+ * holds this frame's bounce. */
+/* 0: a tagged surface mixes its reflection in. 1: this draw shows none.
+ * 2 and 3: this draw shows the reflection and nothing else, the part over
+ * the surface's own blend and the part under it. A blended surface is drawn
+ * in the last three (GR_RtReflLayer). */
+static int s_rtReflLayer = 0;
+
+static int GR_ShadowMode(void)
+{
+	int mode = 0;
+
+	if (s_rtGbufPass)
+		return 3;
+	if (g_PsyX_UseFlashlightShadows && g_PsyX_UsePerPixelFlashlight &&
+	    g_PsyX_FlashlightActive && !g_PsxPresentLastFrame)
+	{
+		if (g_PsyX_UseRtShadows && s_rtMaskValid && g_PsxUsePgxp)
+			mode = 2;
+		else if (g_shadowDepthTex != 0 && !g_PsyX_FlashlightPoint)
+			mode = 1;
+	}
+	if (g_PsyX_UseRtReflections && s_rtReflValid && g_PsxUsePgxp && !g_PsxPresentLastFrame)
+		mode += (s_rtReflLayer == 1) ? 0 : ((s_rtReflLayer == 2) ? 12 : ((s_rtReflLayer == 3) ? 16 : 4));
+	if (g_PsyX_UseRtAo && s_rtAoValid && g_PsxUsePgxp && !g_PsxPresentLastFrame)
+		mode += 64;
+	if (g_PsyX_UseRtGi && s_rtGiValid && g_PsxUsePgxp && !g_PsxPresentLastFrame && g_PsyX_FlashlightActive)
+		mode += 128;
+	return mode;
+}
+
 float g_PsyX_FogColor[3] = { 0.0f, 0.0f, 0.0f };
 /* World fog density multiplier. 1.0 = native PC shader fog; >1 deepens it toward the
  * PSX double-poly fog look the single-pass shader drops. Console `fogstr`; pushed as
@@ -2502,7 +2825,7 @@ int g_PsxFogToBlack = 0;
 #define GPU_DECODE_RG_FUNC\
 	"	vec4 lut(vec2 rg) {\n"\
 	"		vec2 idx = (floor(rg * 255.0 + 0.5) + 0.5) * (1.0 / 256.0);\n"\
-	"		vec4 t = texture2D(s_rgLut, idx);\n"\
+	"		vec4 t = SH_TEX0(s_rgLut, idx);\n"\
 	"		vec3 c = floor(t.rgb * 255.0 + 0.5) * (1.0 / 256.0);\n"\
 	"		return vec4(c, (rg.x + rg.y == 0.0) ? 0.0 : (t.w > 0.25 ? 0.5 : 1.0));\n"\
 	"	}\n"
@@ -2647,7 +2970,29 @@ int g_PsxFogToBlack = 0;
 /* One program for every VRAM format: the tpage format rides in each vertex
  * (v_texfmt), so a format change in OT order no longer ends the batch. It is
  * constant across a prim, so the branch is coherent. */
+/* Texture pool array (g_PsxPoolArray): the pool's native-resolution rows held
+ * as the 16-bit words VRAM would hold, one 256x256 layer each, so they sample
+ * through the same decode as VRAM and batch with it. PoolTextureSample decodes
+ * exactly as the 32-bit pool path does (bgr555_to_rgba in hires_override.c:
+ * 5-to-8-bit replication, word 0 a hole, every other texel opaque, point
+ * sampled), so moving a prim here changes no pixel. */
+#define GPU_POOL_SAMPLE_FUNC\
+	"\n#ifdef SH_POOL_ARRAY\n"\
+	"	uniform highp sampler2DArray s_poolArray;\n"\
+	"	vec2 samplePool(vec2 tc) {\n"\
+	"		return floor(textureLod(s_poolArray, vec3((tc + vec2(0.00025)) * (1.0 / 256.0), v_page_clut.x), 0.0).rg * 255.0 + 0.5) * (1.0 / 255.0);\n"\
+	"	}\n"\
+	"	vec4 PoolTextureSample(vec2 P) {\n"\
+	"		vec2 rg = samplePool(P);\n"\
+	"		float w = floor(rg.x * 255.0 + 0.5) + floor(rg.y * 255.0 + 0.5) * 256.0;\n"\
+	"		if (w == 0.0) discard;\n"\
+	"		vec3 c = mod(floor(vec3(w) / vec3(1.0, 32.0, 1024.0)), 32.0);\n"\
+	"		return vec4((c * 8.0 + floor(c / 4.0)) / 255.0, 1.0);\n"\
+	"	}\n"\
+	"#endif\n"
+
 #define GPU_SAMPLE_TEXTURE_MIX_FUNC\
+	GPU_POOL_SAMPLE_FUNC\
 	"	vec2 samplePSX4(vec2 tc){\n"\
 	GPU_SAMPLE_4BIT_BODY\
 	"	}\n"\
@@ -2658,6 +3003,9 @@ int g_PsxFogToBlack = 0;
 	GPU_SAMPLE_16BIT_BODY\
 	"	}\n"\
 	"	vec2 samplePSX(vec2 tc){\n"\
+	"#ifdef SH_POOL_ARRAY\n"\
+	"		if (v_texfmt > 2.5 && v_texfmt < 3.5) return samplePool(tc);\n"\
+	"#endif\n"\
 	"		if (v_texfmt < 0.5) return samplePSX4(tc);\n"\
 	"		if (v_texfmt < 1.5) return samplePSX8(tc);\n"\
 	"		return samplePSX16(tc);\n"\
@@ -2699,6 +3047,7 @@ int g_PsxFogToBlack = 0;
 	 * blending its colour like any other tap drags black into every edge, so
 	 * a transparent tap contributes nothing and only adds to coverage when
 	 * it is opaque. */\
+	"#ifndef SH_LEAN\n"\
 	"	vec4 TapWeighted(vec2 idx, float w, inout float cov) {\n"\
 	/* Clamp the tap to the POLYGON'S own UV bounds. PSX pages pack unrelated
 	 * regions edge to edge, so a tap that steps one texel past a UV seam reads
@@ -2780,7 +3129,8 @@ int g_PsxFogToBlack = 0;
 	"		if (cov <= 0.0) { discard; }\n"\
 	"		g_tapCov = cov;\n"\
 	"		return acc / cov;\n"\
-	"	}\n"
+	"	}\n"\
+	"#endif\n"
 
 #define GPU_NEAREST_SAMPLE_FUNC \
 	"vec4 NearestTextureSample(vec2 P) {\n"\
@@ -2801,11 +3151,11 @@ int g_PsxFogToBlack = 0;
 #if (VRAM_FORMAT == GL_LUMINANCE_ALPHA)
 #define GPU_FETCH_VRAM_FUNC\
 		"	uniform sampler2D s_texture;\n"\
-		"	vec2 VRAM(vec2 uv) { return floor(texture2D(s_texture, uv).ra * 255.0 + 0.5) * (1.0 / 255.0); }\n"
+		"	vec2 VRAM(vec2 uv) { return floor(SH_TEX0(s_texture, uv).ra * 255.0 + 0.5) * (1.0 / 255.0); }\n"
 #else
 #define GPU_FETCH_VRAM_FUNC\
 		"	uniform sampler2D s_texture;\n"\
-		"	vec2 VRAM(vec2 uv) { return floor(texture2D(s_texture, uv).rg * 255.0 + 0.5) * (1.0 / 255.0); }\n"
+		"	vec2 VRAM(vec2 uv) { return floor(SH_TEX0(s_texture, uv).rg * 255.0 + 0.5) * (1.0 / 255.0); }\n"
 #endif
 
 /* PGXP path (only when u_pgxpEnabled AND this vertex has a precise W>0):
@@ -2835,7 +3185,7 @@ int g_PsxFogToBlack = 0;
 		 * distant grazing gaps flat-average depth leaves. a_extra.w == 2
 		 * marks ACTOR verts: the same depth, minus the world's far-push. */\
 		"		if (a_extra.w > 0.5) {\n"\
-		"			float dvz = min(a_pgxp.z + (a_extra.w > 1.5 ? 0.0 : u_worldFarBias), u_szMax);\n"\
+		"			float dvz = min(a_pgxp.z + (a_extra.w > 2.5 ? 16.0 : a_extra.w > 1.5 ? 0.0 : u_worldFarBias), u_szMax);\n"\
 		"			b.z = (2.0 * dvz / u_szMax - 1.0) * b.w;\n"\
 		"		}\n"\
 		"		gl_Position = vec4(b.xyz * W, b.w * W);\n"\
@@ -2888,6 +3238,11 @@ int g_PsxFogToBlack = 0;
 	"		v_page_clut.w = floor(a_position.w / 64.0) / 512.0;\n"\
 	"		v_page_clut.xy += c_UVFudge;\n"\
 	"		v_page_clut.zw += c_UVFudge;\n"\
+	/* A page of 16384 + n is layer n of the texture pool array (MakeTexcoord*),
+	 * read as the reserved tpage format 3, which no VRAM prim in this program has. */\
+	"#ifdef SH_POOL_ARRAY\n"\
+	"		if (a_position.z >= 16384.0) { v_texfmt = 3.0; v_page_clut.x = a_position.z - 16384.0; }\n"\
+	"#endif\n"\
 	"		float farFog = 0.0;\n"\
 	"		if (u_farMode > 0) {\n"\
 	"			vec3 fv = vec3(dot(u_farR0, a_pgxp), dot(u_farR1, a_pgxp), dot(u_farR2, a_pgxp)) + u_farBase;\n"\
@@ -2980,10 +3335,21 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec3 u_plPos[4];\n"\
 	"	uniform vec3 u_plDir[4];\n"\
 	"	uniform int u_shadowOn;\n"\
+	"	#define RT_MODE (u_shadowOn - (u_shadowOn / 64) * 64)\n"\
 	"	uniform sampler2D u_shadowTex;\n"\
+	"	uniform sampler2D u_rtTex;\n"\
+	/* The receiver pass's own target: its alpha says what the tracer's image holds at a pixel, a reflection (above 1) or ambient occlusion. */\
+	"	uniform sampler2D u_rtGbuf;\n"\
+	"	uniform sampler2D u_rtGi;\n"\
 	"	uniform mat4 u_shadowMatrix;\n"\
 	"	uniform float u_shadowBias;\n"\
 	"	uniform vec2 u_shadowTexel;\n"\
+	/* The tracer's image may be half the picture's size: read by position, filtered. u_shadowTexel.y = 2 * that divisor + the ambient occlusion strength. */\
+	"	#define RT_DIV floor(u_shadowTexel.y * 0.5)\n"\
+	"	#define RT_READ textureLod(u_rtTex, gl_FragCoord.xy / (vec2(textureSize(u_rtTex, 0)) * RT_DIV), 0.0)\n"\
+	"	#define RT_PX ivec2(gl_FragCoord.xy / RT_DIV)\n"\
+	/* Whether the tracer's image at this pixel is about this fragment: a character (lit per pixel) must find a character there (receiver alpha 0.75). The receiver pass can hold what stands behind one where it was drawn over it, and the character then showed that thing's shadow, in its shape. */\
+	"	#define RT_MINE (v_ppN.w < 16.0 || abs(texelFetch(u_rtGbuf, RT_PX, 0).a - 0.75) < 0.01)\n"\
 	"	uniform float u_shadowNormalOffset;\n"\
 	"	uniform float u_shadowStrength;\n"\
 	"	uniform vec2 u_shadowClip;\n"\
@@ -3071,6 +3437,27 @@ int g_PsxFogToBlack = 0;
  * override-drawn geometry matches the VRAM samplers exactly (missing fog on
  * override surfaces was visible as unfogged distant walls). */
 #define GPU_LIT_TAIL\
+	/* u_shadowOn 3 = the ray tracer's receiver pass: the fragment that survived the cutout discard writes its view-space position and nothing else. */\
+	"#ifndef SH_LEAN\n"\
+	"		if (RT_MODE == 3) {\n"\
+	/* Alpha 0.75 marks a character (per-pixel lighting kind 2) with no reflective tag: the tracer spares it the shadows of its own facets. */\
+	"			float rcvTag = floor(v_texcoord.w * 0.5);\n"\
+	"			float rcvA = (rcvTag < 0.5 && v_ppN.w >= 16.0) ? 0.75 : 1.0 + rcvTag / 127.0;\n"\
+	/* A surface with PBR maps hands the tracer its mapped normal and roughness: alpha 8 and up = 8 + the normal (octahedral, 10 bits an axis) + the blur level << 20. It reflects by its roughness map alone, or by its tag with only a normal map. */\
+	"#ifdef SH_PBR\n"\
+	"			if (u_pbr > 0 && rcvTag < 63.5 && v_shadowViewPos.w > 0.0 && (rcvTag > 0.5 || (u_pbr >= 2 && pbrOrm.g < 0.8))) {\n"\
+	"				vec3 rn = PbrNormal(v_shadowViewPos.xyz / v_shadowViewPos.w, pbrUv, pbrTN);\n"\
+	"				vec2 ro = rn.xy / (abs(rn.x) + abs(rn.y) + abs(rn.z));\n"\
+	"				if (rn.z < 0.0) ro = (1.0 - abs(ro.yx)) * vec2((ro.x >= 0.0) ? 1.0 : -1.0, (ro.y >= 0.0) ? 1.0 : -1.0);\n"\
+	"				vec2 rq = floor(clamp(ro * 0.5 + 0.5, 0.0, 1.0) * 1023.0 + 0.5);\n"\
+	"				float rl = (u_pbr >= 2) ? ((pbrOrm.g < 0.15) ? 0.0 : ((pbrOrm.g < 0.35) ? 1.0 : ((pbrOrm.g < 0.6) ? 2.0 : 3.0))) : mod(floor(rcvTag / 16.0), 4.0);\n"\
+	"				rcvA = 8.0 + rq.x + rq.y * 1024.0 + rl * 1048576.0;\n"\
+	"			}\n"\
+	"#endif\n"\
+	"			fragColor = (v_shadowViewPos.w > 0.0) ? vec4(v_shadowViewPos.xyz / v_shadowViewPos.w, rcvA) : vec4(0.0);\n"\
+	"			return;\n"\
+	"		}\n"\
+	"#endif\n"\
 	"		vec3 flAlbedo = fragColor.rgb;\n"\
 	"		fragColor *= PpLitColor();\n"\
 	/* Untextured prims sample the white placeholder, so their texture "albedo"
@@ -3087,10 +3474,19 @@ int g_PsxFogToBlack = 0;
 	 * sewer water caustic, glows, fire -- which the PSX never lights. Dimming
 	 * them to the beam's base and adding the beam back on top made the water
 	 * near Harry blow out in the per-pixel modes while Classic was clean. */\
+	/* Ray-traced ambient occlusion on the light the game baked in, before the flashlight adds its own: a corner is dark to the room, not to a lamp shone into it. Opaque world surfaces that reflect nothing (those hold a reflection in these channels). */\
+	"#ifndef SH_LEAN\n"\
+	"		if ((u_shadowOn / 64) - (u_shadowOn / 128) * 2 == 1 && u_fogToBlack == 0 && v_texcoord.w <= 1.5 && v_shadowViewPos.w > 0.0 && v_geom3d > 0.5)\n"\
+	/* Only where the image holds occlusion: under the water it holds the water's reflection, and the floor beneath was darkened by that. */\
+	"		{\n"\
+	"			float rtG = texelFetch(u_rtGbuf, RT_PX, 0).a;\n"\
+	"			if (rtG > 0.5 && rtG < 1.004 && RT_MINE) fragColor.rgb *= mix(1.0, texelFetch(u_rtTex, RT_PX, 0).r, u_shadowTexel.y - 2.0 * RT_DIV);\n"\
+	"		}\n"\
+	"#endif\n"\
 	"		if (u_flashlightOn > 0 && u_fogToBlack == 0) {\n"\
 	"			vec3 flP = v_viewpos;\n"\
 	"			if (flP.z > 0.0) {\n"\
-	"				fragColor.rgb *= (u_flStyle > 0) ? 0.49 : 0.15;\n"\
+	"				fragColor.rgb *= (u_flashlightOn > 1) ? 0.3 : ((u_flStyle > 0) ? 0.49 : 0.15);\n"\
 	/* normalize() of a zero vector is 0/0 = NaN, and a NaN here propagates through
 	 * dot/smoothstep into the += below, wiping the cone while the dim above has
 	 * already landed -- a dark scene with no beam. Desktop drivers commonly flush
@@ -3098,14 +3494,27 @@ int g_PsxFogToBlack = 0;
 	 * correctly on one backend and not the other. Guard the degenerate case. */\
 	"				vec3 flDirRaw = u_flDir;\n"\
 	"				vec3 flDir = (dot(flDirRaw, flDirRaw) > 1e-12) ? normalize(flDirRaw) : vec3(0.0, 0.0, 1.0);\n"\
-	"				vec3 flOrigin = (u_flStyle > 0) ? (u_flLightPos - flDir * 39.0) : u_flLightPos;\n"\
+	"				vec3 flOrigin = (u_flStyle > 0 && u_flashlightOn < 2) ? (u_flLightPos - flDir * 39.0) : u_flLightPos;\n"\
 	"				vec3 L = flOrigin - flP;\n"\
 	"				float d = length(L);\n"\
 	"				L /= max(d, 0.0001);\n"\
 	"				float cone  = smoothstep(u_flOuterCos, u_flInnerCos, dot(-L, flDir));\n"\
 	"				float ndl = 1.0;\n"\
 	"				float atten;\n"\
-	"				if (u_flStyle > 0) {\n"\
+	/* u_flashlightOn 2 = a flame (the match in the alley): light every way from its position, falling off with distance and with the turn of the surface. */\
+	"				if (u_flashlightOn > 1) {\n"\
+	"					vec3 ptN = cross(dFdx(flP), dFdy(flP));\n"\
+	"					float ptLen = length(ptN);\n"\
+	"					ptN = (ptLen > 1e-9) ? ptN / ptLen : vec3(0.0, 0.0, -1.0);\n"\
+	"					if (dot(ptN, flP) > 0.0) ptN = -ptN;\n"\
+	/* A character lit per pixel carries a smooth normal (v_ppN, pointing inward): the face normal gave each of its few polygons one flat brightness under the flame. */\
+	"					if (v_ppN.w >= 16.0 && dot(v_ppN.xyz, v_ppN.xyz) > 1e-6) ptN = -normalize(v_ppN.xyz);\n"\
+	"					cone = 1.0;\n"\
+	"					ndl = 0.25 + 0.75 * max(dot(ptN, L), 0.0);\n"\
+	"					float ptQ = clamp(d / u_flRange, 0.0, 1.0);\n"\
+	"					atten = 1.0 - ptQ * ptQ;\n"\
+	"					atten = atten * atten / (1.0 + d * d / 40000.0);\n"\
+	"				} else if (u_flStyle > 0) {\n"\
 	"					cone = cone * (2.0 - cone);\n"\
 	/* Classic center-beam distance envelope derived from SH1's func_80057658 at full Q12 flashlight strength: its GTE projection reduces to a capped 1/d term plus a thresholded 1/d^2 term, normalized by the room-light cap. */\
 	"					float attenD = d * 2.0;\n"\
@@ -3123,9 +3532,34 @@ int g_PsxFogToBlack = 0;
 	"					ndl = 0.15 + 0.85 * max(dot(N, L), 0.0);\n"\
 	"					atten = clamp(1.0 - d / u_flRange, 0.0, 1.0);\n"\
 	"				}\n"\
+	/* PBR normal map (a loose replacement's "_n" image): the surface's frame comes from its own screen-space derivatives (Schüler's cotangent frame), signed so a mirrored or back-facing triangle does not turn its bumps inside out. Applied as the ratio to the face's own angle, so every flashlight style keeps its own falloff and only gains the relief. */\
+	"#ifdef SH_PBR\n"\
+	"				vec3 pbrN = vec3(0.0, 0.0, -1.0);\n"\
+	"				if (u_pbr > 0) {\n"\
+	"					vec3 pdx = dFdx(flP), pdy = dFdy(flP);\n"\
+	"					vec3 gN = cross(pdx, pdy);\n"\
+	"					gN = (dot(gN, gN) > 1e-12) ? normalize(gN) : vec3(0.0, 0.0, -1.0);\n"\
+	"					if (dot(gN, flP) > 0.0) gN = -gN;\n"\
+	"					vec2 tdx = dFdx(pbrUv), tdy = dFdy(pbrUv);\n"\
+	"					vec3 pyPerp = cross(pdy, gN), pxPerp = cross(gN, pdx);\n"\
+	"					float pSign = (dot(pdx, pyPerp) < 0.0) ? -1.0 : 1.0;\n"\
+	"					vec3 pT = (pyPerp * tdx.x + pxPerp * tdy.x) * pSign;\n"\
+	"					vec3 pB = (pyPerp * tdx.y + pxPerp * tdy.y) * pSign;\n"\
+	"					float pInv = inversesqrt(max(max(dot(pT, pT), dot(pB, pB)), 1e-30));\n"\
+	/* Green up (the OpenGL convention): up in the image is toward smaller v. */\
+	"					pbrN = normalize(pT * (pInv * pbrTN.x) - pB * (pInv * pbrTN.y) + gN * pbrTN.z);\n"\
+	"					float pb0 = max(dot(gN, L), 0.0), pb1 = max(dot(pbrN, L), 0.0);\n"\
+	"					ndl *= (0.15 + 0.85 * pb1) / (0.15 + 0.85 * pb0);\n"\
+	"				}\n"\
+	"#endif\n"\
 	/* Bilinearly interpolated 3x3 PCF avoids kernel jumps as the projected receiver crosses shadow texels. */\
 	"				float shadow = 1.0;\n"\
-	"				if (u_shadowOn > 0) {\n"\
+	"#ifndef SH_LEAN\n"\
+	/* u_shadowOn: low two bits 1 = shadow map, 2 = ray traced (alpha of u_rtTex, the tracer's image for this frame); +4 = that image's rgb holds reflections. */\
+	"				int shMode = RT_MODE - (RT_MODE / 4) * 4;\n"\
+	"				if (shMode == 2) {\n"\
+	"					shadow = RT_MINE ? 1.0 - u_shadowStrength * (1.0 - RT_READ.a) : 1.0;\n"\
+	"				} else if (shMode == 1) {\n"\
 	/* Perspective-correct shadow receiver (PR#8): correctness for BOTH styles -- same shadow shapes, just stable under motion. */\
 	"					vec3 flShadowP = v_shadowViewPos.xyz / max(v_shadowViewPos.w, 1e-9);\n"\
 	"					vec3 flPs = flShadowP + L * (u_shadowNormalOffset * d);\n"\
@@ -3144,7 +3578,7 @@ int g_PsxFogToBlack = 0;
 	"							}\n"\
 	"							float recvLin = (u_shadowFadeDist > 0.0) ? shLinDepth(luv.z) : 0.0;\n"\
 	"							float occ = 0.0;\n"\
-	"							vec2 texelPos = luv.xy / u_shadowTexel - vec2(0.5);\n"\
+	"							vec2 texelPos = luv.xy / u_shadowTexel.x - vec2(0.5);\n"\
 	"							vec2 texelBase = floor(texelPos);\n"\
 	"							vec2 texelFrac = fract(texelPos);\n"\
 	"							for (int sy = -1; sy <= 2; sy++) {\n"\
@@ -3152,7 +3586,7 @@ int g_PsxFogToBlack = 0;
 	"								for (int sx = -1; sx <= 2; sx++) {\n"\
 	"									float wx = (sx == -1) ? (1.0 - texelFrac.x) : ((sx == 2) ? texelFrac.x : 1.0);\n"\
 	"									float weight = wx * wy;\n"\
-	"									vec2 suv = (texelBase + vec2(float(sx), float(sy)) + vec2(0.5)) * u_shadowTexel;\n"\
+	"									vec2 suv = (texelBase + vec2(float(sx), float(sy)) + vec2(0.5)) * u_shadowTexel.x;\n"\
 	"									float sd = texture2D(u_shadowTex, suv).r;\n"\
 	"									float receiverDepth = luv.z + dzdu * (suv.x - luv.x) + dzdv * (suv.y - luv.y);\n"\
 	"									if (receiverDepth - u_shadowBias > sd) {\n"\
@@ -3169,15 +3603,49 @@ int g_PsxFogToBlack = 0;
 	"						}\n"\
 	"					}\n"\
 	"				}\n"\
+	"#endif\n"\
 	/* v_fade >= 2 marks the player's own body (game side, +2 on his fade). His
 	 * flashlight sits on his chest, so nothing of him behind that point can be in
 	 * its beam; the classic style's pulled-back origin and the wide sized cones
 	 * otherwise reach his head and shoulders. The backs of his legs facing away
 	 * from the beam stay lit on purpose: the PSX lights them too. */\
 	"				float flFade = v_fade;\n"\
-	"				if (flFade > 1.5) { flFade -= 2.0; cone *= smoothstep(0.0, 16.0, dot(flP - u_flLightPos, flDir)); }\n"\
+	"				if (flFade > 1.5) { flFade -= 2.0; if (u_flashlightOn < 2) cone *= smoothstep(0.0, 16.0, dot(flP - u_flLightPos, flDir)); }\n"\
 	"				vec3 fl = u_flColor * (cone * atten * ndl * shadow);\n"\
 	"				fragColor.rgb += flAlbedo * fl * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
+	/* Bounce light: the beam off what it lights, onto opaque world surfaces (the tracer leaves mirrors and characters out). Tinted by this surface like the beam itself. */\
+	"#ifndef SH_LEAN\n"\
+	"				if (u_shadowOn >= 128 && v_texcoord.w <= 1.5 && v_geom3d > 0.5) {\n"\
+	"					float giG = texelFetch(u_rtGbuf, RT_PX, 0).a;\n"\
+	"					if ((giG > 0.9 && giG < 1.004) || giG >= 8.0) fragColor.rgb += flAlbedo * texelFetch(u_rtGi, RT_PX, 0).rgb * (1.0 - clamp(flFade, 0.0, 1.0));\n"\
+	"				}\n"\
+	"#endif\n"\
+	/* A surface listed in rt_materials.txt gleams where the light catches it: a highlight from the flashlight or the flame, as tight as its roughness allows and as strong as its strength. Seen from above in the dark, its reflection holds only the unlit ceiling, and the gleam is what reads as metal or a wet floor. Water has its own look and goes without. */\
+	"#ifndef SH_LEAN\n"\
+	"				if (v_texcoord.w > 1.5 && v_texcoord.w < 128.0) {\n"\
+	"					float spTag = floor(v_texcoord.w * 0.5);\n"\
+	"					float spStr = (spTag - floor(spTag / 16.0) * 16.0) / 15.0;\n"\
+	"					float spRough = (floor(spTag / 16.0) - floor(spTag / 64.0) * 4.0) / 3.0;\n"\
+	"					vec3 spN = cross(dFdx(flP), dFdy(flP));\n"\
+	"					spN = (dot(spN, spN) > 1e-12) ? normalize(spN) : vec3(0.0, 0.0, -1.0);\n"\
+	"					if (dot(spN, flP) > 0.0) spN = -spN;\n"\
+	"					vec3 spH = normalize(L + normalize(-flP));\n"\
+	"					float spShin = mix(256.0, 12.0, spRough);\n"\
+	"					float sp = pow(max(dot(spN, spH), 0.0), spShin) * (spShin + 8.0) / 25.0;\n"\
+	"					fragColor.rgb += u_flColor * (cone * atten * shadow * spStr * sp * 0.5 * (1.0 - clamp(flFade, 0.0, 1.0)));\n"\
+	"				}\n"\
+	"#endif\n"\
+	/* PBR roughness and metal (a loose replacement's "_orm" image): the flashlight's highlight, normalised Blinn-Phong at the exponent GGX's roughness maps to, tinted by the surface where it is metal. */\
+	"#ifdef SH_PBR\n"\
+	"				if (u_pbr >= 2) {\n"\
+	"					float pr = clamp(pbrOrm.g, 0.04, 1.0);\n"\
+	"					float pShin = min(2.0 / (pr * pr * pr * pr) - 2.0, 2048.0);\n"\
+	"					vec3 pH = normalize(L + normalize(-flP));\n"\
+	"					float pSp = pow(max(dot(pbrN, pH), 0.0), pShin) * (pShin + 8.0) / 25.13;\n"\
+	"					vec3 pF0 = mix(vec3(0.04), flAlbedo, pbrOrm.b);\n"\
+	"					fragColor.rgb += u_flColor * pF0 * (cone * atten * shadow * pSp * max(dot(pbrN, L), 0.0) * (1.0 - clamp(flFade, 0.0, 1.0)));\n"\
+	"				}\n"\
+	"#endif\n"\
 	"			}\n"\
 	"		}\n"\
 	/* Other players' flashlights: the modern cone without shadows, added on top\
@@ -3197,6 +3665,52 @@ int g_PsxFogToBlack = 0;
 	"			}\n"\
 	"			fragColor.rgb += flAlbedo * plSum * (1.0 - clamp(v_fade, 0.0, 1.0));\n"\
 	"		}\n"\
+	/* Ray-traced reflection on a tagged surface (v_texcoord.w carries the tag above the dither bit). Weak head-on and strong at a glancing angle, except on a full mirror. */\
+	"#ifndef SH_LEAN\n"\
+	"		bool rtPbr = false;\n"\
+	"#ifdef SH_PBR\n"\
+	"		rtPbr = u_pbr >= 2 && pbrOrm.g < 0.8 && v_texcoord.w < 128.0;\n"\
+	"#endif\n"\
+	"		if (RT_MODE > 3 && (v_texcoord.w > 1.5 || rtPbr) && v_shadowViewPos.w > 0.0) {\n"\
+	"			float rtTag = floor(v_texcoord.w * 0.5);\n"\
+	"			float rtStrength = (rtTag - floor(rtTag / 16.0) * 16.0) / 15.0;\n"\
+	"			vec3 rtP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
+	"			vec3 rtN = cross(dFdx(rtP), dFdy(rtP));\n"\
+	"			float rtLen = length(rtN);\n"\
+	"			float rtFacing = (rtLen > 1e-9) ? abs(dot(rtN / rtLen, normalize(rtP))) : 1.0;\n"\
+	"			float rtFresnel = 0.45 + 0.55 * pow(1.0 - rtFacing, 2.0);\n"\
+	/* Water's angle is the tracer's to weigh, by the one level normal it mirrors with: taken per triangle here, each triangle of the surface reflected at its own strength and showed its outline. */\
+	"			if (rtTag >= 64.0) rtFresnel = 1.0;\n"\
+	"			float rtWeight = rtStrength * mix(rtFresnel, 1.0, smoothstep(0.85, 1.0, rtStrength));\n"\
+	/* With a roughness/metal map the surface says for itself how much it mirrors: Schlick's curve from its own F0 (4% where it is not metal, its colour where it is), less as it gets rougher. A tag still counts, held back where the map says rough. Metal tints what it mirrors. */\
+	"			vec3 rtTint = vec3(1.0);\n"\
+	"#ifdef SH_PBR\n"\
+	"			if (u_pbr >= 2) {\n"\
+	"				float rtS = 1.0 - pbrOrm.g;\n"\
+	/* The colour here is already dimmed by the room's vertex light, so metal takes its hue alone and mirrors at full strength. */\
+	"				vec3 rtHue = flAlbedo / max(max(flAlbedo.r, max(flAlbedo.g, flAlbedo.b)), 1e-4);\n"\
+	"				vec3 rtF0 = mix(vec3(0.04), rtHue, pbrOrm.b);\n"\
+	"				vec3 rtF = rtF0 + (1.0 - rtF0) * pow(1.0 - rtFacing, 5.0);\n"\
+	"				float rtFm = max(rtF.r, max(rtF.g, rtF.b));\n"\
+	"				rtTint = rtF / max(rtFm, 1e-4);\n"\
+	"				rtWeight = max(rtWeight * rtS, rtS * rtS * rtFm);\n"\
+	"			}\n"\
+	"#endif\n"\
+	/* A reflection is read only where the tracer made one. Between two quads of a surface the receiver pass can leave a hairline it did not cover, holding the floor beneath and so occlusion, not a reflection: the nearest neighbour that holds one stands in. */\
+	"			ivec2 rtQ = RT_PX;\n"\
+	"			if (texelFetch(u_rtGbuf, rtQ, 0).a < 1.004) {\n"\
+	"				ivec2 rtS = textureSize(u_rtTex, 0) - ivec2(1);\n"\
+	"				ivec2 rtN[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));\n"\
+	"				for (int k = 0; k < 4; k++) { ivec2 q = clamp(rtQ + rtN[k], ivec2(0), rtS); if (texelFetch(u_rtGbuf, q, 0).a > 1.004) { rtQ = q; break; } }\n"\
+	"			}\n"\
+	"			vec3 rtCol = (texelFetch(u_rtGbuf, rtQ, 0).a > 1.004) ? texelFetch(u_rtTex, rtQ, 0).rgb * rtTint : vec3(0.0);\n"\
+	/* Water ripples in the tracer: its mirror rays leave a surface bent by the game's own wave tile (rt_trace.comp). */\
+	/* u_shadowOn 12 and up: the reflection alone, for the additive layer a blended surface gets it in (DrawSplit); 16 and up is the part of it under the surface's own blend, 12 the part over. */\
+	/* Water is not glass: what it mirrors comes back through the murk, brown-green and a little dimmer. */\
+	"			if (rtTag >= 64.0) rtCol = rtCol * vec3(0.92, 0.88, 0.68);\n"\
+	"			fragColor.rgb = (RT_MODE >= 12) ? rtCol * rtWeight * ((RT_MODE >= 16) ? 0.25 : 0.75) : mix(fragColor.rgb, rtCol, rtWeight);\n"\
+	"		}\n"\
+	"#endif\n"\
 	"		float fogAmt = clamp(v_fogAmount * u_fogStrength, 0.0, 1.0);\n"\
 	/* Plain PSX fog: the ramp reaches full fog at the map's fog distance and the
 	 * world is culled on its nearest vertex past it, so nothing drawn sits short
@@ -3246,6 +3760,15 @@ int g_PsxFogToBlack = 0;
 	"		u_untextured = (v_texfmt > 3.5) ? 1 : 0;\n"\
 	"		if (u_untextured > 0)\n"\
 	"			fragColor = lut(vec2(1.0));\n"\
+	"#ifdef SH_POOL_ARRAY\n"\
+	"		else if (v_texfmt > 2.5) {\n"\
+	"			fragColor = PoolTextureSample(v_texcoord.xy);\n"\
+	/* The 32-bit program scales alpha by v_color.a before the tail scales it
+	 * again, and leaves an additive prim at 1.0 where the tail below maps 0.5
+	 * there. */\
+	"			fragColor.a = (u_fogToBlack > 0) ? 0.5 : v_color.a;\n"\
+	"		}\n"\
+	"#endif\n"\
 	"		else {\n"\
 	GPU_FRAGMENT_FILTERED_SAMPLE\
 	"		}\n"\
@@ -3255,11 +3778,19 @@ int g_PsxFogToBlack = 0;
 	/* bilinearFilter is the GATE (0 = off, 1 = 3D geometry only, 2 = this whole
 	 * frame); u_anisoTaps chooses HOW to filter once it passes. Keeping the two
 	 * separate is why anisotropic needs no new gate logic. */\
-	"		if((bilinearFilter == 1 && v_geom3d > 0.5) || bilinearFilter >= 2)\n"\
+	"#ifdef SH_LEAN\n"\
+	"		fragColor = NearestTextureSample(v_texcoord.xy);\n"\
+	"#else\n"\
+	/* A reflective surface is whole to the ray tracer and to its reflection layer (u_shadowOn 3 and 12+): the sewer water's animated tile is mostly holes, and its reflection came out as the tile's specks. No texel is read, so none is discarded. */\
+	/* In the reflection layer the alpha is that of a blended texel (STP set): the additive blend keeps what is under it only for those, and a solid one replaced the water's own tile with the reflection. */\
+	"		if ((RT_MODE == 3 || RT_MODE >= 12) && v_texcoord.w > 1.5)\n"\
+	"			fragColor = vec4(1.0, 1.0, 1.0, (RT_MODE >= 12) ? 0.5 : 1.0);\n"\
+	"		else if((bilinearFilter == 1 && v_geom3d > 0.5) || bilinearFilter >= 2)\n"\
 	"			fragColor = (u_anisoTaps > 1.0) ? AnisoTextureSample(v_texcoord.xy)\n"\
 	"			                                : BilinearTextureSample(v_texcoord.xy);\n"\
 	"		else\n"\
-	"			fragColor = NearestTextureSample(v_texcoord.xy);\n"
+	"			fragColor = NearestTextureSample(v_texcoord.xy);\n"\
+	"#endif\n"
 
 #define GPU_FRAGMENT_TAIL \
 	/* Untextured prims bind a 1x1 white placeholder, which decodes through the
@@ -3386,7 +3917,28 @@ const char* gte_shader_32_rgba =
 	"#ifdef VERTEX\n"
 	GTE_VERTEX_SHADER
 	"#else\n"
+	"#define SH_PBR\n"
 	"	uniform sampler2D s_texture;\n"\
+	/* u_pbr: +1 a normal map on s_pbrN, +2 an occlusion/roughness/metal map on s_pbrOrm (GR_SetPbrTextures). */\
+	"	uniform int u_pbr;\n"\
+	"	uniform sampler2D s_pbrN;\n"\
+	"	uniform sampler2D s_pbrOrm;\n"\
+	/* u_pbrDepth > 0: the alpha of s_pbrN is a height map (1 = the surface, 0 = that many view units below it). */\
+	"	uniform float u_pbrDepth;\n"\
+	/* The mapped normal at a fragment, in the space P is in: the frame comes from the surface's own screen-space derivatives (the cotangent frame), signed so a mirrored or back-facing triangle keeps its bumps the right way out. Green up: up in the image is toward smaller v. */\
+	"	vec3 PbrNormal(vec3 P, vec2 uv, vec3 tn) {\n"\
+	"		vec3 pdx = dFdx(P), pdy = dFdy(P);\n"\
+	"		vec3 gN = cross(pdx, pdy);\n"\
+	"		gN = (dot(gN, gN) > 1e-12) ? normalize(gN) : vec3(0.0, 0.0, -1.0);\n"\
+	"		if (dot(gN, P) > 0.0) gN = -gN;\n"\
+	"		vec2 tdx = dFdx(uv), tdy = dFdy(uv);\n"\
+	"		vec3 pyPerp = cross(pdy, gN), pxPerp = cross(gN, pdx);\n"\
+	"		float pSign = (dot(pdx, pyPerp) < 0.0) ? -1.0 : 1.0;\n"\
+	"		vec3 pT = (pyPerp * tdx.x + pxPerp * tdy.x) * pSign;\n"\
+	"		vec3 pB = (pyPerp * tdx.y + pxPerp * tdy.y) * pSign;\n"\
+	"		float pInv = inversesqrt(max(max(dot(pT, pT), dot(pB, pB)), 1e-30));\n"\
+	"		return normalize(pT * (pInv * tn.x) - pB * (pInv * tn.y) + gN * tn.z);\n"\
+	"	}\n"\
 	"	uniform int bilinearFilter;\n"\
 	"	uniform float u_ditherForce;\n"\
 	"	uniform vec2 u_ditherScale;\n"\
@@ -3444,6 +3996,48 @@ const char* gte_shader_32_rgba =
 	 * own native texel — full hires detail within the cell, zero cross-cell
 	 * bleed at cell edges. (0,0) = free linear, no clamp (no-override path). */
 	"		vec2 uvn = v_texcoord.xy + u_texOffset;\n"\
+	"		vec2 uvFlat = uvn;\n"\
+	/* Parallax occlusion: walk the line of sight down through the height map and draw the texel it lands on. The step across the texture per unit of depth comes from the same screen-space frame the normal map uses. Fewer steps looking straight on, where the line barely moves. Held inside the image, which for a piece is the picture itself. */\
+	"		if (u_pbrDepth > 0.0 && v_shadowViewPos.w > 0.0) {\n"\
+	"			vec3 poP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
+	"			vec3 poDx = dFdx(poP), poDy = dFdy(poP);\n"\
+	"			vec3 poN = cross(poDx, poDy);\n"\
+	"			vec2 poUv = uvn * texelSize;\n"\
+	"			vec2 poTdx = dFdx(poUv), poTdy = dFdy(poUv);\n"\
+	"			float poDet = dot(poDx, cross(poDy, poN));\n"\
+	"			if (dot(poN, poN) > 1e-12 && abs(poDet) > 1e-12) {\n"\
+	"				vec3 poGu = (cross(poDy, poN) * poTdx.x + cross(poN, poDx) * poTdy.x) / poDet;\n"\
+	"				vec3 poGv = (cross(poDy, poN) * poTdx.y + cross(poN, poDx) * poTdy.y) / poDet;\n"\
+	"				poN = normalize(poN);\n"\
+	"				if (dot(poN, poP) > 0.0) poN = -poN;\n"\
+	"				vec3 poV = normalize(poP);\n"\
+	"				float poCos = max(-dot(poV, poN), 0.2);\n"\
+	"				vec3 poIn = (poV + poN * dot(-poV, poN)) * (u_pbrDepth / poCos);\n"\
+	"				vec2 poSpan = vec2(dot(poGu, poIn), dot(poGv, poIn));\n"\
+	"				float poSteps = floor(mix(24.0, 8.0, poCos));\n"\
+	"				vec2 poStep = poSpan / poSteps;\n"\
+	"				vec2 poAt = poUv;\n"\
+	"				float poRay = 0.0, poSurf = 1.0 - textureGrad(s_pbrN, poAt, poTdx, poTdy).a;\n"\
+	"				for (int i = 0; i < 24; i++) {\n"\
+	"					if (poRay >= poSurf) break;\n"\
+	"					poAt = clamp(poAt + poStep, vec2(0.0), vec2(1.0));\n"\
+	"					poRay += 1.0 / poSteps;\n"\
+	"					poSurf = 1.0 - textureGrad(s_pbrN, poAt, poTdx, poTdy).a;\n"\
+	"				}\n"\
+	/* Then halve the last step a few times onto the surface: the walk alone left the edge of every step in the picture. */\
+	"				if (poRay > 0.0) {\n"\
+	"					vec2 poHalf = poStep * 0.5;\n"\
+	"					float poHalfRay = 0.5 / poSteps;\n"\
+	"					poAt -= poHalf; poRay -= poHalfRay;\n"\
+	"					for (int i = 0; i < 5; i++) {\n"\
+	"						poHalf *= 0.5; poHalfRay *= 0.5;\n"\
+	"						if (poRay >= 1.0 - textureGrad(s_pbrN, poAt, poTdx, poTdy).a) { poAt -= poHalf; poRay -= poHalfRay; }\n"\
+	"						else { poAt += poHalf; poRay += poHalfRay; }\n"\
+	"					}\n"\
+	"				}\n"\
+	"				uvn = clamp(poAt, vec2(0.0), vec2(1.0)) / texelSize;\n"\
+	"			}\n"\
+	"		}\n"\
 	"		vec2 cell = floor(uvn);\n"\
 	"		vec2 tc = (cell + clamp(uvn - cell, u_hiresHalf, vec2(1.0) - u_hiresHalf)) * texelSize;\n"\
 	/* Filtering off for this prim class (0 = whole 2D/menu frame, 1 = 3D frame but
@@ -3471,6 +4065,12 @@ const char* gte_shader_32_rgba =
 	 * fade: the fog-faded bullet decals dissolve instead of darkening.
 	 * Applied after the discard so the cutout shape is unchanged. */\
 	"		fragColor.a *= v_color.a;\n"\
+	/* The frame comes from the unclamped coordinate: tc holds still near each native texel's edge (u_hiresHalf), and its derivatives jumped there in a comb of streaks. */\
+	"		vec2 pbrUv = uvFlat * texelSize;\n"\
+	"		vec3 pbrTN = vec3(0.0, 0.0, 1.0);\n"\
+	"		vec3 pbrOrm = vec3(1.0, 1.0, 0.0);\n"\
+	"		if (u_pbr - (u_pbr / 2) * 2 == 1) pbrTN = texture2D(s_pbrN, tc).rgb * 2.0 - 1.0;\n"\
+	"		if (u_pbr >= 2) { pbrOrm = texture2D(s_pbrOrm, tc).rgb; fragColor.rgb *= pbrOrm.r; }\n"\
 	GPU_LIT_TAIL\
 	GPU_DITHERING_NO_VCOLOR\
 	"		if (u_fogToBlack > 0) fragColor.a = 1.0;\n"\
@@ -3517,9 +4117,32 @@ int GR_Shader_CheckProgramStatus(GLuint program)
 	return 0;
 }
 
+/* Texture pool array. g_PsxPoolArray is set by the host before the shaders are
+ * built; g_PsxPoolArrayTex is the GL_TEXTURE_2D_ARRAY it fills (hires_override.c).
+ * Units 3-5 belong to the replacement character meshes. */
+#define PSYX_POOL_ARRAY_UNIT 6
+#define PSYX_PBR_NORMAL_UNIT 8
+#define PSYX_PBR_ORM_UNIT    9
+extern "C" { int g_PsxPoolArray = 0; unsigned int g_PsxPoolArrayTex = 0; }
+
+void GR_BindPoolArray(void)
+{
+#if defined(GL_TEXTURE_2D_ARRAY) && !defined(ES2_SHADERS)
+	if (g_PsxPoolArrayTex == 0)
+		return;
+	glActiveTexture(GL_TEXTURE0 + PSYX_POOL_ARRAY_UNIT);
+	glBindTexture(GL_TEXTURE_2D_ARRAY, g_PsxPoolArrayTex);
+	glActiveTexture(GL_TEXTURE0);
+#endif
+}
+
 ShaderID GR_Shader_Compile(const char* source)
 {
 #if defined(ES2_SHADERS)
+	/* No sampler2DArray in GLSL ES 1.00; the host would otherwise still fill the
+	 * array and stamp prims with layers no shader here can read. */
+	g_PsxPoolArray = 0;
+
 	const char* GLSL_HEADER_VERT =
 		"#version 100\n"
 		"precision highp int;\n"
@@ -3715,6 +4338,28 @@ ShaderID GR_Shader_Compile(const char* source)
 #endif
 
 	{
+		/* The VRAM atlas and the decode table are NEAREST with one level, so an
+		 * explicit level 0 reads the same texel -- and without an implicit
+		 * gradient the sample may sit inside a real branch on Direct3D. */
+#if defined(ES2_SHADERS)
+		const char* tex0 = "#define SH_TEX0(s, uv) texture2D(s, uv)\n";
+#else
+		const char* tex0 = "#define SH_TEX0(s, uv) textureLod(s, uv, 0.0)\n";
+#endif
+		strcat(extra_vs_defines, tex0);
+		strcat(extra_fs_defines, tex0);
+		if (s_compileLean)
+			strcat(extra_fs_defines, "#define SH_LEAN\n");
+#if !defined(ES2_SHADERS)
+		if (g_PsxPoolArray)
+		{
+			strcat(extra_vs_defines, "#define SH_POOL_ARRAY\n");
+			strcat(extra_fs_defines, "#define SH_POOL_ARRAY\n");
+		}
+#endif
+	}
+
+	{
 		char affineDef[128];
 		snprintf(affineDef, sizeof(affineDef), "#define AFFINE_VARYING %s%svarying\n",
 			tcNoPerspective, SH_TC_CENTROID);
@@ -3773,10 +4418,12 @@ ShaderID GR_Shader_Compile(const char* source)
 
 	GLint sampler = 0;
 	GLint lutSampler = 2;
+	GLint poolSampler = PSYX_POOL_ARRAY_UNIT;
 	glUseProgram(program);
 	glUniform1iv(glGetUniformLocation(program, "s_texture"), 1, &sampler);
 	/* Shaders without the decode table return location -1, where this is a no-op. */
 	glUniform1iv(glGetUniformLocation(program, "s_rgLut"), 1, &lutSampler);
+	glUniform1iv(glGetUniformLocation(program, "s_poolArray"), 1, &poolSampler);
 	glUseProgram(0);
 	g_PreviousShader = (ShaderID)-1;
 
@@ -3978,6 +4625,17 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->fbStpLoc = glGetUniformLocation(sh->shader, "u_fbStp");
 	sh->texOffsetLoc = glGetUniformLocation(sh->shader, "u_texOffset");
 	sh->hiresHalfLoc = glGetUniformLocation(sh->shader, "u_hiresHalf");
+	sh->pbrLoc = glGetUniformLocation(sh->shader, "u_pbr");
+	sh->pbrDepthLoc = glGetUniformLocation(sh->shader, "u_pbrDepth");
+	if (sh->pbrLoc != -1)
+	{
+		GLint prevProg = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+		glUseProgram(sh->shader);
+		glUniform1i(glGetUniformLocation(sh->shader, "s_pbrN"), PSYX_PBR_NORMAL_UNIT);
+		glUniform1i(glGetUniformLocation(sh->shader, "s_pbrOrm"), PSYX_PBR_ORM_UNIT);
+		glUseProgram(prevProg);
+	}
 	sh->fogColorLoc = glGetUniformLocation(sh->shader, "u_fogColor");
 	sh->voidProbeLoc = glGetUniformLocation(sh->shader, "u_voidProbe");
 	sh->fogToBlackLoc = glGetUniformLocation(sh->shader, "u_fogToBlack");
@@ -4032,10 +4690,20 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		GLint sloc = glGetUniformLocation(sh->shader, "u_shadowTex");
-		if (sloc != -1)
+		GLint rloc = glGetUniformLocation(sh->shader, "u_rtTex");
+		GLint gloc = glGetUniformLocation(sh->shader, "u_rtGbuf");
+		GLint iloc = glGetUniformLocation(sh->shader, "u_rtGi");
+		if (sloc != -1 || rloc != -1 || gloc != -1 || iloc != -1)
 		{
 			glUseProgram(sh->shader);
-			glUniform1i(sloc, 1);
+			if (sloc != -1)
+				glUniform1i(sloc, 1);
+			if (rloc != -1)
+				glUniform1i(rloc, 3);
+			if (gloc != -1)
+				glUniform1i(gloc, 4);
+			if (iloc != -1)
+				glUniform1i(iloc, 5);
 			glUseProgram(prevProg);
 		}
 	}
@@ -4057,6 +4725,25 @@ void GR_InitialisePSXShaders()
 	GR_CompilePSXShader(&g_gte_shader_16, gte_shader_16);
 	GR_CompilePSXShader(&g_gte_shader_32_rgba, gte_shader_32_rgba);
 	GR_CompilePSXShader(&g_gte_shader_mix, gte_shader_mix);
+	if (g_PsyX_LeanShaders)
+	{
+		GTEShader*  lean[5] = { &s_gte_lean_4, &s_gte_lean_8, &s_gte_lean_16, &s_gte_lean_32_rgba, &s_gte_lean_mix };
+		const char* src[5]  = { gte_shader_4, gte_shader_8, gte_shader_16, gte_shader_32_rgba, gte_shader_mix };
+
+		s_compileLean   = 1;
+		s_leanShadersOk = 1;
+		for (int i = 0; i < 5; i++)
+		{
+			GLint linked = GL_FALSE;
+
+			GR_CompilePSXShader(lean[i], src[i]);
+			glGetProgramiv(lean[i]->shader, GL_LINK_STATUS, &linked);
+			if (linked != GL_TRUE)
+				s_leanShadersOk = 0;
+		}
+		s_compileLean = 0;
+		eprintinfo("[SHADER] lean programs %s\n", s_leanShadersOk ? "built" : "failed to build; full programs only");
+	}
 	{
 		extern int g_PsxMixedShaderOk;
 		GLint linked = GL_FALSE;
@@ -4254,8 +4941,16 @@ int GR_InitialisePSX()
 	return 1;
 }
 
+/* The ortho last installed, so the ray tracer can map view space to its
+ * pixels without asking the driver. */
+static float s_orthoL = 0.0f, s_orthoR = 1.0f, s_orthoB = 1.0f, s_orthoT = 0.0f;
+
 void GR_Ortho2D(float left, float right, float bottom, float top, float znear, float zfar)
 {
+	s_orthoL = left;
+	s_orthoR = right;
+	s_orthoB = bottom;
+	s_orthoT = top;
 	float a = 2.0f / (right - left);
 	float b = 2.0f / (top - bottom);
 	float c = 2.0f / (znear - zfar);
@@ -4460,8 +5155,38 @@ static void GR_PpLitUniforms(GLuint prog)
 	if (p->loc[9] >= 0) glUniform1i(p->loc[9], b.hero[3] > 0.0f ? 1 : 0);
 }
 
+/* The lean twin of a full program when this split would take neither the
+ * filtered-sampling path nor the shadow map. Both conditions are the ones the
+ * uniform pushes below evaluate, so the two programs draw the same pixels. */
+static GTEShader* GR_LeanShaderFor(GTEShader* shader)
+{
+	int filterGate, shadowOn;
+
+	if (!s_leanShadersOk || !g_PsyX_LeanShaders)
+		return shader;
+	filterGate = g_PsxSplitIsGlyph       ? 0
+	           : g_PsxDitherSuppressed ? (g_cfg_menuFilter ? 2 : 0)
+	                                   : ((g_cfg_textureFilter > 0) ? 1 : 0);
+	shadowOn   = GR_ShadowMode();
+	if (shadowOn)
+		return shader;
+	if (shader == &g_gte_shader_32_rgba)
+		return &s_gte_lean_32_rgba;
+	if (filterGate != 0)
+		return shader;
+	if (shader == &g_gte_shader_4)   return &s_gte_lean_4;
+	if (shader == &g_gte_shader_8)   return &s_gte_lean_8;
+	if (shader == &g_gte_shader_16)  return &s_gte_lean_16;
+	if (shader == &g_gte_shader_mix) return &s_gte_lean_mix;
+	return shader;
+}
+
 static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShader* shader)
 {
+	shader = GR_LeanShaderFor(shader);
+	u_pbrLoc = -1;
+	u_pbrDepthLoc = -1;
+
 	switch (texFormat)
 	{
 	case TF_4_BIT:
@@ -4604,6 +5329,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		break;
 	case TF_32_BIT_RGBA:
 		GR_SetShader(shader->shader);
+		u_pbrLoc = shader->pbrLoc;
+		u_pbrDepthLoc = shader->pbrDepthLoc;
 		/* Upstream 5b70144: the 32-bit RGBA (hi-res override) path now honours
 		 * menu_filter, so this must be the shader's REAL bilinearFilter location
 		 * rather than -1. Read it off the parameterised shader so the modern-mesh
@@ -4696,7 +5423,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 	 * touches the spotlight branch (and the vsz>0 gate also keeps it off). */
 	if (u_flashlightOnLoc != -1)
 		UC_1i(u_flashlightOnLoc,
-		            (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? 1 : 0);
+		            (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? (g_PsyX_FlashlightPoint ? 2 : 1) : 0);
 	/* Untextured splits bind g_whiteTexture; tell the lit tail so the beam's
 	 * albedo falls back to the vertex-lit color instead of full white. Keyed on
 	 * the caller's texture, not g_lastBoundTexture — this block runs before the
@@ -4760,7 +5487,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			UC_1f(u_flOuterCosLoc, flOuter);
 	}
 	if (u_flRangeLoc != -1)
-		UC_1f(u_flRangeLoc, g_PsyX_FlashlightRange);
+		UC_1f(u_flRangeLoc, g_PsyX_FlashlightPoint ? g_PsyX_FlashlightPointRange : g_PsyX_FlashlightRange);
 	{
 		const int plCount = g_PsyX_PartnerLightCount < 0 ? 0 : (g_PsyX_PartnerLightCount > PSYX_PARTNER_LIGHTS_MAX ? PSYX_PARTNER_LIGHTS_MAX : g_PsyX_PartnerLightCount);
 		if (u_plCountLoc != -1)
@@ -4789,9 +5516,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		 * right; the pre-pass simply stops refreshing it. The cone's own gate
 		 * (u_flashlightOn) still turns everything off where the flashlight
 		 * itself is inactive. */
-		int shadowOn = (g_PsyX_UseFlashlightShadows && g_PsyX_UsePerPixelFlashlight &&
-		                g_PsyX_FlashlightActive && g_shadowDepthTex != 0 &&
-		                !g_PsxPresentLastFrame) ? 1 : 0;
+		int shadowOn = GR_ShadowMode();
 		/* shadowOn is a BINARY whole-scene lighting term: when it drops, every
 		 * shadowed surface becomes lit and the frame pops brighter. A single
 		 * frame of that reads exactly like the dim-gate flicker already fixed on
@@ -4801,7 +5526,9 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			static int s_prevShadowOn = -1;
 			static int s_shadowLogs   = 0;
 
-			if (shadowOn != s_prevShadowOn && s_shadowLogs < 40)
+			/* 3 is the ray tracer's receiver pass, which alternates with 2 every
+			 * frame by design and is not a flip. */
+			if (shadowOn != 3 && (shadowOn & 3) != (s_prevShadowOn & 3) && s_shadowLogs < 40)
 			{
 				s_shadowLogs++;
 				eprintf("[SHADOWDIAG] shadowOn=%d useShadows=%d perPixel=%d flActive=%d tex=%d allowed=%d freeze=%d\n",
@@ -4810,7 +5537,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 				        g_PsyX_ShadowsAllowed, g_PsxPresentLastFrame);
 			}
 
-			s_prevShadowOn = shadowOn;
+			if (shadowOn != 3)
+				s_prevShadowOn = shadowOn;
 		}
 
 		if (u_shadowOnLoc != -1)
@@ -4830,10 +5558,44 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 			if (u_shadowFadeDistLoc != -1)
 				UC_1f(u_shadowFadeDistLoc, g_PsyX_FlashlightShadowFadeDist);
 			if (u_shadowTexelLoc != -1)
-				UC_2f(u_shadowTexelLoc, 1.0f / (float)PSYX_SHADOW_MAP_SIZE, 1.0f / (float)PSYX_SHADOW_MAP_SIZE);
-			glActiveTexture(GL_TEXTURE1);
-			glBindTexture(GL_TEXTURE_2D, g_shadowDepthTex);
-			glActiveTexture(GL_TEXTURE0);
+			{
+				/* y: twice the size divisor of the tracer's image, plus the ambient occlusion strength (0..1). */
+				const float ao = (shadowOn & 64) ? (g_PsyX_RtAoStrength < 0.0f ? 0.0f : (g_PsyX_RtAoStrength > 1.0f ? 1.0f : g_PsyX_RtAoStrength)) : 0.0f;
+				UC_2f(u_shadowTexelLoc, 1.0f / (float)PSYX_SHADOW_MAP_SIZE, (float)(s_rtImageDiv * 2) + ao);
+			}
+			if ((shadowOn & 3) == 1)
+			{
+				glActiveTexture(GL_TEXTURE1);
+				glBindTexture(GL_TEXTURE_2D, g_shadowDepthTex);
+				glActiveTexture(GL_TEXTURE0);
+			}
+			if (shadowOn != 3 && ((shadowOn & 3) == 2 || shadowOn > 3))
+			{
+				static GLuint s_filtered = 0;
+				const GLuint  mask = (GLuint)PsyX_RT_MaskTexture();
+
+				glActiveTexture(GL_TEXTURE4);
+				glBindTexture(GL_TEXTURE_2D, (GLuint)PsyX_RT_GBufferTexture());
+				glActiveTexture(GL_TEXTURE3);
+				glBindTexture(GL_TEXTURE_2D, mask);
+				if (shadowOn & 128)
+				{
+					glActiveTexture(GL_TEXTURE5);
+					glBindTexture(GL_TEXTURE_2D, (GLuint)PsyX_RT_GiTexture());
+					glActiveTexture(GL_TEXTURE3);
+				}
+				/* Read filtered, for an image smaller than the picture; at
+				 * the picture's own size every read lands on a texel centre. */
+				if (mask != s_filtered)
+				{
+					s_filtered = mask;
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				}
+				glActiveTexture(GL_TEXTURE0);
+			}
 		}
 	}
 
@@ -4999,6 +5761,41 @@ void GR_SetOverrideTextureSize(int width, int height, int offsetX, int offsetY,
 		hh[0] = (hx > 0.5f) ? 0.5f : hx;
 		hh[1] = (hy > 0.5f) ? 0.5f : hy;
 		UC_2fv(u_hiresHalfLoc, hh);
+	}
+}
+
+/* A replacement texture's PBR maps, for the 32-bit program just bound by
+ * GR_SetTexture. Units past the pool array's; 0 binds nothing. */
+/* How deep a height map's black lies under its white, in view units (1/256 m);
+ * 0 turns parallax off. Host: pbr_parallax_depth. */
+extern "C" { float g_PsyX_ParallaxDepth = 6.0f; }
+extern "C" int __attribute__((weak)) HiresOverride_PbrHasHeight(unsigned int nrm)
+{
+	(void)nrm;
+	return 0;
+}
+
+extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
+{
+	if (u_pbrLoc == -1)
+		return;
+	if (nrm != 0)
+	{
+		glActiveTexture(GL_TEXTURE0 + PSYX_PBR_NORMAL_UNIT);
+		glBindTexture(GL_TEXTURE_2D, nrm);
+	}
+	if (orm != 0)
+	{
+		glActiveTexture(GL_TEXTURE0 + PSYX_PBR_ORM_UNIT);
+		glBindTexture(GL_TEXTURE_2D, orm);
+	}
+	if (nrm != 0 || orm != 0)
+		glActiveTexture(GL_TEXTURE0);
+	UC_1i(u_pbrLoc, ((nrm != 0) ? 1 : 0) + ((orm != 0) ? 2 : 0));
+	if (u_pbrDepthLoc != -1)
+	{
+		const float depth = (nrm != 0 && g_PsyX_ParallaxDepth > 0.0f && HiresOverride_PbrHasHeight(nrm)) ? g_PsyX_ParallaxDepth : 0.0f;
+		UC_1f(u_pbrDepthLoc, depth);
 	}
 }
 
@@ -6562,6 +7359,9 @@ static const char* s_shadowDepthShaderSrc =
 	"	v_page_clut.y = floor(pageXY / 16.0) * 256.0 + 0.00025;\n"
 	"	v_page_clut.z = fract(a_position.w / 64.0) + 0.00025;\n"
 	"	v_page_clut.w = floor(a_position.w / 64.0) / 512.0 + 0.00025;\n"
+	"#ifdef SH_POOL_ARRAY\n"
+	"	if (u_smode == 1 && a_position.z >= 16384.0) { v_untex = 0.0; v_texfmt = 3.0; v_page_clut.x = a_position.z - 16384.0; }\n"
+	"#endif\n"
 	"}\n"
 	"#else\n"
 	GPU_FETCH_VRAM_FUNC
@@ -6580,7 +7380,12 @@ static const char* s_shadowDepthShaderSrc =
 	"	} else {\n"
 	"		vec2 rg = samplePSX(v_texcoord.xy);\n"
 	"		if (rg.x + rg.y == 0.0) discard;\n"
+	/* A pool texel casts like the 32-bit path's, where every texel is opaque. */
+	"#ifdef SH_POOL_ARRAY\n"
+	"		if (u_semi > 0 && rg.y * 255.0 > 127.5 && !(v_texfmt > 2.5 && v_texfmt < 3.5)) discard;\n"
+	"#else\n"
 	"		if (u_semi > 0 && rg.y * 255.0 > 127.5) discard;\n"
+	"#endif\n"
 	"	}\n"
 	"	fragColor = vec4(0.0);\n"
 	"}\n"
@@ -6805,8 +7610,36 @@ static void GR_BuildShadowMatrix(void)
 	sh_mul(proj, view, g_shadowLightMatrix);
 }
 
+int GR_RtShadowsActive(void);
+
+void GR_RtReceiverOffset(int on)
+{
+	if (on)
+	{
+		glEnable(GL_POLYGON_OFFSET_FILL);
+		glPolygonOffset(-1.0f, -2.0f);
+	}
+	else
+		glDisable(GL_POLYGON_OFFSET_FILL);
+}
+
+void GR_RtReflLayer(int layer)
+{
+	s_rtReflLayer = layer;
+}
+
+/* This frame's colour pass has reflections to show. */
+int GR_RtReflectionsDrawn(void)
+{
+	return (g_PsyX_UseRtReflections && s_rtReflValid && g_PsxUsePgxp && !s_rtGbufPass && !g_PsxPresentLastFrame) ? 1 : 0;
+}
+
 int GR_FlashlightShadowActive(void)
 {
+	/* A flame shines every way: one shadow map cannot hold that, the ray
+	 * tracer can. Without it the flame lights and casts nothing. */
+	if (g_PsyX_FlashlightPoint && !GR_RtShadowsActive())
+		return 0;
 	/* g_PsyX_ShadowsAllowed is re-armed by the game on every frame the world
 	 * was submitted (see its definition); 2D screens and frozen re-presented
 	 * frames (g_PsxPresentLastFrame) leave it 0 and sample nothing new. */
@@ -6896,7 +7729,386 @@ void GR_ShadowPassEnd(void)
 	glEnable(GL_STENCIL_TEST);
 }
 
+const char* GR_RtShadowStatus(void)
+{
+	if (g_grIsGLES)
+		return "needs the OpenGL renderer (renderer = gl)";
+	if (!g_PsxUsePgxp)
+		return "needs PGXP on";
+	return PsyX_RT_Status();
+}
+
+/* Starts the tracer on first use, so a player who never turns ray tracing on
+ * never loads Vulkan. */
+static int GR_RtReady(void)
+{
+	static int s_reported = 0;
+
+	/* The tracer works from the positions PGXP keeps for each vertex: without
+	 * them a receiver has no place in the scene, and a reflective surface
+	 * drew as a blank sheet. Off with PGXP, back with it. */
+	if (!g_PsxUsePgxp)
+		return 0;
+	if (!g_grIsGLES && PsyX_RT_Init((void* (*)(const char*))SDL_GL_GetProcAddress))
+		return 1;
+	if (!s_reported)
+	{
+		s_reported = 1;
+		eprintf("[RT] ray tracing off: %s\n", GR_RtShadowStatus());
+	}
+	return 0;
+}
+
+/* Starts the tracer now instead of on the first frame that needs it. The
+ * driver compiles the ray query shaders at that point, which can take
+ * seconds the first time; the game calls this at start-up, under a message,
+ * when a ray-traced setting is on. */
+extern "C" int GR_RtWarmUp(void)
+{
+	return GR_RtReady();
+}
+
+int GR_RtShadowsActive(void)
+{
+	return (g_PsyX_UseRtShadows && GR_RtReady()) ? 1 : 0;
+}
+
+/* Reflections do not depend on the flashlight: daylight water reflects too.
+ * They follow the same "the world was drawn this frame" rule as the shadows. */
+int GR_RtReflectionsEnabled(void)
+{
+	return (g_PsyX_UseRtReflections && GR_RtReady()) ? 1 : 0;
+}
+
+int GR_RtAoActive(void)
+{
+	return (g_PsyX_UseRtAo && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
+}
+
+int GR_RtGiActive(void)
+{
+	return (g_PsyX_UseRtGi && g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive && g_PsyX_ShadowsAllowed &&
+	        !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
+}
+
+int GR_RtReflectionsActive(void)
+{
+	return (GR_RtReflectionsEnabled() && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame) ? 1 : 0;
+}
+
+static GLuint GR_RtAtlasCompile(GLenum stage, const char* source)
+{
+	GLuint shader = glCreateShader(stage);
+	GLint  ok = 0;
+
+	glShaderSource(shader, 1, &source, NULL);
+	glCompileShader(shader);
+	glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+	if (!ok)
+	{
+		glDeleteShader(shader);
+		return 0;
+	}
+	return shader;
+}
+
+/* Draws the textures claimed since the last trace into their cells. Desktop GL
+ * only, like the tracer itself, so the shader is plain GLSL 3.30. */
+static void GR_RtAtlasFlush(void)
+{
+	GLuint     atlasTex;
+	GLint      prevVao = 0;
+
+	s_rtAtlasTick++;
+	if (!s_rtAtlasDirty)
+		return;
+	s_rtAtlasDirty = 0;
+
+	atlasTex = (GLuint)PsyX_RT_AtlasTexture();
+	if (atlasTex != 0 && s_rtAtlasProgram == 0)
+	{
+		const GLuint vs = GR_RtAtlasCompile(GL_VERTEX_SHADER,
+			"#version 330 core\n"
+			"out vec2 v_uv;\n"
+			"void main() {\n"
+			"	v_uv = vec2(float(gl_VertexID & 1) * 2.0, float(gl_VertexID >> 1) * 2.0);\n"
+			"	gl_Position = vec4(v_uv * 2.0 - 1.0, 0.0, 1.0);\n"
+			"}\n");
+		const GLuint fs = GR_RtAtlasCompile(GL_FRAGMENT_SHADER,
+			"#version 330 core\n"
+			"uniform sampler2D s_source;\n"
+			"in vec2 v_uv;\n"
+			"out vec4 o_color;\n"
+			"void main() { o_color = texture(s_source, v_uv); }\n");
+
+		if (vs != 0 && fs != 0)
+		{
+			GLint linked = 0;
+
+			s_rtAtlasProgram = glCreateProgram();
+			glAttachShader(s_rtAtlasProgram, vs);
+			glAttachShader(s_rtAtlasProgram, fs);
+			glLinkProgram(s_rtAtlasProgram);
+			glGetProgramiv(s_rtAtlasProgram, GL_LINK_STATUS, &linked);
+			if (!linked)
+			{
+				glDeleteProgram(s_rtAtlasProgram);
+				s_rtAtlasProgram = 0;
+			}
+		}
+		if (vs != 0) glDeleteShader(vs);
+		if (fs != 0) glDeleteShader(fs);
+		if (s_rtAtlasProgram != 0)
+			glGenVertexArrays(1, &s_rtAtlasVAO);
+	}
+	if (atlasTex == 0 || s_rtAtlasProgram == 0)
+	{
+		/* No atlas: forget the claims, so their triangles go untextured
+		 * from the next frame instead of reading a cell nothing filled. */
+		eprintf("[RT] texture atlas unavailable; replacement textures reflect untextured\n");
+		s_rtAtlasFailed = 1;
+		memset(s_rtAtlas, 0, sizeof(s_rtAtlas));
+		return;
+	}
+
+	if (s_rtAtlasFBO == 0 || s_rtAtlasFboTex != atlasTex)
+	{
+		if (s_rtAtlasFBO == 0)
+			glGenFramebuffers(1, &s_rtAtlasFBO);
+		s_rtAtlasFboTex = atlasTex;
+		glBindFramebuffer(GL_FRAMEBUFFER, s_rtAtlasFBO);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, atlasTex, 0);
+	}
+
+	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+	glBindFramebuffer(GL_FRAMEBUFFER, s_rtAtlasFBO);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glUseProgram(s_rtAtlasProgram);
+	glBindVertexArray(s_rtAtlasVAO);
+	glActiveTexture(GL_TEXTURE0);
+
+	for (int i = 0; i < RT_ATLAS_CELLS; i++)
+	{
+		if (!s_rtAtlas[i].dirty)
+			continue;
+		s_rtAtlas[i].dirty = 0;
+		/* Binding a name the texture pool has since deleted would create it
+		 * anew, empty. */
+		if (!glIsTexture(s_rtAtlas[i].tex))
+		{
+			s_rtAtlas[i].tex = 0;
+			s_rtAtlas[i].pinned = 0;
+			continue;
+		}
+		GR_Viewport((i % RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL, (i / RT_ATLAS_PER_ROW) * PSYX_RT_ATLAS_CELL,
+		            PSYX_RT_ATLAS_CELL, PSYX_RT_ATLAS_CELL);
+		glBindTexture(GL_TEXTURE_2D, s_rtAtlas[i].tex);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+	}
+
+	glBindVertexArray((GLuint)prevVao);
+	glUseProgram(0);
+	glEnable(GL_STENCIL_TEST);
+	g_PreviousShader       = (ShaderID)-1;
+	g_lastBoundTexture     = (TextureID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousStencilMode  = -999;
+	g_PreviousScissorState = -999;
+}
+
+/* The receiver pass draws through the ordinary split path -- same programs,
+ * same projection, same cutout discard, same depth rules -- so what it records
+ * for a pixel is exactly the surface the colour pass will put there. Only the
+ * framebuffer and u_shadowOn differ. */
+int GR_RtPassBegin(void)
+{
+	const int   div = (g_PsyX_RtScaleDiv > 1) ? 2 : 1;
+	const int   w = (((g_internalFBO != 0 && s_internalW > 0) ? s_internalW : g_windowWidth) + div - 1) / div;
+	const int   h = (((g_internalFBO != 0 && s_internalH > 0) ? s_internalH : g_windowHeight) + div - 1) / div;
+	const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+	if (!PsyX_RT_SetSize(w, h))
+	{
+		s_rtMaskValid = 0;
+		return 0;
+	}
+	GR_RtAtlasFlush();
+
+	if (s_rtFBO == 0 || s_rtFboTex != (GLuint)PsyX_RT_GBufferTexture() || s_rtW != w || s_rtH != h)
+	{
+		s_rtMaskValid = 0;
+		if (s_rtFBO == 0)
+		{
+			glGenFramebuffers(1, &s_rtFBO);
+			glGenRenderbuffers(1, &s_rtDepthRbo);
+		}
+		s_rtFboTex = (GLuint)PsyX_RT_GBufferTexture();
+		s_rtW = w;
+		s_rtH = h;
+		glBindRenderbuffer(GL_RENDERBUFFER, s_rtDepthRbo);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+		glBindRenderbuffer(GL_RENDERBUFFER, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, s_rtFBO);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_rtFboTex, 0);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_rtDepthRbo);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+		{
+			eprinterr("ray tracing receiver FBO incomplete\n");
+			glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : GR_ScreenFBO());
+			glDeleteFramebuffers(1, &s_rtFBO);
+			glDeleteRenderbuffers(1, &s_rtDepthRbo);
+			s_rtFBO = s_rtDepthRbo = 0;
+			return 0;
+		}
+	}
+
+	glBindFramebuffer(GL_FRAMEBUFFER, s_rtFBO);
+	glDisable(GL_SCISSOR_TEST);
+	glDepthMask(GL_TRUE);
+	glStencilMask(0xFF);
+	glClearBufferfv(GL_COLOR, 0, zero);
+	glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+
+	g_PreviousShader       = (ShaderID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousStencilMode  = -999;
+	g_PreviousScissorState = -999;
+
+	s_screenFboOverride = s_rtFBO;
+	s_rtGbufPass = 1;
+	s_rtViewDiv = div;
+	return 1;
+}
+
+void GR_RtPassEnd(int shadows, int reflections, int ao, int gi)
+{
+	PsyXRtParams p;
+	const float* srcPos = g_PsyX_FlashlightFpsMode ? g_PsyX_FlashlightShadowPos : g_PsyX_FlashlightPos;
+	float sizeActive = g_PsyX_FlashlightFpsMode ? g_PsyX_FlashlightSizeFps : g_PsyX_FlashlightSize;
+	float intensity = g_PsyX_FlashlightFpsMode ? g_PsyX_FlashlightIntensityFps : g_PsyX_FlashlightIntensity;
+	/* The cone the lit shaders draw (GR_SetTextureShader). */
+	float flOuter = 1.0f - sizeActive * (1.0f - (g_PsyX_FlashlightStyle ? g_PsyX_FlashlightOuterCos : 0.82f));
+	float flInner = 1.0f - sizeActive * (1.0f - g_PsyX_FlashlightInnerCos);
+	float dir[3] = { g_PsyX_FlashlightDir[0], g_PsyX_FlashlightDir[1], g_PsyX_FlashlightDir[2] };
+	const float apex = g_PsyX_FlashlightStyle ? 39.0f : 0.0f;
+
+	/* Where a view-space point lands in the receiver image: the GTE's
+	 * projection (sx = OFX + H * x / z, plus the draw offset), then the ortho
+	 * and the viewport the receivers were drawn with. Read before the
+	 * viewport divisor is dropped, so it is the receiver image's. */
+	memset(&p, 0, sizeof(p));
+	if (s_orthoR != s_orthoL && s_orthoT != s_orthoB && s_vpCache[2] > 0 && s_vpCache[3] > 0)
+	{
+		float dox = 0.0f, doy = 0.0f;
+		const float ax = 2.0f / (s_orthoR - s_orthoL), xo = (s_orthoL + s_orthoR) / (s_orthoL - s_orthoR);
+		const float ay = 2.0f / (s_orthoT - s_orthoB), yo = (s_orthoB + s_orthoT) / (s_orthoB - s_orthoT);
+		const float hw = 0.5f * (float)s_vpCache[2], hh = 0.5f * (float)s_vpCache[3];
+
+		PsyX_GetDrawEnvOffset(&dox, &doy);
+		p.proj[0]   = hw * ax * g_PgxpGteH;
+		p.proj[1]   = (float)s_vpCache[0] + hw * (ax * (g_PgxpGteOfx + dox) + xo + 1.0f);
+		p.proj[2]   = hh * ay * g_PgxpGteH;
+		p.proj[3]   = (float)s_vpCache[1] + hh * (ay * (g_PgxpGteOfy + doy) + yo + 1.0f);
+		p.projValid = 1;
+	}
+
+	s_rtGbufPass = 0;
+	s_screenFboOverride = 0;
+	s_rtViewDiv = 1;
+
+	sh_normalize3(dir);
+	if (flOuter < 0.05f)  flOuter = 0.05f;
+	if (flOuter > 0.999f) flOuter = 0.999f;
+	if (flInner < 0.05f)  flInner = 0.05f;
+
+	p.denoise      = g_PsyX_RtDenoise;
+	p.gi           = gi;
+	p.giSamples    = g_PsyX_RtGiSamples < 1 ? 1 : (g_PsyX_RtGiSamples > 8 ? 8 : g_PsyX_RtGiSamples);
+	p.giReach      = g_PsyX_RtGiReach;
+	p.giStrength   = g_PsyX_RtGiStrength < 0.0f ? 0.0f : g_PsyX_RtGiStrength;
+	p.shadows      = shadows;
+	p.reflections  = reflections;
+	p.flashlightOn = (g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive) ? 1 : 0;
+	p.lampOn       = (g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint) ? 1 : 0;
+	p.classicStyle = g_PsyX_FlashlightStyle ? 1 : 0;
+	p.waveClut     = g_PsyX_RtWaveClut;
+	p.aoSamples    = ao ? (g_PsyX_RtAoSamples < 1 ? 1 : (g_PsyX_RtAoSamples > 16 ? 16 : g_PsyX_RtAoSamples)) : 0;
+	p.aoRadius     = (g_PsyX_RtAoRadius < 8.0f) ? 8.0f : g_PsyX_RtAoRadius;
+	p.innerCos     = flInner;
+	p.fogStrength  = g_PsyX_FogStrength;
+	p.reflectReach = g_PsyX_RtReflectReach;
+
+	for (int i = 0; i < 3; i++)
+	{
+		p.flColor[i]  = g_PsyX_FlashlightColor[i] * intensity;
+		p.fogColor[i] = g_PsyX_FogColor[i];
+		p.lightPos[i] = srcPos[i];
+		if (g_PsyX_FlashlightFpsMode)
+			p.lightPos[i] -= dir[i] * g_PsyX_FlashlightShadowFpsDrop;
+		p.conePos[i] = g_PsyX_FlashlightPos[i] - dir[i] * apex;
+		p.coneDir[i] = dir[i];
+	}
+	p.lensRadius = g_PsyX_RtShadowSoftness < 0.0f ? 0.0f : g_PsyX_RtShadowSoftness;
+	p.outerCos   = flOuter;
+	p.range      = g_PsyX_FlashlightRange;
+	p.spp        = g_PsyX_RtShadowSamples < 1 ? 1 : (g_PsyX_RtShadowSamples > 16 ? 16 : g_PsyX_RtShadowSamples);
+	/* Hard shadows only need their stair-steps eased; a wide lens needs its
+	 * sampling noise spread across the penumbra. */
+	p.blurRadius = (p.lensRadius > 0.0f && p.spp < 16) ? 3 : 1;
+	p.bias       = 1.5f;
+	p.biasRel    = 0.004f;
+	/* The shadow map's near plane: whatever sits closer to the light than this
+	 * (the hand holding it) never cast there either. */
+	p.lightNear  = 20.0f;
+	if (g_PsyX_FlashlightPoint)
+	{
+		p.pointLight = 1;
+		p.outerCos   = -2.0f;
+		p.range      = g_PsyX_FlashlightPointRange;
+		/* A flame is a small soft source, never a point. */
+		if (p.lensRadius < 5.0f)
+			p.lensRadius = 5.0f;
+		p.blurRadius = 3;
+		for (int i = 0; i < 3; i++)
+			p.conePos[i] = g_PsyX_FlashlightPos[i];
+	}
+
+	{
+		const int traced = PsyX_RT_Trace(&p, vram);
+
+		s_rtMaskValid = traced && shadows;
+		s_rtReflValid = traced && reflections;
+		s_rtAoValid   = traced && ao;
+		s_rtGiValid   = traced && gi && p.flashlightOn;
+		if (traced)
+			s_rtImageDiv = (g_PsyX_RtScaleDiv > 1) ? 2 : 1;
+	}
+
+	glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : GR_ScreenFBO());
+
+	g_PreviousShader       = (ShaderID)-1;
+	g_lastBoundTexture     = (TextureID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousStencilMode  = -999;
+	g_PreviousScissorState = -999;
+}
+
 #else  /* !USE_OPENGL */
+const char* GR_RtShadowStatus(void) { return "not built into this version"; }
+extern "C" int GR_RtWarmUp(void) { return 0; }
+int  GR_RtShadowsActive(void) { return 0; }
+int  GR_RtReflectionsEnabled(void) { return 0; }
+int  GR_RtReflectionsActive(void) { return 0; }
+int  GR_RtPassBegin(void) { return 0; }
+int  GR_RtAoActive(void) { return 0; }
+void GR_RtPassEnd(int shadows, int reflections, int ao, int gi) { (void)shadows; (void)reflections; (void)ao; (void)gi; }
+int  GR_RtGiActive(void) { return 0; }
 int  GR_FlashlightShadowActive(void) { return 0; }
 void GR_ShadowPassBegin(void) {}
 void GR_ShadowPassDraw(int startVertex, int numVerts) { (void)startVertex; (void)numVerts; }
@@ -8581,76 +9793,137 @@ void GR_DiagGLError(const char* where)
  * GLES builds keep the globals the game writes and compile the body out. */
 double g_PsyX_GpuMsSum;
 int    g_PsyX_GpuMsCount;
+/* Samples that passed the depth test, swap to swap, on the same ring. The
+ * game's cover figure is bounding boxes on paper; this is what the card was
+ * really made to shade, which is the only way to tell a frame that is slow
+ * because it paints the screen fifty times from one that is slow for another
+ * reason. */
+double g_PsyX_GpuSamplesSum;
 int    g_PsyX_GpuTimerWanted; /* set by the game while it keeps a log; nothing runs otherwise */
 
+/* The same time and samples split by what was being drawn: 0 the flashlight
+ * shadow map, 1 PSX primitives, 2 replacement meshes (skinned characters and
+ * items), 3 everything else up to the swap. One figure for the frame could
+ * not tell a slow shadow pass from a slow character from a slow world. */
+/* Time inside the buffer swap: the wait for the GPU and for vsync. */
+double g_PsyX_CpuSwapMs;
+double g_PsyX_GpuBucketMs[4];
+double g_PsyX_GpuBucketPx[4];
+
 #if defined(__EMSCRIPTEN__) || defined(__ANDROID__) || defined(PSYX_IOS)
+/* The GLES builds keep the globals the game writes and compile the queries out. */
+void GR_GpuBucket(int bucket)
+{
+	(void)bucket;
+}
+
 static void GR_GpuTimerFrame(int beforeSwap)
 {
 	(void)beforeSwap;
 }
 #else
+enum { GPUQ_N = 256, GPUQ_TIME_ELAPSED = 0x88BF, GPUQ_SAMPLES_PASSED = 0x8914 };
+typedef void (APIENTRY *GpuGetQueryU64)(GLuint, GLenum, unsigned long long*);
+static int            s_gpuqOk = -1, s_gpuqOpen = -1, s_gpuqHead, s_gpuqTail, s_gpuqBucket = 3;
+static GLuint         s_gpuqT[GPUQ_N], s_gpuqS[GPUQ_N];
+static unsigned char  s_gpuqTag[GPUQ_N], s_gpuqPending[GPUQ_N];
+static GpuGetQueryU64 s_gpuqGet;
+
+static void GR_GpuQueryClose(void)
+{
+	if (s_gpuqOpen < 0)
+		return;
+	glEndQuery(GPUQ_TIME_ELAPSED);
+	glEndQuery(GPUQ_SAMPLES_PASSED);
+	s_gpuqPending[s_gpuqOpen] = 1;
+	s_gpuqOpen = -1;
+}
+
+/* A full ring means results are arriving slower than segments are made; the
+ * segment goes unmeasured rather than waiting on the GPU for an old one. */
+static void GR_GpuQueryOpen(void)
+{
+	if (s_gpuqPending[s_gpuqHead])
+		return;
+	glBeginQuery(GPUQ_TIME_ELAPSED, s_gpuqT[s_gpuqHead]);
+	glBeginQuery(GPUQ_SAMPLES_PASSED, s_gpuqS[s_gpuqHead]);
+	s_gpuqTag[s_gpuqHead] = (unsigned char)s_gpuqBucket;
+	s_gpuqOpen = s_gpuqHead;
+	s_gpuqHead = (s_gpuqHead + 1) % GPUQ_N;
+}
+
+void GR_GpuBucket(int bucket)
+{
+	if (s_gpuqOk <= 0 || !g_PsyX_GpuTimerWanted || bucket == s_gpuqBucket)
+		return;
+	s_gpuqBucket = bucket;
+	if (s_gpuqOpen >= 0)
+	{
+		GR_GpuQueryClose();
+		GR_GpuQueryOpen();
+	}
+}
+
 static void GR_GpuTimerFrame(int beforeSwap)
 {
-	typedef void (APIENTRY *GetQueryU64)(GLuint, GLenum, unsigned long long*);
-	enum { N = 4, TIME_ELAPSED = 0x88BF };
-	static int         s_ok = -1, s_open, s_next, s_pending[N];
-	static GLuint      s_q[N];
-	static GetQueryU64 s_get;
-	int i;
-
 	if (!g_PsyX_GpuTimerWanted)
 		return;
-	if (s_ok < 0)
+	if (s_gpuqOk < 0)
 	{
-		s_ok = 0;
+		s_gpuqOk = 0;
 		if (!g_grIsGLES && !PsyX_Angle_Active() && glGenQueries != NULL && glBeginQuery != NULL &&
 		    (SDL_GL_ExtensionSupported("GL_ARB_timer_query") || SDL_GL_ExtensionSupported("GL_EXT_timer_query")))
 		{
-			s_get = (GetQueryU64)SDL_GL_GetProcAddress("glGetQueryObjectui64v");
-			if (s_get != NULL)
+			s_gpuqGet = (GpuGetQueryU64)SDL_GL_GetProcAddress("glGetQueryObjectui64v");
+			if (s_gpuqGet != NULL)
 			{
-				glGenQueries(N, s_q);
-				s_ok = 1;
+				glGenQueries(GPUQ_N, s_gpuqT);
+				glGenQueries(GPUQ_N, s_gpuqS);
+				s_gpuqOk = 1;
 			}
 		}
 	}
-	if (!s_ok)
+	if (!s_gpuqOk)
 		return;
 	if (beforeSwap)
 	{
-		if (s_open)
+		if (s_gpuqOpen >= 0)
 		{
-			glEndQuery(TIME_ELAPSED);
-			s_pending[s_next] = 1;
-			s_next = (s_next + 1) % N;
-			s_open = 0;
+			GR_GpuQueryClose();
+			g_PsyX_GpuMsCount++;
 		}
 		return;
 	}
-	for (i = 0; i < N; i++)
+	while (s_gpuqPending[s_gpuqTail])
 	{
 		GLuint avail = 0;
-		unsigned long long ns = 0;
-		if (!s_pending[i])
-			continue;
-		glGetQueryObjectuiv(s_q[i], GL_QUERY_RESULT_AVAILABLE, &avail);
+		unsigned long long v = 0;
+		const int b = s_gpuqTag[s_gpuqTail] & 3;
+
+		glGetQueryObjectuiv(s_gpuqS[s_gpuqTail], GL_QUERY_RESULT_AVAILABLE, &avail);
 		if (!avail)
-			continue;
-		s_get(s_q[i], GL_QUERY_RESULT, &ns);
-		s_pending[i] = 0;
-		g_PsyX_GpuMsSum += (double)ns / 1.0e6;
-		g_PsyX_GpuMsCount++;
+			break;
+		s_gpuqGet(s_gpuqT[s_gpuqTail], GL_QUERY_RESULT, &v);
+		g_PsyX_GpuMsSum += (double)v / 1.0e6;
+		g_PsyX_GpuBucketMs[b] += (double)v / 1.0e6;
+		s_gpuqGet(s_gpuqS[s_gpuqTail], GL_QUERY_RESULT, &v);
+		g_PsyX_GpuSamplesSum += (double)v;
+		g_PsyX_GpuBucketPx[b] += (double)v;
+		s_gpuqPending[s_gpuqTail] = 0;
+		s_gpuqTail = (s_gpuqTail + 1) % GPUQ_N;
 	}
-	if (!s_pending[s_next])
-	{
-		glBeginQuery(TIME_ELAPSED, s_q[s_next]);
-		s_open = 1;
-	}
+	s_gpuqBucket = 3;
+	GR_GpuQueryOpen();
 }
 #endif
 
+#include "PsyX_framegen.inc"
+
 void GR_SwapWindow()
 {
+	/* A synthesised frame is not a game frame: the per-frame counters
+	 * close on the real one. */
+	if (!s_fgIntermediateSwap)
 	{
 		extern int g_PsxFrameVerts, g_PsxLastFrameVerts;
 		g_PsxLastFrameVerts = g_PsxFrameVerts;
@@ -8765,8 +10038,18 @@ void GR_SwapWindow()
 		 * flushBuffer, even though the window framebuffer holds the finished
 		 * frame. PSYX_DEFAULT_FBO, not 0: on iOS 0 is not the screen. */
 		glBindFramebuffer(GL_FRAMEBUFFER, PSYX_DEFAULT_FBO);
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+		{
+			extern void PsyX_TimedScreenshots(void);
+			PsyX_TimedScreenshots();
+		}
+#endif
 		GR_GpuTimerFrame(1);
-		SDL_GL_SwapWindow(g_window);
+		{
+			const Uint64 swapT0 = SDL_GetPerformanceCounter();
+			SDL_GL_SwapWindow(g_window);
+			g_PsyX_CpuSwapMs += (double)(SDL_GetPerformanceCounter() - swapT0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+		}
 		GR_GpuTimerFrame(0);
 		if (g_internalFBO)
 			glBindFramebuffer(GL_FRAMEBUFFER, g_internalFBO);
@@ -8810,6 +10093,14 @@ void GR_EnableDepth(int enable)
  * GL_LEQUAL init default and this never runs. State-cached like the siblings. */
 void GR_SetDepthFuncAlways(int enable)
 {
+	/* The ray tracer's receiver pass keeps the true nearest surface at every
+	 * pixel. Under the painter rule a piece of the world drawn after a
+	 * character took the character's pixels there (a ladder's rungs crossed
+	 * Harry standing in front of it), and the character was shadowed and
+	 * reflected as the thing behind it. The colour pass hides the same order
+	 * with the depth it keeps for characters. */
+	if (s_rtGbufPass)
+		enable = 0;
 	enable = enable ? 1 : 0;
 	if (g_PreviousDepthFuncAlways == enable)
 		return;
@@ -9104,6 +10395,7 @@ int GR_DrawModernMesh(unsigned int mesh_handle, const DRAWENV* env)
 		return 0;
 	TextureID texture = binding.textureId; int format = binding.texFormat, count = binding.vertexCount;
 	g_PsxPerfCharaVerts += (unsigned int)count;
+	GR_GpuBucket(2);
 	if (format == TF_4_BIT) modern=&g_modern_shader_4;
 	else if (format == TF_8_BIT) modern=&g_modern_shader_8;
 	else if (format == TF_16_BIT) modern=&g_modern_shader_16;
@@ -9163,6 +10455,7 @@ int GR_DrawModernMesh(unsigned int mesh_handle, const DRAWENV* env)
 	 * blocking PBO read, a 2 MB copy and a blit, once per mesh. A skinned
 	 * character is a mesh per material: 5-8 for a stock face, 20 for a swap. */
 	g_PreviousDepthFuncAlways = 0; g_PreviousScissorState = -999;
+	GR_GpuBucket(1);
 	return 1;
 }
 
