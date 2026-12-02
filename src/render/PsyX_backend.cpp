@@ -659,6 +659,18 @@ int PsyX_Backend_AngleAvailable(void)
 void PsyX_Exit();
 
 static int s_relaunchOnGl = 0;
+static int s_relaunchSame = 0;
+
+int PsyX_Backend_RequestRelaunch(void)
+{
+#ifdef _WIN32
+	s_relaunchSame = 1;
+	PsyX_Exit();
+	return 1;
+#else
+	return 0;
+#endif
+}
 
 void PsyX_Backend_OnContextLost(const char* where)
 {
@@ -682,7 +694,7 @@ void PsyX_Backend_OnContextLost(const char* where)
 void PsyX_Backend_RelaunchAtExit(void)
 {
 #ifdef _WIN32
-	if (!s_relaunchOnGl)
+	if (!s_relaunchOnGl && !s_relaunchSame)
 		return;
 
 	static wchar_t cmd[32768];
@@ -690,7 +702,8 @@ void PsyX_Backend_RelaunchAtExit(void)
 	if (wcslen(self) + 16 >= sizeof(cmd) / sizeof(cmd[0]))
 		return;
 	wcscpy(cmd, self);
-	wcscat(cmd, L" -renderer gl");
+	if (s_relaunchOnGl)
+		wcscat(cmd, L" -renderer gl");
 
 	STARTUPINFOW si;
 	PROCESS_INFORMATION pi;
