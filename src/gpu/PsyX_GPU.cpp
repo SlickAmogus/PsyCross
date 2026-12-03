@@ -957,6 +957,14 @@ HiresOverride_PieceLookup(int setIdx, int u0, int v0, int u1, int v1, int* outW,
 /* The piece set of the pool row the host's lookup served, or -1; and the UV
  * box of the polygon about to be looked up, set by the polygon cases alone. */
 extern "C" { int g_PsxPoolPieceSetOut = -1; }
+/* A texture the host's lookup wants added to the override's colour (an
+ * object's other palette, worked out from one composite), or 0. It spans the
+ * whole page at the page's native size. */
+extern "C" { unsigned int g_PsxPoolRowDeltaOut = 0; }
+TextureID overrideRowDeltaTexture = 0;
+/* From the override's texel coordinate to the page's: an origin to add, and
+ * the page size. */
+int overrideRowDelta[4] = { 0, 0, 0, 0 };
 static int s_primUvBox[4];
 static int s_primUvBoxValid = 0;
 #define PRIM_UV_BOX3(p) do { \
@@ -1057,7 +1065,10 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 
 	g_PsxPoolLayerOut = -1;
 	g_PsxPoolPieceSetOut = -1;
+	g_PsxPoolRowDeltaOut = 0;
 	unsigned int hi = HiresOverride_LookupByTpageClut(tpage, clut, &nW, &nH, &offX, &offY, &hiW, &hiH);
+	overrideRowDelta[0] = 0;  overrideRowDelta[1] = 0;
+	overrideRowDelta[2] = nW; overrideRowDelta[3] = nH;
 	if (hi != 0 && g_PsxPoolPieceSetOut >= 0 && s_primUvBoxValid)
 	{
 		int pW = 0, pH = 0, pX = 0, pY = 0, phW = 0, phH = 0;
@@ -1066,6 +1077,7 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 		if (piece != 0)
 		{
 			hi = piece;
+			overrideRowDelta[0] = -pX; overrideRowDelta[1] = -pY;
 			nW = pW; nH = pH; offX = pX; offY = pY; hiW = phW; hiH = phH;
 			g_PsxPoolLayerOut = -1;
 		}
@@ -1088,6 +1100,7 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 		s_primPoolDims[4] = hiW;  s_primPoolDims[5] = hiH;
 		hi = 0;
 	}
+	overrideRowDeltaTexture = (hi != 0) ? (TextureID)g_PsxPoolRowDeltaOut : 0;
 	overrideNormalTexture = (hi != 0) ? (TextureID)pbrN : 0;
 	overrideOrmTexture    = (hi != 0) ? (TextureID)pbrOrm : 0;
 	if (hi != 0) {
@@ -2193,6 +2206,8 @@ struct GPUDrawSplit
 	TextureID		textureId;
 	TextureID		normalTextureId;
 	TextureID		ormTextureId;
+	TextureID		rowDeltaTextureId;
+	short			rowDelta[4];
 
 	int				drawPrimMode;
 	int				depthMode; /* SplitDepthMode; always DISABLED when PGXP off (byte-identical) */
@@ -3514,6 +3529,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	 * state they never sample, fragmenting them once normal maps exist. */
 	TextureID normalTextureId = (textured && overrideTexture != 0) ? overrideNormalTexture : 0;
 	TextureID ormTextureId    = (textured && overrideTexture != 0) ? overrideOrmTexture : 0;
+	TextureID rowDeltaTextureId = (textured && overrideTexture != 0) ? overrideRowDeltaTexture : 0;
 
 	/* Every VRAM format and untextured prims share one program, so only a
 	 * hi-res override (its own texture) still splits on texture. Tpage format
@@ -3534,6 +3550,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		 * one colour texture but wanting different normal maps must not batch. */
 		curSplit.normalTextureId == normalTextureId &&
 		curSplit.ormTextureId == ormTextureId &&
+		curSplit.rowDeltaTextureId == rowDeltaTextureId &&
 		/* keep world-painter prims out of non-world batches (else GL_ALWAYS
 		 * would leak onto actors sharing a texture). Always DISABLED when off. */
 		curSplit.depthMode == depthMode &&
@@ -3564,6 +3581,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 			why = 1;
 		else if (curSplit.texFormat != texFormat || curSplit.textureId != textureId ||
 				 curSplit.normalTextureId != normalTextureId || curSplit.ormTextureId != ormTextureId ||
+				 curSplit.rowDeltaTextureId != rowDeltaTextureId ||
 				 curSplit.mixed != mixed)
 			why = 2;
 		else if (curSplit.depthMode != depthMode)
@@ -3600,6 +3618,9 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	split.textureId = textureId;
 	split.normalTextureId = normalTextureId;
 	split.ormTextureId = ormTextureId;
+	split.rowDeltaTextureId = rowDeltaTextureId;
+	split.rowDelta[0] = (short)overrideRowDelta[0]; split.rowDelta[1] = (short)overrideRowDelta[1];
+	split.rowDelta[2] = (short)overrideRowDelta[2]; split.rowDelta[3] = (short)overrideRowDelta[3];
 	split.drawPrimMode = g_DrawPrimMode;
 	split.depthMode = depthMode;
 	split.drawenv = activeDrawEnv;
@@ -3798,6 +3819,7 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 		                          split.overrideHiresW, split.overrideHiresH);
 		GR_SetFeedbackScreenSample(split.fbScreen);
 		GR_SetPbrTextures(split.normalTextureId, split.ormTextureId);
+		GR_SetRowDeltaTexture(split.rowDeltaTextureId, split.rowDelta[0], split.rowDelta[1], split.rowDelta[2], split.rowDelta[3]);
 	}
 
 	const bool drawOnScreen = split.drawenv.dfe;
