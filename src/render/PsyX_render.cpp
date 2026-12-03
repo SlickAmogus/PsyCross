@@ -2274,7 +2274,6 @@ typedef struct
 	GLint hiresHalfLoc;
 	GLint pbrLoc;
 	GLint pbrDepthLoc;
-	GLint rowDeltaLoc;
 	GLint fogColorLoc;
 	GLint voidProbeLoc;
 	GLint fogToBlackLoc;
@@ -2340,7 +2339,6 @@ GLint u_texOffsetLoc;
 GLint u_hiresHalfLoc;
 GLint u_pbrLoc = -1;
 GLint u_pbrDepthLoc = -1;
-GLint u_rowDeltaLoc = -1;
 GLint u_fogColorLoc;
 GLint u_voidProbeLoc;
 extern "C" int g_PsxVoidProbeArmed;
@@ -3654,9 +3652,6 @@ const char* gte_shader_32_rgba =
 	"	uniform sampler2D s_pbrOrm;\n"\
 	/* u_pbrDepth > 0: the alpha of s_pbrN is a height map (1 = the surface, 0 = that many view units below it). */\
 	"	uniform float u_pbrDepth;\n"\
-	/* u_rowDelta.z > 0: s_rowDelta holds, per texel of the page, what to add to the replacement's colour for the palette this polygon is drawn through (128 = nothing, in steps of two). xy = from this texture's texel coordinate to the page's, zw = one over the page size. */\
-	"	uniform sampler2D s_rowDelta;\n"\
-	"	uniform vec4 u_rowDelta;\n"\
 	/* The mapped normal at a fragment, in the space P is in: the frame comes from the surface's own screen-space derivatives (the cotangent frame), signed so a mirrored or back-facing triangle keeps its bumps the right way out. Green up: up in the image is toward smaller v. */\
 	"	vec3 PbrNormal(vec3 P, vec2 uv, vec3 tn) {\n"\
 	"		vec3 pdx = dFdx(P), pdy = dFdy(P);\n"\
@@ -3797,7 +3792,6 @@ const char* gte_shader_32_rgba =
 	 * fade: the fog-faded bullet decals dissolve instead of darkening.
 	 * Applied after the discard so the cutout shape is unchanged. */\
 	"		fragColor.a *= v_color.a;\n"\
-	"		if (u_rowDelta.z > 0.0) fragColor.rgb = clamp(fragColor.rgb + (texture2D(s_rowDelta, (uvn + u_rowDelta.xy) * u_rowDelta.zw).rgb - 0.50196) * 2.0, 0.0, 1.0);\n"\
 	/* The frame comes from the unclamped coordinate: tc holds still near each native texel's edge (u_hiresHalf), and its derivatives jumped there in a comb of streaks. */\
 	"		vec2 pbrUv = uvFlat * texelSize;\n"\
 	"		vec3 pbrTN = vec3(0.0, 0.0, 1.0);\n"\
@@ -3856,7 +3850,6 @@ int GR_Shader_CheckProgramStatus(GLuint program)
 #define PSYX_POOL_ARRAY_UNIT 6
 #define PSYX_PBR_NORMAL_UNIT 8
 #define PSYX_PBR_ORM_UNIT    9
-#define PSYX_ROW_DELTA_UNIT  10
 extern "C" { int g_PsxPoolArray = 0; unsigned int g_PsxPoolArrayTex = 0; }
 
 void GR_BindPoolArray(void)
@@ -4282,12 +4275,6 @@ static void UC_3fv(GLint loc, const float* v)
 		glUniform3fv(loc, 1, v);
 }
 
-static void UC_4fv(GLint loc, const float* v)
-{
-	if (GR_UniformChanged(loc, v, 4))
-		glUniform4fv(loc, 1, v);
-}
-
 static void UC_M4(GLint loc, const float* m)
 {
 	if (GR_UniformChanged(loc, m, 16))
@@ -4319,7 +4306,6 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->hiresHalfLoc = glGetUniformLocation(sh->shader, "u_hiresHalf");
 	sh->pbrLoc = glGetUniformLocation(sh->shader, "u_pbr");
 	sh->pbrDepthLoc = glGetUniformLocation(sh->shader, "u_pbrDepth");
-	sh->rowDeltaLoc = glGetUniformLocation(sh->shader, "u_rowDelta");
 	if (sh->pbrLoc != -1)
 	{
 		GLint prevProg = 0;
@@ -4327,7 +4313,6 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 		glUseProgram(sh->shader);
 		glUniform1i(glGetUniformLocation(sh->shader, "s_pbrN"), PSYX_PBR_NORMAL_UNIT);
 		glUniform1i(glGetUniformLocation(sh->shader, "s_pbrOrm"), PSYX_PBR_ORM_UNIT);
-		glUniform1i(glGetUniformLocation(sh->shader, "s_rowDelta"), PSYX_ROW_DELTA_UNIT);
 		glUseProgram(prevProg);
 	}
 	sh->fogColorLoc = glGetUniformLocation(sh->shader, "u_fogColor");
@@ -4849,7 +4834,6 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 	shader = GR_LeanShaderFor(shader);
 	u_pbrLoc = -1;
 	u_pbrDepthLoc = -1;
-	u_rowDeltaLoc = -1;
 
 	switch (texFormat)
 	{
@@ -4983,7 +4967,6 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		GR_SetShader(shader->shader);
 		u_pbrLoc = shader->pbrLoc;
 		u_pbrDepthLoc = shader->pbrDepthLoc;
-		u_rowDeltaLoc = shader->rowDeltaLoc;
 		/* Upstream 5b70144: the 32-bit RGBA (hi-res override) path now honours
 		 * menu_filter, so this must be the shader's REAL bilinearFilter location
 		 * rather than -1. Read it off the parameterised shader so the modern-mesh
@@ -5431,25 +5414,6 @@ extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
 		const float depth = (nrm != 0 && g_PsyX_ParallaxDepth > 0.0f && HiresOverride_PbrHasHeight(nrm)) ? g_PsyX_ParallaxDepth : 0.0f;
 		UC_1f(u_pbrDepthLoc, depth);
 	}
-}
-
-/* An object's other palette, added to the replacement's colour (host:
- * hires_override.c, autorows). For the 32-bit program just bound; 0 = none. */
-extern "C" void GR_SetRowDeltaTexture(unsigned int tex, int addX, int addY, int pageW, int pageH)
-{
-	float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-	if (u_rowDeltaLoc == -1)
-		return;
-	if (tex != 0 && pageW > 0 && pageH > 0)
-	{
-		glActiveTexture(GL_TEXTURE0 + PSYX_ROW_DELTA_UNIT);
-		glBindTexture(GL_TEXTURE_2D, tex);
-		glActiveTexture(GL_TEXTURE0);
-		v[0] = (float)addX; v[1] = (float)addY;
-		v[2] = 1.0f / (float)pageW; v[3] = 1.0f / (float)pageH;
-	}
-	UC_4fv(u_rowDeltaLoc, v);
 }
 
 void GR_DestroyTexture(TextureID texture)

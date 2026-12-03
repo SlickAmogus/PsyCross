@@ -315,7 +315,6 @@ extern unsigned int	GR_FeedbackSampleTexture(int scratch, int pageX, int pageY, 
                                              int* mode, int* offX, int* offY, int* natW, int* natH);
 extern void			GR_SetFeedbackScreenSample(int code);
 extern void			GR_SetPbrTextures(unsigned int nrm, unsigned int orm);
-extern void			GR_SetRowDeltaTexture(unsigned int tex, int addX, int addY, int pageW, int pageH);
 extern int			g_PsxFeedbackScreen;
 
 /* Widescreen feedback: how far past the 320-wide display buffer the UI ortho
