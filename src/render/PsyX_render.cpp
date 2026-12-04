@@ -7367,6 +7367,13 @@ extern "C" int GR_RtWarmUp(void)
 	return GR_RtReady();
 }
 
+/* Whether ray tracing can run here, for the menus to offer it. Under ANGLE
+ * only the GPU is asked: switching to native GL would make it work. */
+extern "C" int GR_RtAvailable(void)
+{
+	return PsyX_RT_Probe(g_grIsGLES ? NULL : (void* (*)(const char*))SDL_GL_GetProcAddress);
+}
+
 int GR_RtShadowsActive(void)
 {
 	return (g_PsyX_UseRtShadows && GR_RtReady()) ? 1 : 0;
@@ -7701,6 +7708,7 @@ void GR_RtPassEnd(int shadows, int reflections, int ao, int gi)
 #else  /* !USE_OPENGL */
 const char* GR_RtShadowStatus(void) { return "not built into this version"; }
 extern "C" int GR_RtWarmUp(void) { return 0; }
+extern "C" int GR_RtAvailable(void) { return 0; }
 int  GR_RtShadowsActive(void) { return 0; }
 int  GR_RtReflectionsEnabled(void) { return 0; }
 int  GR_RtReflectionsActive(void) { return 0; }

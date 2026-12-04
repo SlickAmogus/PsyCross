@@ -84,6 +84,11 @@ typedef struct PsyXRtWorldPrim
 int         PsyX_RT_Init(void* (*glGetProc)(const char* name));
 const char* PsyX_RT_Status(void);
 void        PsyX_RT_Shutdown(void);
+/* Whether this GPU can trace rays, without starting the tracer: loads Vulkan,
+ * looks at the devices and lets go again. With glGetProc the current GL
+ * context is asked for the interop extensions too (native GL only); NULL asks
+ * Vulkan alone. Asked once; the answer is kept. */
+int         PsyX_RT_Probe(void* (*glGetProc)(const char* name));
 
 /* (Re)creates the shared targets at the scene's render size. */
 int         PsyX_RT_SetSize(int width, int height);
