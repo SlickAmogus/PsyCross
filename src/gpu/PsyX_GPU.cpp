@@ -4467,6 +4467,12 @@ void DrawAllSplits()
 	}
 #endif // _DEBUG
 
+	{
+		/* One step of the volumetric fog, before anything reads it. */
+		extern void GR_VolFogSimulate(void);
+		GR_VolFogSimulate();
+	}
+
 	/* Both read or write the frame's vertices, so before they are uploaded. */
 	int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
 	/* A surface with a roughness map reflects by it, tagged or not. */
@@ -4527,7 +4533,11 @@ void DrawAllSplits()
 		 * in, traced or not. */
 		if (g_splitIndex > 8)
 			s_glowSpriteCount = 0;
-		if (shadows && !rtShadows)
+		extern int  GR_VolFogShadowWanted(void);
+		extern void GR_VolFogShadowDrawn(void);
+		const bool fogShadow = GR_VolFogShadowWanted() != 0;
+
+		if ((shadows && !rtShadows) || fogShadow)
 		{
 			bool passBegun = false;
 			for (int i = 1; i <= g_splitIndex; i++)
@@ -4536,7 +4546,11 @@ void DrawAllSplits()
 					DrawShadowCasters(g_splits[i], passBegun);
 			}
 			if (passBegun)
+			{
 				GR_ShadowPassEnd();
+				if (fogShadow)
+					GR_VolFogShadowDrawn();
+			}
 		}
 	}
 

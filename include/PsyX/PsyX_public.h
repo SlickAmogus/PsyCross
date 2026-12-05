@@ -428,6 +428,35 @@ extern void PsyX_GetDitherViewport(int* w, int* h);
  * polling and otherwise only see the keyboard. */
 extern int PsyX_Pad_SkipButtonHeld(void);
 
+/* PC port: volumetric fog (PsyX_volfog.cpp). A world-anchored grid of fog
+ * around the player, moved by the wind and pushed aside by the bodies the game
+ * hands in each frame; every 3D surface is fogged by the stretch of grid
+ * between it and the camera, and the flashlight's beam lights that stretch.
+ * World space here is metres, Y up. Native OpenGL only. */
+typedef struct
+{
+	float pos[3];    /* feet, world metres */
+	float radius;    /* metres */
+	float vel[3];    /* metres per second */
+	float height;    /* metres from the feet up */
+} PsyXVolFogBody;
+#define PSYX_VOLFOG_MAX_BODIES 16
+extern int   g_PsyX_VolFog;         /* 1 = wanted (config vol_fog) */
+extern float g_PsyX_VolFogDensity;  /* scale on the fog's thickness (config vol_fog_density) */
+extern int   PsyX_VolFog_Supported(void);
+extern void  PsyX_VolFog_WarmUp(void);
+/* Once per game frame in play. viewToWorld is a 3x4 row-major matrix from the
+ * renderer's view space to world metres; center is where the grid follows
+ * (the player's feet). dt 0 holds the fog still. */
+extern void  PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3], float dt,
+                               const PsyXVolFogBody* bodies, int count);
+/* The floor the mist lies on: n x n heights in world metres, one per cell of
+ * `cell` metres, wrapped the same way as the grid (the world cell (ix, iz) is
+ * heights[(iz mod n) * n + (ix mod n)]). Sent when it changes; without one the
+ * floor is the height of `center`. */
+#define PSYX_VOLFOG_GROUND_N 40
+extern void  PsyX_VolFog_Ground(const float* heights, float cell);
+
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 }
 #endif
