@@ -2568,6 +2568,8 @@ typedef struct
 	GLint shadowStrengthLoc;
 	GLint shadowClipLoc;
 	GLint shadowFadeDistLoc;
+	GLint volLoc[12];        /* PsyX_volfog.cpp GR_VolFogLocations */
+	int   volFrame;          /* the fog frame its fog uniforms were last set for */
 #endif
 } GTEShader;
 
@@ -2576,6 +2578,13 @@ GTEShader g_gte_shader_8;
 GTEShader g_gte_shader_16;
 GTEShader g_gte_shader_32_rgba;
 GTEShader g_gte_shader_mix;
+
+/* PsyX_volfog.cpp */
+int  GR_VolFogActive(void);
+#if defined(RENDERER_OGL)
+void GR_VolFogLocations(GLuint program, GLint* loc);
+void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
+#endif
 
 /* The same five programs built with SH_LEAN: no filtered-sampling loop and no
  * shadow-map taps in the source at all. Direct3D compilers flatten a branch
@@ -2815,11 +2824,11 @@ static int GR_ShadowMode(void)
 }
 
 float g_PsyX_FogColor[3] = { 0.0f, 0.0f, 0.0f };
-/* World fog density multiplier. 1.0 = native PC shader fog; >1 deepens it toward the
- * PSX double-poly fog look the single-pass shader drops. Console `fogstr`; pushed as
- * u_fogStrength and applied against v_fogAmount in the fragment shader. Default 1.1 to
- * match the PSX/DuckStation fog depth (was the value baked in the original PR). */
-float g_PsyX_FogStrength = 1.1f;
+/* World fog density multiplier. 1.0 = the fog the game computes per vertex, which
+ * side-by-side shots against DuckStation matched (sh1pc issue #223; 1.1 hid what the
+ * console shows at the fog's edge). Console `fogstr`; pushed as u_fogStrength and
+ * applied against v_fogAmount in the fragment shader. */
+float g_PsyX_FogStrength = 1.0f;
 /* Fog mode for the CURRENT blend: 1 = fade additive/subtractive prims (blood, muzzle
  * flash, etc.) toward black so they fade OUT in fog, instead of blending toward the
  * light fog color — which whitened their edges/faded pixels in daytime. Set by
@@ -2865,7 +2874,12 @@ int g_PsxFogToBlack = 0;
  * deliberately NOT OR'd in here, because otherwise prims whose tpage sets
  * the DTD bit would still show a dither pattern with the setting off.
  *
- * After adding the dither offset we quantize to 5 bits per channel
+ * After adding the dither offset we drop to 5 bits per channel the way the
+ * GPU does, truncating (x * 255 / 8, i.e. x * 31.875), and widen back as an
+ * emulator shows it (31 = white). Rounding instead lifted anything within a
+ * few levels of black onto the first step under half the pattern: a
+ * checkerboard over black that the console draws flat (issue #231).
+ * Quantizing to 5 bits per channel
  * (PSX framebuffer depth) so the noise translates to actual color
  * banding rather than staying as a smooth gradient — that's what
  * produces the visible "film grain" look. */
@@ -2880,7 +2894,7 @@ int g_PsxFogToBlack = 0;
 		"		float dStrength = u_ditherForce * v_is3d;\n"\
 		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * dStrength);\n"\
 		"		if (u_ditherForce > 0.5 && v_is3d > 0.5) {\n"\
-		"		    fragColor.xyz = floor(fragColor.xyz * 32.0 + 0.5) / 32.0;\n"\
+		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
 		"		}\n"
 
 /* Same dither as GPU_DITHERING but skips the `fragColor *= v_color`
@@ -2927,7 +2941,7 @@ int g_PsxFogToBlack = 0;
 		"		float dGate = v_is3d * (1.0 - isVoid);\n"\
 		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * u_ditherForce * dGate * addDither * (1.0 - fogAmt));\n"\
 		"		if (u_ditherForce > 0.5 && dGate > 0.5) {\n"\
-		"		    vec3 qcol = floor(fragColor.xyz * 32.0 + 0.5) / 32.0;\n"\
+		"		    vec3 qcol = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
 		"		    fragColor.xyz = mix(qcol, fragColor.xyz, fogAmt);\n"\
 		"		}\n"
 
@@ -3385,6 +3399,23 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_ppWorld;\n"\
 	"	uniform vec4 u_ppHero;\n"\
 	"	uniform int u_ppHeroOn;\n"\
+	"#if __VERSION__ >= 130\n"\
+	"#ifdef GL_ES\n"\
+	"	precision highp sampler3D;\n"\
+	"#endif\n"\
+	"	uniform int u_volOn;\n"\
+	"	uniform sampler3D u_volTex;\n"\
+	"	uniform mat4 u_volM;\n"\
+	"	uniform vec4 u_volC;\n"\
+	"	uniform vec4 u_volP;\n"\
+	"	uniform vec3 u_volColor;\n"\
+	"	uniform vec4 u_volBeamPos;\n"\
+	"	uniform vec4 u_volBeamDir;\n"\
+	"	uniform vec4 u_volBeamCone;\n"\
+	"	uniform vec3 u_volBeamColor;\n"\
+	"	uniform mat4 u_volShadowM;\n"\
+	"	uniform sampler2D u_volShadowTex;\n"\
+	"#endif\n"\
 	"	vec3 PpHero(vec3 m, vec3 Nout) {\n"\
 	"		float h = max(dot(Nout, u_ppHero.xyz), 0.0);\n"\
 	"		float lum = dot(m, vec3(0.299, 0.587, 0.114));\n"\
@@ -3742,6 +3773,63 @@ int g_PsxFogToBlack = 0;
 	"			fragColor.rgb *= (1.0 - fogAmt);\n"\
 	"		else\n"\
 	"			fragColor.rgb = mix(fragColor.rgb, u_fogColor, fogAmt);\n"\
+	/* Volumetric fog (PsyX_volfog.cpp): march from the camera to this fragment through the grid. The fog dims what lies behind it and adds its own light: the map's fog colour, and the flashlight's beam where it crosses the fog. An additive or subtractive prim is only dimmed. */\
+	"#ifndef SH_LEAN\n"\
+	"#if __VERSION__ >= 130\n"\
+	"		if (u_volOn > 0 && v_shadowViewPos.w > 0.0 && RT_MODE != 3) {\n"\
+	"			vec3 vfP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
+	"			float vfLen = length(vfP);\n"\
+	"			float vfL = min(vfLen, u_volC.w);\n"\
+	"			if (vfL > 1.0) {\n"\
+	"				vec3 vfD = vfP / vfLen;\n"\
+	"				float vfStep = vfL / 14.0;\n"\
+	"				float vfJ = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"\
+	"				float vfT = 1.0;\n"\
+	"				vec3 vfS = vec3(0.0);\n"\
+	"				for (int k = 0; k < 14; k++) {\n"\
+	"					vec3 vfQ = vfD * ((float(k) + vfJ) * vfStep);\n"\
+	"					vec3 vfTc = (u_volM * vec4(vfQ, 1.0)).xyz;\n"\
+	"					vec3 vfE = abs(vfTc - u_volC.xyz);\n"\
+	"					float vfEdge = smoothstep(0.5, 0.36, max(vfE.x, vfE.y)) * smoothstep(0.5, 0.36, vfE.z);\n"\
+	"					float vfA = 1.0 - exp(-textureLod(u_volTex, vfTc, 0.0).a * vfEdge * u_volP.x * vfStep);\n"\
+	"					vfS += vfT * vfA * u_volColor;\n"\
+	"					vfT *= 1.0 - vfA;\n"\
+	"				}\n"\
+	/* The beam, marched on its own over its own reach in finer steps: the fog it lights is shadowed through the flashlight's shadow map (u_volBeamCone.w), so what stands in the beam casts a dark shaft. */\
+	"				float vbL = min(vfLen, length(u_volBeamPos.xyz) + u_volBeamDir.w);\n"\
+	"				if (u_volBeamPos.w > 0.0 && vbL > 1.0) {\n"\
+	"					float vbStep = vbL / 20.0;\n"\
+	"					float vbJ = fract(vfJ + 0.618034);\n"\
+	"					float vbT = 1.0;\n"\
+	"					float vbS = 0.0;\n"\
+	"					for (int k = 0; k < 20; k++) {\n"\
+	"						vec3 vbQ = vfD * ((float(k) + vbJ) * vbStep);\n"\
+	"						vec3 vbLq = vbQ - u_volBeamPos.xyz;\n"\
+	"						float vbLd = max(length(vbLq), 1.0);\n"\
+	"						float vbCone = smoothstep(u_volBeamCone.y, u_volBeamCone.x, dot(vbLq, u_volBeamDir.xyz) / vbLd);\n"\
+	"						vec3 vbTc = (u_volM * vec4(vbQ, 1.0)).xyz;\n"\
+	"						vec3 vbE = abs(vbTc - u_volC.xyz);\n"\
+	"						float vbEdge = smoothstep(0.5, 0.36, max(vbE.x, vbE.y)) * smoothstep(0.5, 0.36, vbE.z);\n"\
+	"						float vbA = 1.0 - exp(-textureLod(u_volTex, vbTc, 0.0).a * vbEdge * u_volP.x * vbStep);\n"\
+	"						if (vbCone > 0.0 && u_volBeamCone.w > 0.0) {\n"\
+	"							vec4 vbLp = u_volShadowM * vec4(vbQ, 1.0);\n"\
+	"							if (vbLp.w > 0.0) {\n"\
+	"								vec3 vbUv = vbLp.xyz / vbLp.w * 0.5 + 0.5;\n"\
+	"								if (vbUv.x > 0.0 && vbUv.x < 1.0 && vbUv.y > 0.0 && vbUv.y < 1.0 && vbUv.z < 1.0 && vbUv.z - u_volP.y > textureLod(u_volShadowTex, vbUv.xy, 0.0).r)\n"\
+	"									vbCone = 0.0;\n"\
+	"							}\n"\
+	"						}\n"\
+	"						float vbAtt = clamp(1.0 - vbLd / u_volBeamDir.w, 0.0, 1.0);\n"\
+	"						vbS += vbT * vbA * vbCone * vbAtt * vbAtt;\n"\
+	"						vbT *= 1.0 - vbA;\n"\
+	"					}\n"\
+	"					vfS += u_volBeamColor * (vbS * u_volBeamCone.z);\n"\
+	"				}\n"\
+	"				fragColor.rgb = (u_fogToBlack > 0 || RT_MODE >= 12) ? fragColor.rgb * vfT : fragColor.rgb * vfT + vfS;\n"\
+	"			}\n"\
+	"		}\n"\
+	"#endif\n"\
+	"#endif\n"\
 	/* VOIDPROBE second frame: every fog-tail fragment is written as (fogAmt, is3d,
 	 * 200) so the histogram shows which fog levels the off-colour pixels carry, and
 	 * anything still at its real colour is proven to come from outside this tail. */\
@@ -4728,6 +4816,32 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 			glUseProgram(prevProg);
 		}
 	}
+#if defined(RENDERER_OGL)
+	GR_VolFogLocations(sh->shader, sh->volLoc);
+#else
+	for (int v = 0; v < (int)(sizeof(sh->volLoc) / sizeof(sh->volLoc[0])); v++)
+		sh->volLoc[v] = -1;
+	/* The fog tail is compiled in here too and its samplers stay active (the
+	 * branch on u_volOn is a runtime one). Left on unit 0, u_volTex is a
+	 * sampler3D on s_texture's unit, which GLES 3.0 and WebGL 2 reject at
+	 * every draw (INVALID_OPERATION): give both the units native GL uses. */
+	{
+		GLint t = glGetUniformLocation(sh->shader, "u_volTex");
+		GLint st = glGetUniformLocation(sh->shader, "u_volShadowTex");
+		if (t != -1 || st != -1)
+		{
+			GLint prevProg = 0;
+			glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+			glUseProgram(sh->shader);
+			if (t != -1)
+				glUniform1i(t, 7);
+			if (st != -1)
+				glUniform1i(st, 10);
+			glUseProgram(prevProg);
+		}
+	}
+#endif
+	sh->volFrame = -1;
 #endif
 }
 
@@ -5183,7 +5297,7 @@ static GTEShader* GR_LeanShaderFor(GTEShader* shader)
 {
 	int filterGate, shadowOn;
 
-	if (!s_leanShadersOk || !g_PsyX_LeanShaders)
+	if (!s_leanShadersOk || !g_PsyX_LeanShaders || GR_VolFogActive())
 		return shader;
 	filterGate = g_PsxSplitIsGlyph       ? 0
 	           : g_PsxDitherSuppressed ? (g_cfg_menuFilter ? 2 : 0)
@@ -5438,6 +5552,9 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 
 	if (u_fogStrengthLoc != -1)
 		UC_1f(u_fogStrengthLoc, g_PsyX_FogStrength);
+#if defined(RENDERER_OGL)
+	GR_VolFogUniforms(shader->volLoc, &shader->volFrame);
+#endif
 
 	/* Per-pixel flashlight cone. u_flashlightOn is 0 unless BOTH the master
 	 * config flag and the per-frame game push are set, so the OFF path never
@@ -7136,7 +7253,7 @@ static const char* s_postShaderSrc =
 	"		mat4 dith = mat4(-4.0, 0.0, -3.0, 1.0, 2.0, -2.0, 3.0, -1.0, -3.0, 1.0, -4.0, 0.0, 3.0, -1.0, 2.0, -2.0) / 255.0;\n"
 	"		ivec2 dc = ivec2(mod(cell, 4.0));\n"
 	"		col += vec3(dith[dc.x][dc.y]);\n"
-	"		col = floor(col * 32.0 + 0.5) / 32.0;\n"
+	"		col = floor(clamp(col, 0.0, 1.0) * 31.875) / 31.0;\n"
 	"	} else if (u_postMode == 8) {\n"                     /* Cinematic: grade + vignette + grain */
 	"		col = colorGrade(texture2D(s_texture, uv).rgb);\n"
 	"		vec2 d = uv - 0.5; col *= clamp(1.0 - dot(d, d) * 0.9, 0.0, 1.0);\n"
@@ -7669,6 +7786,24 @@ int GR_FlashlightShadowActive(void)
 	        !g_PsxPresentLastFrame) ? 1 : 0;
 }
 
+/* The volumetric fog's beam is shadowed through the flashlight's shadow map,
+ * so the map is drawn for it even where the surfaces take their shadows from
+ * the ray tracer or take none. A flame shines every way and is left out. */
+int GR_VolFogShadowWanted(void)
+{
+	extern int GR_VolFogActive(void);
+
+	return (GR_VolFogActive() && g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint && g_PsyX_ShadowsAllowed &&
+	        !g_PsxPresentLastFrame) ? 1 : 0;
+}
+
+void GR_VolFogShadowInfo(unsigned* tex, const float** matrix, float* bias)
+{
+	*tex    = g_shadowDepthTex;
+	*matrix = g_shadowLightMatrix;
+	*bias   = g_PsyX_FlashlightShadowBias;
+}
+
 static GLint s_shadowPrevFBO = 0;
 static GLint s_shadowPrevViewport[4] = { 0, 0, 0, 0 };
 
@@ -7787,6 +7922,13 @@ static int GR_RtReady(void)
 extern "C" int GR_RtWarmUp(void)
 {
 	return GR_RtReady();
+}
+
+/* Whether ray tracing can run here, for the menus to offer it. Under ANGLE
+ * only the GPU is asked: switching to native GL would make it work. */
+extern "C" int GR_RtAvailable(void)
+{
+	return PsyX_RT_Probe(g_grIsGLES ? NULL : (void* (*)(const char*))SDL_GL_GetProcAddress);
 }
 
 int GR_RtShadowsActive(void)
@@ -8123,6 +8265,7 @@ void GR_RtPassEnd(int shadows, int reflections, int ao, int gi)
 #else  /* !USE_OPENGL */
 const char* GR_RtShadowStatus(void) { return "not built into this version"; }
 extern "C" int GR_RtWarmUp(void) { return 0; }
+extern "C" int GR_RtAvailable(void) { return 0; }
 int  GR_RtShadowsActive(void) { return 0; }
 int  GR_RtReflectionsEnabled(void) { return 0; }
 int  GR_RtReflectionsActive(void) { return 0; }
@@ -8137,6 +8280,7 @@ void GR_ShadowPassSplit(TextureID texture, TexFormat texFormat, int mixed, int s
                         int nativeW, int nativeH, int offsetX, int offsetY)
 { (void)texture; (void)texFormat; (void)mixed; (void)semi; (void)nativeW; (void)nativeH; (void)offsetX; (void)offsetY; }
 void GR_ShadowPassEnd(void) {}
+int  GR_VolFogShadowWanted(void) { return 0; }
 #endif
 
 /* Bind (creating/resizing as needed) the scaled offscreen target for this
