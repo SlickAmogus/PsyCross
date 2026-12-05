@@ -7371,9 +7371,9 @@ int GR_FlashlightShadowActive(void)
  * the ray tracer or take none. A flame shines every way and is left out. */
 int GR_VolFogShadowWanted(void)
 {
-	extern int GR_VolFogActive(void);
+	extern int GR_VolFogRunning(void);
 
-	return (GR_VolFogActive() && g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint && g_PsyX_ShadowsAllowed &&
+	return (GR_VolFogRunning() && g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint && g_PsyX_ShadowsAllowed &&
 	        !g_PsxPresentLastFrame) ? 1 : 0;
 }
 
@@ -9487,6 +9487,7 @@ static void GR_GpuTimerFrame(int beforeSwap)
 }
 
 #include "PsyX_framegen.inc"
+#include "PsyX_volfog_post.inc"
 
 void GR_SwapWindow()
 {
