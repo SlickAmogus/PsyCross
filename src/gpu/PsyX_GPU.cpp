@@ -4467,6 +4467,12 @@ void DrawAllSplits()
 	}
 #endif // _DEBUG
 
+	{
+		/* One step of the volumetric fog, before anything reads it. */
+		extern void GR_VolFogSimulate(void);
+		GR_VolFogSimulate();
+	}
+
 	/* Both read or write the frame's vertices, so before they are uploaded. */
 	int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
 	/* A surface with a roughness map reflects by it, tagged or not. */

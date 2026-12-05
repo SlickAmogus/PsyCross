@@ -2299,6 +2299,8 @@ typedef struct
 	GLint shadowStrengthLoc;
 	GLint shadowClipLoc;
 	GLint shadowFadeDistLoc;
+	GLint volLoc[8];         /* PsyX_volfog.cpp GR_VolFogLocations */
+	int   volFrame;          /* the fog frame its fog uniforms were last set for */
 #endif
 } GTEShader;
 
@@ -2307,6 +2309,13 @@ GTEShader g_gte_shader_8;
 GTEShader g_gte_shader_16;
 GTEShader g_gte_shader_32_rgba;
 GTEShader g_gte_shader_mix;
+
+/* PsyX_volfog.cpp */
+int  GR_VolFogActive(void);
+#if defined(RENDERER_OGL)
+void GR_VolFogLocations(GLuint program, GLint* loc);
+void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
+#endif
 
 /* The same five programs built with SH_LEAN: no filtered-sampling loop and no
  * shadow-map taps in the source at all. Direct3D compilers flatten a branch
@@ -3108,6 +3117,20 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_ppWorld;\n"\
 	"	uniform vec4 u_ppHero;\n"\
 	"	uniform int u_ppHeroOn;\n"\
+	"#if __VERSION__ >= 130\n"\
+	"#ifdef GL_ES\n"\
+	"	precision highp sampler3D;\n"\
+	"#endif\n"\
+	"	uniform int u_volOn;\n"\
+	"	uniform sampler3D u_volTex;\n"\
+	"	uniform mat4 u_volM;\n"\
+	"	uniform vec4 u_volC;\n"\
+	"	uniform vec4 u_volP;\n"\
+	"	uniform vec3 u_volColor;\n"\
+	"	uniform vec4 u_volBeamPos;\n"\
+	"	uniform vec4 u_volBeamDir;\n"\
+	"	uniform vec4 u_volBeamCone;\n"\
+	"#endif\n"\
 	"	vec3 PpHero(vec3 m, vec3 Nout) {\n"\
 	"		float h = max(dot(Nout, u_ppHero.xyz), 0.0);\n"\
 	"		float lum = dot(m, vec3(0.299, 0.587, 0.114));\n"\
@@ -3448,6 +3471,41 @@ int g_PsxFogToBlack = 0;
 	"			fragColor.rgb *= (1.0 - fogAmt);\n"\
 	"		else\n"\
 	"			fragColor.rgb = mix(fragColor.rgb, u_fogColor, fogAmt);\n"\
+	/* Volumetric fog (PsyX_volfog.cpp): march from the camera to this fragment through the grid. The fog dims what lies behind it and adds its own light: the map's fog colour, and the flashlight's beam where it crosses the fog. An additive or subtractive prim is only dimmed. */\
+	"#ifndef SH_LEAN\n"\
+	"#if __VERSION__ >= 130\n"\
+	"		if (u_volOn > 0 && v_shadowViewPos.w > 0.0 && RT_MODE != 3) {\n"\
+	"			vec3 vfP = v_shadowViewPos.xyz / v_shadowViewPos.w;\n"\
+	"			float vfLen = length(vfP);\n"\
+	"			float vfL = min(vfLen, u_volC.w);\n"\
+	"			if (vfL > 1.0) {\n"\
+	"				vec3 vfD = vfP / vfLen;\n"\
+	"				float vfStep = vfL / 14.0;\n"\
+	"				float vfJ = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"\
+	"				float vfT = 1.0;\n"\
+	"				vec3 vfS = vec3(0.0);\n"\
+	"				for (int k = 0; k < 14; k++) {\n"\
+	"					vec3 vfQ = vfD * ((float(k) + vfJ) * vfStep);\n"\
+	"					vec3 vfTc = (u_volM * vec4(vfQ, 1.0)).xyz;\n"\
+	"					vec3 vfE = abs(vfTc - u_volC.xyz);\n"\
+	"					float vfEdge = smoothstep(0.5, 0.36, max(vfE.x, vfE.y)) * smoothstep(0.5, 0.36, vfE.z);\n"\
+	"					float vfA = 1.0 - exp(-textureLod(u_volTex, vfTc, 0.0).a * vfEdge * u_volP.x * vfStep);\n"\
+	"					vec3 vfLit = u_volColor;\n"\
+	"					if (u_volBeamPos.w > 0.0) {\n"\
+	"						vec3 vfLq = vfQ - u_volBeamPos.xyz;\n"\
+	"						float vfLd = max(length(vfLq), 1.0);\n"\
+	"						float vfCone = smoothstep(u_volBeamCone.y, u_volBeamCone.x, dot(vfLq, u_volBeamDir.xyz) / vfLd);\n"\
+	"						float vfAtt = clamp(1.0 - vfLd / u_volBeamDir.w, 0.0, 1.0);\n"\
+	"						vfLit += vec3(u_volBeamCone.z * vfCone * vfAtt * vfAtt);\n"\
+	"					}\n"\
+	"					vfS += vfT * vfA * vfLit;\n"\
+	"					vfT *= 1.0 - vfA;\n"\
+	"				}\n"\
+	"				fragColor.rgb = (u_fogToBlack > 0 || RT_MODE >= 12) ? fragColor.rgb * vfT : fragColor.rgb * vfT + vfS;\n"\
+	"			}\n"\
+	"		}\n"\
+	"#endif\n"\
+	"#endif\n"\
 	/* VOIDPROBE second frame: every fog-tail fragment is written as (fogAmt, is3d,
 	 * 200) so the histogram shows which fog levels the off-colour pixels carry, and
 	 * anything still at its real colour is proven to come from outside this tail. */\
@@ -4382,6 +4440,13 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 			glUseProgram(prevProg);
 		}
 	}
+#if defined(RENDERER_OGL)
+	GR_VolFogLocations(sh->shader, sh->volLoc);
+#else
+	for (int v = 0; v < 8; v++)
+		sh->volLoc[v] = -1;
+#endif
+	sh->volFrame = -1;
 #endif
 }
 
@@ -4810,7 +4875,7 @@ static GTEShader* GR_LeanShaderFor(GTEShader* shader)
 {
 	int filterGate, shadowOn;
 
-	if (!s_leanShadersOk || !g_PsyX_LeanShaders)
+	if (!s_leanShadersOk || !g_PsyX_LeanShaders || GR_VolFogActive())
 		return shader;
 	filterGate = g_PsxSplitIsGlyph       ? 0
 	           : g_PsxDitherSuppressed ? (g_cfg_menuFilter ? 2 : 0)
@@ -5049,6 +5114,9 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 
 	if (u_fogStrengthLoc != -1)
 		UC_1f(u_fogStrengthLoc, g_PsyX_FogStrength);
+#if defined(RENDERER_OGL)
+	GR_VolFogUniforms(shader->volLoc, &shader->volFrame);
+#endif
 
 	/* Per-pixel flashlight cone. u_flashlightOn is 0 unless BOTH the master
 	 * config flag and the per-frame game push are set, so the OFF path never
