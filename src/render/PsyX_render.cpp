@@ -2551,11 +2551,11 @@ static int GR_ShadowMode(void)
 }
 
 float g_PsyX_FogColor[3] = { 0.0f, 0.0f, 0.0f };
-/* World fog density multiplier. 1.0 = native PC shader fog; >1 deepens it toward the
- * PSX double-poly fog look the single-pass shader drops. Console `fogstr`; pushed as
- * u_fogStrength and applied against v_fogAmount in the fragment shader. Default 1.1 to
- * match the PSX/DuckStation fog depth (was the value baked in the original PR). */
-float g_PsyX_FogStrength = 1.1f;
+/* World fog density multiplier. 1.0 = the fog the game computes per vertex, which
+ * side-by-side shots against DuckStation matched (sh1pc issue #223; 1.1 hid what the
+ * console shows at the fog's edge). Console `fogstr`; pushed as u_fogStrength and
+ * applied against v_fogAmount in the fragment shader. */
+float g_PsyX_FogStrength = 1.0f;
 /* Fog mode for the CURRENT blend: 1 = fade additive/subtractive prims (blood, muzzle
  * flash, etc.) toward black so they fade OUT in fog, instead of blending toward the
  * light fog color — which whitened their edges/faded pixels in daytime. Set by
@@ -2601,7 +2601,12 @@ int g_PsxFogToBlack = 0;
  * deliberately NOT OR'd in here, because otherwise prims whose tpage sets
  * the DTD bit would still show a dither pattern with the setting off.
  *
- * After adding the dither offset we quantize to 5 bits per channel
+ * After adding the dither offset we drop to 5 bits per channel the way the
+ * GPU does, truncating (x * 255 / 8, i.e. x * 31.875), and widen back as an
+ * emulator shows it (31 = white). Rounding instead lifted anything within a
+ * few levels of black onto the first step under half the pattern: a
+ * checkerboard over black that the console draws flat (issue #231).
+ * Quantizing to 5 bits per channel
  * (PSX framebuffer depth) so the noise translates to actual color
  * banding rather than staying as a smooth gradient — that's what
  * produces the visible "film grain" look. */
@@ -2616,7 +2621,7 @@ int g_PsxFogToBlack = 0;
 		"		float dStrength = u_ditherForce * v_is3d;\n"\
 		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * dStrength);\n"\
 		"		if (u_ditherForce > 0.5 && v_is3d > 0.5) {\n"\
-		"		    fragColor.xyz = floor(fragColor.xyz * 32.0 + 0.5) / 32.0;\n"\
+		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
 		"		}\n"
 
 /* Same dither as GPU_DITHERING but skips the `fragColor *= v_color`
@@ -2663,7 +2668,7 @@ int g_PsxFogToBlack = 0;
 		"		float dGate = v_is3d * (1.0 - isVoid);\n"\
 		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * u_ditherForce * dGate * addDither * (1.0 - fogAmt));\n"\
 		"		if (u_ditherForce > 0.5 && dGate > 0.5) {\n"\
-		"		    vec3 qcol = floor(fragColor.xyz * 32.0 + 0.5) / 32.0;\n"\
+		"		    vec3 qcol = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
 		"		    fragColor.xyz = mix(qcol, fragColor.xyz, fogAmt);\n"\
 		"		}\n"
 
@@ -6819,7 +6824,7 @@ static const char* s_postShaderSrc =
 	"		mat4 dith = mat4(-4.0, 0.0, -3.0, 1.0, 2.0, -2.0, 3.0, -1.0, -3.0, 1.0, -4.0, 0.0, 3.0, -1.0, 2.0, -2.0) / 255.0;\n"
 	"		ivec2 dc = ivec2(mod(cell, 4.0));\n"
 	"		col += vec3(dith[dc.x][dc.y]);\n"
-	"		col = floor(col * 32.0 + 0.5) / 32.0;\n"
+	"		col = floor(clamp(col, 0.0, 1.0) * 31.875) / 31.0;\n"
 	"	} else if (u_postMode == 8) {\n"                     /* Cinematic: grade + vignette + grain */
 	"		col = colorGrade(texture2D(s_texture, uv).rgb);\n"
 	"		vec2 d = uv - 0.5; col *= clamp(1.0 - dot(d, d) * 0.9, 0.0, 1.0);\n"
