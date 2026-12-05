@@ -36,6 +36,10 @@ extern float g_PsyX_FlashlightOuterCos;
 extern float g_PsyX_FlashlightRange;
 extern float g_PsyX_FlashlightSize;
 extern float g_PsyX_FlashlightIntensity;
+extern int   g_PsyX_UsePerPixelFlashlight;
+extern int   g_PsyX_FlashlightActive;
+extern int   g_PsyX_FlashlightPoint;
+extern float g_PsyX_FlashlightPointRange;
 
 void GR_VolFogShadowInfo(unsigned* tex, const float** matrix, float* bias);
 
@@ -416,13 +420,13 @@ int GR_VolFogFrame(void)
 }
 
 /* The lit shaders' fog uniforms, in the order GR_VolFogLocations fills them. */
-enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_COUNT };
+enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_BCOL, VFL_COUNT };
 
 void GR_VolFogLocations(GLuint program, GLint* loc)
 {
 	static const char* const names[VFL_COUNT] = {
 		"u_volOn", "u_volM", "u_volC", "u_volP", "u_volColor", "u_volBeamPos", "u_volBeamDir", "u_volBeamCone",
-		"u_volShadowM" };
+		"u_volShadowM", "u_volBeamColor" };
 	GLint t;
 	int   i;
 
@@ -461,7 +465,11 @@ static void VF_ViewToTex(float m[16])
 
 void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 {
-	float m[16], c[4], p[4], bpos[4], bdir[4], bcone[4];
+	float m[16], c[4], p[4], bpos[4], bdir[4], bcone[4], bcol[3] = { 1.0f, 1.0f, 1.0f };
+	/* The match (g_PsyX_FlashlightPoint) shines every way: a cone that takes
+	 * in every direction, its own short reach, its flame's colour, and no
+	 * shadow map (that would take six, one a side). */
+	const int point = g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive && g_PsyX_FlashlightPoint;
 
 	if (loc[VFL_ON] == -1 || *uploadedFrame == s_serial)
 		return;
@@ -486,7 +494,7 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 	bpos[0] = g_PsyX_FlashlightPos[0];
 	bpos[1] = g_PsyX_FlashlightPos[1];
 	bpos[2] = g_PsyX_FlashlightPos[2];
-	bpos[3] = g_PsyX_RtLampOn ? 1.0f : 0.0f;
+	bpos[3] = (g_PsyX_RtLampOn || point) ? 1.0f : 0.0f;
 	bdir[0] = g_PsyX_FlashlightDir[0];
 	bdir[1] = g_PsyX_FlashlightDir[1];
 	bdir[2] = g_PsyX_FlashlightDir[2];
@@ -503,8 +511,21 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 		bcone[1] = outer;
 		bcone[2] = 0.4f * lum * g_PsyX_FlashlightIntensity;
 		bcone[3] = 0.0f;
+		if (point)
+		{
+			int k;
+
+			bcone[0] = -2.0f;
+			bcone[1] = -3.0f;
+			/* The flame lights a few metres of thin mist, not a long beam's
+			 * worth: at the beam's strength it measured invisible (2026-12-05). */
+			bcone[2] = 4.0f * lum;
+			bdir[3]  = 0.6f * g_PsyX_FlashlightPointRange;
+			for (k = 0; k < 3; k++)
+				bcol[k] = (lum > 0.0f) ? g_PsyX_FlashlightColor[k] / lum : 1.0f;
+		}
 	}
-	if (s_shadowOk && bpos[3] > 0.0f)
+	if (s_shadowOk && bpos[3] > 0.0f && !point)
 	{
 		unsigned     tex;
 		const float* sm;
@@ -528,6 +549,8 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 	glUniform4fv(loc[VFL_BPOS], 1, bpos);
 	glUniform4fv(loc[VFL_BDIR], 1, bdir);
 	glUniform4fv(loc[VFL_BCONE], 1, bcone);
+	if (loc[VFL_BCOL] != -1)
+		glUniform3fv(loc[VFL_BCOL], 1, bcol);
 }
 
 #else /* !RENDERER_OGL */

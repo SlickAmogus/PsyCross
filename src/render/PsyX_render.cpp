@@ -3130,6 +3130,7 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_volBeamPos;\n"\
 	"	uniform vec4 u_volBeamDir;\n"\
 	"	uniform vec4 u_volBeamCone;\n"\
+	"	uniform vec3 u_volBeamColor;\n"\
 	"	uniform mat4 u_volShadowM;\n"\
 	"	uniform sampler2D u_volShadowTex;\n"\
 	"#endif\n"\
@@ -3496,7 +3497,7 @@ int g_PsxFogToBlack = 0;
 	"					vfT *= 1.0 - vfA;\n"\
 	"				}\n"\
 	/* The beam, marched on its own over its own reach in finer steps: the fog it lights is shadowed through the flashlight's shadow map (u_volBeamCone.w), so what stands in the beam casts a dark shaft. */\
-	"				float vbL = min(vfLen, u_volBeamDir.w);\n"\
+	"				float vbL = min(vfLen, length(u_volBeamPos.xyz) + u_volBeamDir.w);\n"\
 	"				if (u_volBeamPos.w > 0.0 && vbL > 1.0) {\n"\
 	"					float vbStep = vbL / 20.0;\n"\
 	"					float vbJ = fract(vfJ + 0.618034);\n"\
@@ -3523,7 +3524,7 @@ int g_PsxFogToBlack = 0;
 	"						vbS += vbT * vbA * vbCone * vbAtt * vbAtt;\n"\
 	"						vbT *= 1.0 - vbA;\n"\
 	"					}\n"\
-	"					vfS += vec3(vbS * u_volBeamCone.z);\n"\
+	"					vfS += u_volBeamColor * (vbS * u_volBeamCone.z);\n"\
 	"				}\n"\
 	"				fragColor.rgb = (u_fogToBlack > 0 || RT_MODE >= 12) ? fragColor.rgb * vfT : fragColor.rgb * vfT + vfS;\n"\
 	"			}\n"\
