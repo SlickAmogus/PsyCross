@@ -580,7 +580,8 @@ static int RtCreateDevice(void)
 	VkPhysicalDeviceRayQueryFeaturesKHR frq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
 	VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 
-	rt.loader = LoadLibraryA("vulkan-1.dll");
+	if (rt.loader == NULL)
+		rt.loader = LoadLibraryA("vulkan-1.dll");
 	if (rt.loader == NULL)
 		return RtFail("Vulkan is not installed (vulkan-1.dll)");
 	vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(rt.loader, "vkGetInstanceProcAddr");
@@ -1071,6 +1072,57 @@ int PsyX_RT_Init(void* (*glGetProc)(const char* name))
 	eprintf("[RT] ready in %lld ms: KHR ray query beside OpenGL, %d triangles max\n",
 	        (long long)((t1.QuadPart - t0.QuadPart) * 1000 / tf.QuadPart), (int)RT_MAX_TRIS);
 	return 1;
+}
+
+int PsyX_RT_Probe(void* (*glGetProc)(const char* name))
+{
+	static int s_probed = -1;
+	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+	VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+	int ok;
+
+	if (rt.state != 0)
+		return rt.state > 0;
+	if (s_probed >= 0)
+		return s_probed;
+	s_probed = 0;
+
+	/* Without the GL side the device is picked by its extensions alone: the
+	 * player is on another renderer and would switch to native GL for it. */
+	if (glGetProc && !RtLoadGl(glGetProc))
+		return 0;
+	if (rt.loader == NULL)
+		rt.loader = LoadLibraryA("vulkan-1.dll");
+	if (rt.loader == NULL)
+	{
+		eprintf("[RT] probe: Vulkan is not installed (vulkan-1.dll)\n");
+		return 0;
+	}
+	vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(rt.loader, "vkGetInstanceProcAddr");
+	if (vkGetInstanceProcAddr == NULL)
+		return 0;
+	vkCreateInstance = (PFN_vkCreateInstance)vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+	app.pApplicationName = "PsyCross RT";
+	app.apiVersion = VK_API_VERSION_1_2;
+	ici.pApplicationInfo = &app;
+	if (vkCreateInstance == NULL || vkCreateInstance(&ici, NULL, &rt.instance) != VK_SUCCESS)
+		return 0;
+
+	ok = 1;
+#define RT_LOAD(name) 	name = (PFN_##name)vkGetInstanceProcAddr(rt.instance, #name); 	if (name == NULL) ok = 0;
+	RT_VK_INSTANCE_FUNCS(RT_LOAD)
+#undef RT_LOAD
+	/* RtPickDevice marks the tracer failed when no GPU qualifies, which is
+	 * what starting it would conclude too. */
+	if (ok)
+		ok = RtPickDevice();
+	if (vkDestroyInstance)
+		vkDestroyInstance(rt.instance, NULL);
+	rt.instance = VK_NULL_HANDLE;
+	rt.physical = VK_NULL_HANDLE;
+	s_probed = ok;
+	eprintf("[RT] probe: %s\n", ok ? "this GPU traces rays" : rt.status);
+	return ok;
 }
 
 const char* PsyX_RT_Status(void)
@@ -1799,6 +1851,7 @@ void PsyX_RT_Shutdown(void)
 int         PsyX_RT_Init(void* (*glGetProc)(const char* name)) { (void)glGetProc; return 0; }
 const char* PsyX_RT_Status(void) { return "not built into this version"; }
 void        PsyX_RT_Shutdown(void) {}
+int         PsyX_RT_Probe(void* (*glGetProc)(const char* name)) { (void)glGetProc; return 0; }
 int         PsyX_RT_SetSize(int width, int height) { (void)width; (void)height; return 0; }
 unsigned    PsyX_RT_GBufferTexture(void) { return 0; }
 unsigned    PsyX_RT_MaskTexture(void) { return 0; }

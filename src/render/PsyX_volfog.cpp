@@ -1,0 +1,570 @@
+/* Volumetric fog: a grid of fog around the player that the wind moves and the
+ * bodies in the scene push aside, and that every 3D surface is fogged through.
+ *
+ * The grid is world-anchored and wraps: a texel holds the world cell whose
+ * index equals its own modulo the grid size, so following the player costs
+ * nothing but refilling the cells that came into range. It lives in two
+ * RGBA16F 3D textures (velocity in metres per second, density), one read and
+ * one written each frame, updated by a fragment pass one slice at a time.
+ * Texture axes are world X, Z, Y, so the slices are heights.
+ *
+ * The lit world shaders march from the camera to their own fragment through
+ * the grid (GPU_LIT_TAIL): extinction dims what is behind the fog, the fog's
+ * own light is the map's fog colour plus the flashlight's beam where the beam
+ * crosses it. Native OpenGL only; elsewhere nothing here runs. */
+
+#include "PsyX/PsyX_public.h"
+#include "PsyX/PsyX_render.h"
+#include "PsyX/PsyX_backend.h"
+#include "../platform.h"
+
+#include <math.h>
+#include <string.h>
+
+int   g_PsyX_VolFog        = 0;
+float g_PsyX_VolFogDensity = 1.0f;
+
+#if defined(RENDERER_OGL)
+
+extern float g_PsyX_FogColor[3];
+extern int   g_PsyX_RtLampOn;
+extern float g_PsyX_FlashlightPos[3];
+extern float g_PsyX_FlashlightDir[3];
+extern float g_PsyX_FlashlightColor[3];
+extern float g_PsyX_FlashlightInnerCos;
+extern float g_PsyX_FlashlightOuterCos;
+extern float g_PsyX_FlashlightRange;
+extern float g_PsyX_FlashlightSize;
+extern float g_PsyX_FlashlightIntensity;
+extern int   g_PsyX_UsePerPixelFlashlight;
+extern int   g_PsyX_FlashlightActive;
+extern int   g_PsyX_FlashlightPoint;
+extern float g_PsyX_FlashlightPointRange;
+
+void GR_VolFogShadowInfo(unsigned* tex, const float** matrix, float* bias);
+
+extern ShaderID  g_PreviousShader;
+extern TextureID g_lastBoundTexture;
+extern int       g_PreviousBlendMode;
+extern int       g_PreviousDepthMode;
+extern int       g_PreviousStencilMode;
+extern int       g_PreviousScissorState;
+
+#define VF_NX    80   /* world X */
+#define VF_NZ    80   /* world Z */
+#define VF_NY    20   /* height */
+#define VF_CELL  0.5f /* metres */
+#define VF_UNIT  7    /* texture unit the lit shaders read the grid on */
+#define VF_SHADOW_UNIT 10 /* and the flashlight's shadow map, for the beam */
+#define VF_GROUND_UNIT 11 /* the ground map, read by the simulation only */
+/* How far a fragment marches, in view units (1/256 m): the grid reaches 20 m
+ * each way from the player and fades out over its outer quarter. */
+#define VF_MARCH (30.0f * 256.0f)
+
+static GLuint   s_tex[2];
+static GLuint   s_fbo;
+static GLuint   s_vao;
+static ShaderID s_prog = (ShaderID)-1;
+static int      s_failed;
+static int      s_cur;          /* the texture holding this frame's fog */
+static int      s_haveFrame;    /* PsyX_VolFog_Frame since the last simulate */
+static int      s_active;       /* the lit shaders fog this draw */
+static int      s_shadowOk;     /* the shadow map was drawn this frame for the beam */
+static int      s_frame;
+static int      s_serial;       /* bumped whenever the lit shaders' fog uniforms change */
+static float    s_org[3], s_orgPrev[3];
+static int      s_orgValid;
+static float    s_time;
+
+static float          s_viewToWorld[12];
+static float          s_center[3];
+static float          s_dt;
+static PsyXVolFogBody s_bodies[PSYX_VOLFOG_MAX_BODIES];
+static int            s_bodyCount;
+
+static GLuint s_groundTex;
+static float  s_ground[PSYX_VOLFOG_GROUND_N * PSYX_VOLFOG_GROUND_N];
+static float  s_groundCell;
+static int    s_groundDirty, s_groundOn;
+
+static GLint s_locGround, s_locGroundOn;
+static GLint s_locPrev, s_locN, s_locSlice, s_locOrg, s_locOrgPrev, s_locCell, s_locT, s_locWind,
+             s_locBA, s_locBB, s_locBodies;
+
+static const char* s_simSrc =
+	"varying vec2 v_uv;\n"
+	"#ifdef VERTEX\n"
+	"void main() {\n"
+	"	vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);\n"
+	"	v_uv = (p + 1.0) * 0.5;\n"
+	"	gl_Position = vec4(p, 0.0, 1.0);\n"
+	"}\n"
+	"#else\n"
+	"#ifdef GL_ES\n"
+	"precision highp sampler3D;\n"
+	"#endif\n"
+	"uniform sampler3D u_prev;\n"
+	"uniform vec3 u_n;\n"        /* grid size, texture order (x, z, y) */
+	"uniform float u_slice;\n"
+	"uniform vec3 u_org;\n"      /* the grid's first world cell, texture order */
+	"uniform vec3 u_orgPrev;\n"
+	"uniform float u_cell;\n"
+	"uniform vec4 u_t;\n"        /* dt, time, density, ground height where there is no ground map */
+	"uniform vec3 u_wind;\n"
+	"uniform vec4 u_bA[16];\n"   /* feet xyz, radius */
+	"uniform vec4 u_bB[16];\n"   /* velocity xyz, height */
+	"uniform int u_bodies;\n"
+	"uniform sampler2D u_ground;\n"
+	"uniform float u_groundOn;\n" /* 1 / the ground map's size in metres, 0 without one */
+	"float Hash(vec3 p) {\n"
+	"	p = fract(p * 0.3183099 + 0.1);\n"
+	"	p *= 17.0;\n"
+	"	return fract(p.x * p.y * p.z * (p.x + p.y + p.z));\n"
+	"}\n"
+	"float Noise(vec3 x) {\n"
+	"	vec3 i = floor(x);\n"
+	"	vec3 f = fract(x);\n"
+	"	f = f * f * (3.0 - 2.0 * f);\n"
+	"	return mix(mix(mix(Hash(i), Hash(i + vec3(1.0, 0.0, 0.0)), f.x),\n"
+	"	               mix(Hash(i + vec3(0.0, 1.0, 0.0)), Hash(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),\n"
+	"	           mix(mix(Hash(i + vec3(0.0, 0.0, 1.0)), Hash(i + vec3(1.0, 0.0, 1.0)), f.x),\n"
+	"	               mix(Hash(i + vec3(0.0, 1.0, 1.0)), Hash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y), f.z);\n"
+	"}\n"
+	/* What a cell settles back to: knee-high mist over the floor, broken into slow-drifting banks, under a thin haze; none below the floor, which inside a solid block would stand as a wall of fog at its sides. */
+	"float Base(vec3 w) {\n"
+	"	float g = (u_groundOn > 0.0) ? textureLod(u_ground, w.xz * u_groundOn, 0.0).r : u_t.w;\n"
+	"	float h = max(w.y - g, 0.0);\n"
+	"	vec3 q = w * 0.35 - u_wind * (u_t.y * 0.35);\n"
+	"	float n = Noise(q) * 0.65 + Noise(q * 2.3 + 7.1) * 0.35;\n"
+	"	return u_t.z * (exp(-h / 0.6) * (0.2 + 2.6 * n * n) + 0.18 * exp(-h / 4.0)) * smoothstep(g - 1.0, g - 0.25, w.y);\n"
+	"}\n"
+	"vec3 Tc(vec3 w) { return vec3(w.x, w.z, w.y) / (u_n * u_cell); }\n"
+	"void main() {\n"
+	"	vec3 idx = vec3(floor(gl_FragCoord.xy), u_slice);\n"
+	"	vec3 cn = u_org + mod(idx - u_org, u_n);\n"
+	"	vec3 cp = u_orgPrev + mod(idx - u_orgPrev, u_n);\n"
+	"	vec3 w = (vec3(cn.x, cn.z, cn.y) + 0.5) * u_cell;\n"
+	"	float dt = u_t.x;\n"
+	"	float base = Base(w);\n"
+	"	vec3 v = u_wind;\n"
+	"	float d = base;\n"
+	"	if (all(equal(cn, cp))) {\n"
+	"		vec3 cur = textureLod(u_prev, Tc(w), 0.0).rgb;\n"
+	"		vec4 a = textureLod(u_prev, Tc(w - cur * dt), 0.0);\n"
+	"		v = mix(a.rgb, u_wind, 1.0 - exp(-dt / 0.8));\n"
+	"		d = a.a + (base - a.a) * (1.0 - exp(-dt / 4.0));\n"
+	"	}\n"
+	/* A body clears the fog it moves through and drags it along: the faster it
+	 * goes, the more it clears and the further it throws the fog to its sides.
+	 * Rates per second, so a body standing still keeps a shallow hollow (the
+	 * refill above balances it) instead of emptying its cells. The drag reaches
+	 * past the body, which is what leaves a wake. */
+	"	for (int i = 0; i < 16; i++) {\n"
+	"		if (i >= u_bodies) break;\n"
+	"		vec3 f = u_bA[i].xyz;\n"
+	"		float r = u_bA[i].w;\n"
+	"		vec3 c = vec3(f.x, clamp(w.y, f.y + r * 0.5, f.y + max(u_bB[i].w - r * 0.5, r * 0.5)), f.z);\n"
+	"		vec3 dv = w - c;\n"
+	"		float dist = length(dv);\n"
+	"		float sp = length(u_bB[i].xyz);\n"
+	"		float kd = clamp(1.0 - dist / (r * 1.2), 0.0, 1.0);\n"
+	"		float kv = clamp(1.0 - dist / (r * 1.8), 0.0, 1.0);\n"
+	"		if (kd > 0.0)\n"
+	"			d *= exp(-dt * kd * kd * (0.5 + 6.0 * clamp(sp / 3.0, 0.0, 1.0)));\n"
+	"		if (kv > 0.0) {\n"
+	"			vec3 rad = (dist > 0.001) ? dv / dist : vec3(0.0);\n"
+	"			rad.y *= 0.3;\n"
+	"			v = mix(v, u_bB[i].xyz * 0.15 + rad * sp * 1.2, 1.0 - exp(-dt * kv * kv * 4.0));\n"
+	"		}\n"
+	"	}\n"
+	"	float vl = length(v);\n"
+	"	if (vl > 6.0) v *= 6.0 / vl;\n"
+	"	fragColor = vec4(v, max(d, 0.0));\n"
+	"}\n"
+	"#endif\n";
+
+int PsyX_VolFog_Supported(void)
+{
+	return !g_grIsGLES && !s_failed;
+}
+
+extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3], float dt,
+                                  const PsyXVolFogBody* bodies, int count)
+{
+	if (count > PSYX_VOLFOG_MAX_BODIES)
+		count = PSYX_VOLFOG_MAX_BODIES;
+	memcpy(s_viewToWorld, viewToWorld, sizeof(s_viewToWorld));
+	memcpy(s_center, center, sizeof(s_center));
+	s_dt = (dt < 0.0f) ? 0.0f : ((dt > 0.1f) ? 0.1f : dt);
+	if (count > 0)
+		memcpy(s_bodies, bodies, sizeof(PsyXVolFogBody) * count);
+	s_bodyCount = count;
+	s_haveFrame = 1;
+}
+
+extern "C" void PsyX_VolFog_Ground(const float* heights, float cell)
+{
+	if (!heights || cell <= 0.0f)
+	{
+		s_groundOn = 0;
+		return;
+	}
+	memcpy(s_ground, heights, sizeof(s_ground));
+	s_groundCell  = cell;
+	s_groundDirty = 1;
+	s_groundOn    = 1;
+}
+
+static int VF_Init(void)
+{
+	int i;
+
+	if (s_prog != (ShaderID)-1)
+		return 1;
+	if (s_failed)
+		return 0;
+
+	s_prog = GR_Shader_Compile(s_simSrc);
+	if (s_prog == (ShaderID)-1 || s_prog == 0)
+	{
+		s_failed = 1;
+		eprintf("[VOLFOG] the fog shader did not build: volumetric fog off\n");
+		return 0;
+	}
+	s_locPrev    = glGetUniformLocation(s_prog, "u_prev");
+	s_locN       = glGetUniformLocation(s_prog, "u_n");
+	s_locSlice   = glGetUniformLocation(s_prog, "u_slice");
+	s_locOrg     = glGetUniformLocation(s_prog, "u_org");
+	s_locOrgPrev = glGetUniformLocation(s_prog, "u_orgPrev");
+	s_locCell    = glGetUniformLocation(s_prog, "u_cell");
+	s_locT       = glGetUniformLocation(s_prog, "u_t");
+	s_locWind    = glGetUniformLocation(s_prog, "u_wind");
+	s_locBA      = glGetUniformLocation(s_prog, "u_bA");
+	s_locBB      = glGetUniformLocation(s_prog, "u_bB");
+	s_locBodies  = glGetUniformLocation(s_prog, "u_bodies");
+	s_locGround  = glGetUniformLocation(s_prog, "u_ground");
+	s_locGroundOn = glGetUniformLocation(s_prog, "u_groundOn");
+
+	glGenTextures(2, s_tex);
+	for (i = 0; i < 2; i++)
+	{
+		glBindTexture(GL_TEXTURE_3D, s_tex[i]);
+		glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, VF_NX, VF_NZ, VF_NY, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
+	}
+	glBindTexture(GL_TEXTURE_3D, 0);
+	glGenTextures(1, &s_groundTex);
+	glBindTexture(GL_TEXTURE_2D, s_groundTex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, PSYX_VOLFOG_GROUND_N, PSYX_VOLFOG_GROUND_N, 0, GL_RED, GL_FLOAT, NULL);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glGenFramebuffers(1, &s_fbo);
+	glGenVertexArrays(1, &s_vao);
+	eprintf("[VOLFOG] grid %dx%dx%d cells of %.2f m\n", VF_NX, VF_NZ, VF_NY, VF_CELL);
+	return 1;
+}
+
+/* The fog's shader is built at start-up when the fog is on, so the first
+ * frame of play does not wait on the driver for it. */
+extern "C" void PsyX_VolFog_WarmUp(void)
+{
+	if (!g_grIsGLES)
+		VF_Init();
+}
+
+/* Before the frame's draws: one step of the fog, then the grid on its unit. */
+void GR_VolFogSimulate(void)
+{
+	GLint prevFbo = 0, prevVp[4];
+	float org[3], n[3] = { (float)VF_NX, (float)VF_NZ, (float)VF_NY };
+	float bA[PSYX_VOLFOG_MAX_BODIES * 4], bB[PSYX_VOLFOG_MAX_BODIES * 4];
+	float wind[3] = { 0.35f, 0.0f, 0.2f };
+	int   i, z, dst;
+
+	s_frame++;
+	s_serial++;
+	if (!g_PsyX_VolFog || g_grIsGLES || !s_haveFrame)
+	{
+		s_active = 0;
+		return;
+	}
+	s_haveFrame = 0;
+	s_shadowOk  = 0;
+	if (!VF_Init())
+	{
+		s_active = 0;
+		return;
+	}
+
+	/* The grid's first cell, texture order (x, z, y), so the player sits in
+	 * its middle. */
+	org[0] = floorf(s_center[0] / VF_CELL) - VF_NX / 2;
+	org[1] = floorf(s_center[2] / VF_CELL) - VF_NZ / 2;
+	org[2] = floorf(s_center[1] / VF_CELL) - VF_NY / 4;
+	if (!s_orgValid)
+	{
+		/* Nothing written yet: every cell starts from the settled fog. */
+		s_orgPrev[0] = org[0] + 100000.0f;
+		s_orgPrev[1] = org[1];
+		s_orgPrev[2] = org[2];
+		s_orgValid   = 1;
+	}
+	memcpy(s_org, org, sizeof(org));
+	s_time += s_dt;
+
+	for (i = 0; i < s_bodyCount; i++)
+	{
+		bA[i * 4 + 0] = s_bodies[i].pos[0];
+		bA[i * 4 + 1] = s_bodies[i].pos[1];
+		bA[i * 4 + 2] = s_bodies[i].pos[2];
+		bA[i * 4 + 3] = s_bodies[i].radius;
+		bB[i * 4 + 0] = s_bodies[i].vel[0];
+		bB[i * 4 + 1] = s_bodies[i].vel[1];
+		bB[i * 4 + 2] = s_bodies[i].vel[2];
+		bB[i * 4 + 3] = s_bodies[i].height;
+	}
+
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+	glGetIntegerv(GL_VIEWPORT, prevVp);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_STENCIL_TEST);
+
+	dst = 1 - s_cur;
+	glUseProgram(s_prog);
+	glUniform1i(s_locPrev, 0);
+	glUniform3fv(s_locN, 1, n);
+	glUniform3fv(s_locOrg, 1, s_org);
+	glUniform3fv(s_locOrgPrev, 1, s_orgPrev);
+	glUniform1f(s_locCell, VF_CELL);
+	glUniform4f(s_locT, s_dt, s_time, g_PsyX_VolFogDensity, s_center[1]);
+	glUniform3fv(s_locWind, 1, wind);
+	if (s_bodyCount > 0)
+	{
+		glUniform4fv(s_locBA, s_bodyCount, bA);
+		glUniform4fv(s_locBB, s_bodyCount, bB);
+	}
+	glUniform1i(s_locBodies, s_bodyCount);
+	glUniform1i(s_locGround, VF_GROUND_UNIT);
+	glUniform1f(s_locGroundOn, s_groundOn ? 1.0f / (PSYX_VOLFOG_GROUND_N * s_groundCell) : 0.0f);
+
+	glActiveTexture(GL_TEXTURE0 + VF_GROUND_UNIT);
+	glBindTexture(GL_TEXTURE_2D, s_groundTex);
+	if (s_groundDirty)
+	{
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, PSYX_VOLFOG_GROUND_N, PSYX_VOLFOG_GROUND_N, GL_RED, GL_FLOAT, s_ground);
+		s_groundDirty = 0;
+	}
+
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_3D, s_tex[s_cur]);
+	glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+	glViewport(0, 0, VF_NX, VF_NZ);
+	glBindVertexArray(s_vao);
+	for (z = 0; z < VF_NY; z++)
+	{
+		glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, s_tex[dst], 0, z);
+		glUniform1f(s_locSlice, (float)z);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+	}
+	glBindVertexArray(0);
+	glBindTexture(GL_TEXTURE_3D, 0);
+	glBindTexture(GL_TEXTURE_2D, 0);
+
+	glActiveTexture(GL_TEXTURE0 + VF_UNIT);
+	glBindTexture(GL_TEXTURE_3D, s_tex[dst]);
+	glActiveTexture(GL_TEXTURE0);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+	glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+	glEnable(GL_STENCIL_TEST);
+	glUseProgram(0);
+	/* Sentinels that match no real state, as after the shadow pass: the first
+	 * split sets everything again. */
+	g_PreviousShader       = (ShaderID)-1;
+	g_lastBoundTexture     = (TextureID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousStencilMode  = -999;
+	g_PreviousScissorState = -999;
+
+	memcpy(s_orgPrev, s_org, sizeof(s_org));
+	s_cur    = dst;
+	s_active = 1;
+}
+
+int GR_VolFogActive(void)
+{
+	return s_active;
+}
+
+/* The ray tracer's receiver pass sets the lit shaders up before the shadow
+ * map is drawn, so the uniforms are sent again once it is. */
+void GR_VolFogShadowDrawn(void)
+{
+	s_shadowOk = 1;
+	s_serial++;
+}
+
+int GR_VolFogFrame(void)
+{
+	return s_frame;
+}
+
+/* The lit shaders' fog uniforms, in the order GR_VolFogLocations fills them. */
+enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_BCOL, VFL_COUNT };
+
+void GR_VolFogLocations(GLuint program, GLint* loc)
+{
+	static const char* const names[VFL_COUNT] = {
+		"u_volOn", "u_volM", "u_volC", "u_volP", "u_volColor", "u_volBeamPos", "u_volBeamDir", "u_volBeamCone",
+		"u_volShadowM", "u_volBeamColor" };
+	GLint t;
+	int   i;
+
+	for (i = 0; i < VFL_COUNT; i++)
+		loc[i] = glGetUniformLocation(program, names[i]);
+	t = glGetUniformLocation(program, "u_volTex");
+	if (t != -1)
+	{
+		GLint prev = 0, st = glGetUniformLocation(program, "u_volShadowTex");
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
+		glUseProgram(program);
+		glUniform1i(t, VF_UNIT);
+		if (st != -1)
+			glUniform1i(st, VF_SHADOW_UNIT);
+		glUseProgram((GLuint)prev);
+	}
+}
+
+/* view -> world metres is s_viewToWorld; world -> texture is (x, z, y) over
+ * the grid's size in metres. */
+static void VF_ViewToTex(float m[16])
+{
+	const float sx = 1.0f / (VF_NX * VF_CELL), sz = 1.0f / (VF_NZ * VF_CELL), sy = 1.0f / (VF_NY * VF_CELL);
+	const float* w = s_viewToWorld;
+	int          c;
+
+	/* Column-major for glUniformMatrix4fv: m[c * 4 + r]. Rows: s = X, t = Z, r = Y. */
+	for (c = 0; c < 4; c++)
+	{
+		m[c * 4 + 0] = w[0 * 4 + c] * sx;
+		m[c * 4 + 1] = w[2 * 4 + c] * sz;
+		m[c * 4 + 2] = w[1 * 4 + c] * sy;
+		m[c * 4 + 3] = (c == 3) ? 1.0f : 0.0f;
+	}
+}
+
+void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
+{
+	float m[16], c[4], p[4], bpos[4], bdir[4], bcone[4], bcol[3] = { 1.0f, 1.0f, 1.0f };
+	/* The match (g_PsyX_FlashlightPoint) shines every way: a cone that takes
+	 * in every direction, its own short reach, its flame's colour, and no
+	 * shadow map (that would take six, one a side). */
+	const int point = g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive && g_PsyX_FlashlightPoint;
+
+	if (loc[VFL_ON] == -1 || *uploadedFrame == s_serial)
+		return;
+	*uploadedFrame = s_serial;
+	glUniform1i(loc[VFL_ON], s_active);
+	if (!s_active)
+		return;
+
+	VF_ViewToTex(m);
+	/* The grid's middle in texture coordinates, unwrapped, the way the march
+	 * computes them, so a sample can tell how near the grid's edge it is. */
+	c[0] = (s_org[0] + VF_NX * 0.5f) / VF_NX;
+	c[1] = (s_org[1] + VF_NZ * 0.5f) / VF_NZ;
+	c[2] = (s_org[2] + VF_NY * 0.5f) / VF_NY;
+	c[3] = VF_MARCH;
+	/* Extinction per view unit at density 1: about a quarter of the light
+	 * lost over 10 m of the settled layer. */
+	p[0] = 0.05f / 256.0f;
+	p[1] = 0.0f; /* the shadow map's bias, below */
+	p[2] = 0.0f;
+	p[3] = 0.0f;
+	bpos[0] = g_PsyX_FlashlightPos[0];
+	bpos[1] = g_PsyX_FlashlightPos[1];
+	bpos[2] = g_PsyX_FlashlightPos[2];
+	bpos[3] = (g_PsyX_RtLampOn || point) ? 1.0f : 0.0f;
+	bdir[0] = g_PsyX_FlashlightDir[0];
+	bdir[1] = g_PsyX_FlashlightDir[1];
+	bdir[2] = g_PsyX_FlashlightDir[2];
+	bdir[3] = (g_PsyX_FlashlightRange > 1.0f) ? g_PsyX_FlashlightRange : 4096.0f;
+	{
+		const float size  = (g_PsyX_FlashlightSize > 0.0f) ? g_PsyX_FlashlightSize : 1.0f;
+		float       inner = 1.0f - size * (1.0f - g_PsyX_FlashlightInnerCos);
+		float       outer = 1.0f - size * (1.0f - g_PsyX_FlashlightOuterCos);
+		const float lum   = (g_PsyX_FlashlightColor[0] + g_PsyX_FlashlightColor[1] + g_PsyX_FlashlightColor[2]) / 3.0f;
+
+		if (inner < 0.05f) inner = 0.05f;
+		if (outer < 0.05f) outer = 0.05f;
+		bcone[0] = inner;
+		bcone[1] = outer;
+		bcone[2] = 0.4f * lum * g_PsyX_FlashlightIntensity;
+		bcone[3] = 0.0f;
+		if (point)
+		{
+			int k;
+
+			bcone[0] = -2.0f;
+			bcone[1] = -3.0f;
+			/* The flame lights a few metres of thin mist, not a long beam's
+			 * worth: at the beam's strength it measured invisible (2026-12-05). */
+			bcone[2] = 4.0f * lum;
+			bdir[3]  = 0.6f * g_PsyX_FlashlightPointRange;
+			for (k = 0; k < 3; k++)
+				bcol[k] = (lum > 0.0f) ? g_PsyX_FlashlightColor[k] / lum : 1.0f;
+		}
+	}
+	if (s_shadowOk && bpos[3] > 0.0f && !point)
+	{
+		unsigned     tex;
+		const float* sm;
+
+		GR_VolFogShadowInfo(&tex, &sm, &p[1]);
+		if (tex != 0)
+		{
+			glActiveTexture(GL_TEXTURE0 + VF_SHADOW_UNIT);
+			glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+			glActiveTexture(GL_TEXTURE0);
+			if (loc[VFL_SHM] != -1)
+				glUniformMatrix4fv(loc[VFL_SHM], 1, GL_FALSE, sm);
+			bcone[3] = 1.0f;
+		}
+	}
+
+	glUniformMatrix4fv(loc[VFL_M], 1, GL_FALSE, m);
+	glUniform4fv(loc[VFL_C], 1, c);
+	glUniform4fv(loc[VFL_P], 1, p);
+	glUniform3fv(loc[VFL_COLOR], 1, g_PsyX_FogColor);
+	glUniform4fv(loc[VFL_BPOS], 1, bpos);
+	glUniform4fv(loc[VFL_BDIR], 1, bdir);
+	glUniform4fv(loc[VFL_BCONE], 1, bcone);
+	if (loc[VFL_BCOL] != -1)
+		glUniform3fv(loc[VFL_BCOL], 1, bcol);
+}
+
+#else /* !RENDERER_OGL */
+
+int PsyX_VolFog_Supported(void) { return 0; }
+extern "C" void PsyX_VolFog_WarmUp(void) {}
+extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3], float dt,
+                                  const PsyXVolFogBody* bodies, int count)
+{
+	(void)viewToWorld; (void)center; (void)dt; (void)bodies; (void)count;
+}
+extern "C" void PsyX_VolFog_Ground(const float* heights, float cell) { (void)heights; (void)cell; }
+void GR_VolFogSimulate(void) {}
+int  GR_VolFogActive(void) { return 0; }
+void GR_VolFogShadowDrawn(void) {}
+
+#endif
