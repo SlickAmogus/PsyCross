@@ -3132,6 +3132,7 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_volC;\n"\
 	"	uniform vec4 u_volP;\n"\
 	"	uniform vec3 u_volColor;\n"\
+	"	uniform vec4 u_volNight;\n"\
 	"	uniform vec4 u_volBeamPos;\n"\
 	"	uniform vec4 u_volBeamDir;\n"\
 	"	uniform vec4 u_volBeamCone;\n"\
@@ -3479,7 +3480,7 @@ int g_PsxFogToBlack = 0;
 	"			fragColor.rgb *= (1.0 - fogAmt);\n"\
 	"		else\n"\
 	"			fragColor.rgb = mix(fragColor.rgb, u_fogColor, fogAmt);\n"\
-	/* Volumetric fog (PsyX_volfog.cpp): march from the camera to this fragment through the grid. The fog dims what lies behind it and adds its own light: the map's fog colour, and the flashlight's beam where it crosses the fog. An additive or subtractive prim is only dimmed. */\
+	/* Volumetric fog (PsyX_volfog.cpp): march from the camera to this fragment through the grid. The fog dims what lies behind it and adds its own light: the map's fog colour, and the flashlight's beam where it crosses the fog. An additive or subtractive prim is only dimmed. Where the map fogs to black, u_volNight lights the thick ground mist only: the thin haze over a long view would otherwise gather it into a veil at the far edges. */\
 	"#ifndef SH_LEAN\n"\
 	"#if __VERSION__ >= 130\n"\
 	"		if (u_volOn > 0 && v_shadowViewPos.w > 0.0 && RT_MODE != 3) {\n"\
@@ -3497,8 +3498,9 @@ int g_PsxFogToBlack = 0;
 	"					vec3 vfTc = (u_volM * vec4(vfQ, 1.0)).xyz;\n"\
 	"					vec3 vfE = abs(vfTc - u_volC.xyz);\n"\
 	"					float vfEdge = smoothstep(0.5, 0.36, max(vfE.x, vfE.y)) * smoothstep(0.5, 0.36, vfE.z);\n"\
-	"					float vfA = 1.0 - exp(-textureLod(u_volTex, vfTc, 0.0).a * vfEdge * u_volP.x * vfStep);\n"\
-	"					vfS += vfT * vfA * u_volColor;\n"\
+	"					float vfDen = textureLod(u_volTex, vfTc, 0.0).a;\n"\
+	"					float vfA = 1.0 - exp(-vfDen * vfEdge * u_volP.x * vfStep);\n"\
+	"					vfS += vfT * vfA * (u_volColor + u_volNight.rgb * smoothstep(u_volNight.w, u_volNight.w + 1.0, vfDen));\n"\
 	"					vfT *= 1.0 - vfA;\n"\
 	"				}\n"\
 	/* The beam, marched on its own over its own reach in finer steps: the fog it lights is shadowed through the flashlight's shadow map (u_volBeamCone.w), so what stands in the beam casts a dark shaft. */\

@@ -60,6 +60,12 @@ extern int       g_PreviousScissorState;
 /* How far a fragment marches, in view units (1/256 m): the grid reaches 20 m
  * each way from the player and fades out over its outer quarter. */
 #define VF_MARCH (30.0f * 256.0f)
+/* The ground mist's own light where the map fogs to black, and the density it
+ * starts at (the haze is ~0.2, the settled mist 0.4-3), see GR_VolFogUniforms. */
+#define VF_NIGHT_R    2.50f
+#define VF_NIGHT_G    2.70f
+#define VF_NIGHT_B    3.30f
+#define VF_NIGHT_FROM 0.35f
 
 static GLuint   s_tex[2];
 static GLuint   s_fbo;
@@ -156,9 +162,10 @@ static const char* s_simSrc =
 	"	}\n"
 	/* A body clears the fog it moves through and drags it along: the faster it
 	 * goes, the more it clears and the further it throws the fog to its sides.
-	 * Rates per second, so a body standing still keeps a shallow hollow (the
-	 * refill above balances it) instead of emptying its cells. The drag reaches
-	 * past the body, which is what leaves a wake. */
+	 * Rates per second, scaled by speed: a body standing still clears nothing,
+	 * so the mist settles back round its feet (a standing hollow left Harry
+	 * always ringed by bare floor). The drag reaches past the body, which is
+	 * what leaves a wake. */
 	"	for (int i = 0; i < 16; i++) {\n"
 	"		if (i >= u_bodies) break;\n"
 	"		vec3 f = u_bA[i].xyz;\n"
@@ -167,10 +174,13 @@ static const char* s_simSrc =
 	"		vec3 dv = w - c;\n"
 	"		float dist = length(dv);\n"
 	"		float sp = length(u_bB[i].xyz);\n"
-	"		float kd = clamp(1.0 - dist / (r * 1.2), 0.0, 1.0);\n"
-	"		float kv = clamp(1.0 - dist / (r * 1.8), 0.0, 1.0);\n"
+	/* The body's own radius, but never under a cell's reach: a 0.3 m body
+	 * between cell centres would touch none of them and clear nothing. */
+	"		float rc = max(r, u_cell * 0.8);\n"
+	"		float kd = clamp(1.0 - dist / rc, 0.0, 1.0);\n"
+	"		float kv = clamp(1.0 - dist / (rc * 1.3), 0.0, 1.0);\n"
 	"		if (kd > 0.0)\n"
-	"			d *= exp(-dt * kd * kd * (0.5 + 6.0 * clamp(sp / 3.0, 0.0, 1.0)));\n"
+	"			d *= exp(-dt * kd * kd * 6.0 * clamp(sp / 3.0, 0.0, 1.0));\n"
 	"		if (kv > 0.0) {\n"
 	"			vec3 rad = (dist > 0.001) ? dv / dist : vec3(0.0);\n"
 	"			rad.y *= 0.3;\n"
@@ -420,13 +430,13 @@ int GR_VolFogFrame(void)
 }
 
 /* The lit shaders' fog uniforms, in the order GR_VolFogLocations fills them. */
-enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_BCOL, VFL_COUNT };
+enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_BCOL, VFL_NIGHT, VFL_COUNT };
 
 void GR_VolFogLocations(GLuint program, GLint* loc)
 {
 	static const char* const names[VFL_COUNT] = {
 		"u_volOn", "u_volM", "u_volC", "u_volP", "u_volColor", "u_volBeamPos", "u_volBeamDir", "u_volBeamCone",
-		"u_volShadowM", "u_volBeamColor" };
+		"u_volShadowM", "u_volBeamColor", "u_volNight" };
 	GLint t;
 	int   i;
 
@@ -546,6 +556,23 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 	glUniform4fv(loc[VFL_C], 1, c);
 	glUniform4fv(loc[VFL_P], 1, p);
 	glUniform3fv(loc[VFL_COLOR], 1, g_PsyX_FogColor);
+	if (loc[VFL_NIGHT] != -1)
+	{
+		/* Dark maps fog to black, and black mist only shows where a lamp
+		 * crosses it: none round Harry's feet, no wake behind anyone. There
+		 * the ground mist gets a dim cool light of its own, fading out as
+		 * the map's fog colour brightens toward daytime grey. */
+		static const float night[4] = { VF_NIGHT_R, VF_NIGHT_G, VF_NIGHT_B, VF_NIGHT_FROM };
+		const float        fogLum = (g_PsyX_FogColor[0] + g_PsyX_FogColor[1] + g_PsyX_FogColor[2]) / 3.0f;
+		float              w = 1.0f - (fogLum - 0.05f) / 0.15f, n[4];
+		int                k;
+
+		w = (w < 0.0f) ? 0.0f : ((w > 1.0f) ? 1.0f : w);
+		for (k = 0; k < 3; k++)
+			n[k] = night[k] * w;
+		n[3] = night[3];
+		glUniform4fv(loc[VFL_NIGHT], 1, n);
+	}
 	glUniform4fv(loc[VFL_BPOS], 1, bpos);
 	glUniform4fv(loc[VFL_BDIR], 1, bdir);
 	glUniform4fv(loc[VFL_BCONE], 1, bcone);
