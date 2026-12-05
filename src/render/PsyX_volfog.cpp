@@ -37,6 +37,8 @@ extern float g_PsyX_FlashlightRange;
 extern float g_PsyX_FlashlightSize;
 extern float g_PsyX_FlashlightIntensity;
 
+void GR_VolFogShadowInfo(unsigned* tex, const float** matrix, float* bias);
+
 extern ShaderID  g_PreviousShader;
 extern TextureID g_lastBoundTexture;
 extern int       g_PreviousBlendMode;
@@ -49,6 +51,8 @@ extern int       g_PreviousScissorState;
 #define VF_NY    20   /* height */
 #define VF_CELL  0.5f /* metres */
 #define VF_UNIT  7    /* texture unit the lit shaders read the grid on */
+#define VF_SHADOW_UNIT 10 /* and the flashlight's shadow map, for the beam */
+#define VF_GROUND_UNIT 11 /* the ground map, read by the simulation only */
 /* How far a fragment marches, in view units (1/256 m): the grid reaches 20 m
  * each way from the player and fades out over its outer quarter. */
 #define VF_MARCH (30.0f * 256.0f)
@@ -61,7 +65,9 @@ static int      s_failed;
 static int      s_cur;          /* the texture holding this frame's fog */
 static int      s_haveFrame;    /* PsyX_VolFog_Frame since the last simulate */
 static int      s_active;       /* the lit shaders fog this draw */
+static int      s_shadowOk;     /* the shadow map was drawn this frame for the beam */
 static int      s_frame;
+static int      s_serial;       /* bumped whenever the lit shaders' fog uniforms change */
 static float    s_org[3], s_orgPrev[3];
 static int      s_orgValid;
 static float    s_time;
@@ -72,6 +78,12 @@ static float          s_dt;
 static PsyXVolFogBody s_bodies[PSYX_VOLFOG_MAX_BODIES];
 static int            s_bodyCount;
 
+static GLuint s_groundTex;
+static float  s_ground[PSYX_VOLFOG_GROUND_N * PSYX_VOLFOG_GROUND_N];
+static float  s_groundCell;
+static int    s_groundDirty, s_groundOn;
+
+static GLint s_locGround, s_locGroundOn;
 static GLint s_locPrev, s_locN, s_locSlice, s_locOrg, s_locOrgPrev, s_locCell, s_locT, s_locWind,
              s_locBA, s_locBB, s_locBodies;
 
@@ -93,11 +105,13 @@ static const char* s_simSrc =
 	"uniform vec3 u_org;\n"      /* the grid's first world cell, texture order */
 	"uniform vec3 u_orgPrev;\n"
 	"uniform float u_cell;\n"
-	"uniform vec4 u_t;\n"        /* dt, time, density, ground height */
+	"uniform vec4 u_t;\n"        /* dt, time, density, ground height where there is no ground map */
 	"uniform vec3 u_wind;\n"
 	"uniform vec4 u_bA[16];\n"   /* feet xyz, radius */
 	"uniform vec4 u_bB[16];\n"   /* velocity xyz, height */
 	"uniform int u_bodies;\n"
+	"uniform sampler2D u_ground;\n"
+	"uniform float u_groundOn;\n" /* 1 / the ground map's size in metres, 0 without one */
 	"float Hash(vec3 p) {\n"
 	"	p = fract(p * 0.3183099 + 0.1);\n"
 	"	p *= 17.0;\n"
@@ -112,13 +126,13 @@ static const char* s_simSrc =
 	"	           mix(mix(Hash(i + vec3(0.0, 0.0, 1.0)), Hash(i + vec3(1.0, 0.0, 1.0)), f.x),\n"
 	"	               mix(Hash(i + vec3(0.0, 1.0, 1.0)), Hash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y), f.z);\n"
 	"}\n"
-	/* What a cell settles back to: knee-high mist over the floor at the
-	 * player's feet, broken into slow-drifting banks, under a thin haze. */
+	/* What a cell settles back to: knee-high mist over the floor, broken into slow-drifting banks, under a thin haze; none below the floor, which inside a solid block would stand as a wall of fog at its sides. */
 	"float Base(vec3 w) {\n"
-	"	float h = max(w.y - u_t.w, 0.0);\n"
+	"	float g = (u_groundOn > 0.0) ? textureLod(u_ground, w.xz * u_groundOn, 0.0).r : u_t.w;\n"
+	"	float h = max(w.y - g, 0.0);\n"
 	"	vec3 q = w * 0.35 - u_wind * (u_t.y * 0.35);\n"
 	"	float n = Noise(q) * 0.65 + Noise(q * 2.3 + 7.1) * 0.35;\n"
-	"	return u_t.z * (exp(-h / 0.6) * (0.2 + 2.6 * n * n) + 0.18 * exp(-h / 4.0));\n"
+	"	return u_t.z * (exp(-h / 0.6) * (0.2 + 2.6 * n * n) + 0.18 * exp(-h / 4.0)) * smoothstep(g - 1.0, g - 0.25, w.y);\n"
 	"}\n"
 	"vec3 Tc(vec3 w) { return vec3(w.x, w.z, w.y) / (u_n * u_cell); }\n"
 	"void main() {\n"
@@ -184,6 +198,19 @@ extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float cente
 	s_haveFrame = 1;
 }
 
+extern "C" void PsyX_VolFog_Ground(const float* heights, float cell)
+{
+	if (!heights || cell <= 0.0f)
+	{
+		s_groundOn = 0;
+		return;
+	}
+	memcpy(s_ground, heights, sizeof(s_ground));
+	s_groundCell  = cell;
+	s_groundDirty = 1;
+	s_groundOn    = 1;
+}
+
 static int VF_Init(void)
 {
 	int i;
@@ -211,6 +238,8 @@ static int VF_Init(void)
 	s_locBA      = glGetUniformLocation(s_prog, "u_bA");
 	s_locBB      = glGetUniformLocation(s_prog, "u_bB");
 	s_locBodies  = glGetUniformLocation(s_prog, "u_bodies");
+	s_locGround  = glGetUniformLocation(s_prog, "u_ground");
+	s_locGroundOn = glGetUniformLocation(s_prog, "u_groundOn");
 
 	glGenTextures(2, s_tex);
 	for (i = 0; i < 2; i++)
@@ -224,6 +253,14 @@ static int VF_Init(void)
 		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
 	}
 	glBindTexture(GL_TEXTURE_3D, 0);
+	glGenTextures(1, &s_groundTex);
+	glBindTexture(GL_TEXTURE_2D, s_groundTex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, PSYX_VOLFOG_GROUND_N, PSYX_VOLFOG_GROUND_N, 0, GL_RED, GL_FLOAT, NULL);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	glBindTexture(GL_TEXTURE_2D, 0);
 	glGenFramebuffers(1, &s_fbo);
 	glGenVertexArrays(1, &s_vao);
 	eprintf("[VOLFOG] grid %dx%dx%d cells of %.2f m\n", VF_NX, VF_NZ, VF_NY, VF_CELL);
@@ -248,12 +285,14 @@ void GR_VolFogSimulate(void)
 	int   i, z, dst;
 
 	s_frame++;
+	s_serial++;
 	if (!g_PsyX_VolFog || g_grIsGLES || !s_haveFrame)
 	{
 		s_active = 0;
 		return;
 	}
 	s_haveFrame = 0;
+	s_shadowOk  = 0;
 	if (!VF_Init())
 	{
 		s_active = 0;
@@ -310,6 +349,16 @@ void GR_VolFogSimulate(void)
 		glUniform4fv(s_locBB, s_bodyCount, bB);
 	}
 	glUniform1i(s_locBodies, s_bodyCount);
+	glUniform1i(s_locGround, VF_GROUND_UNIT);
+	glUniform1f(s_locGroundOn, s_groundOn ? 1.0f / (PSYX_VOLFOG_GROUND_N * s_groundCell) : 0.0f);
+
+	glActiveTexture(GL_TEXTURE0 + VF_GROUND_UNIT);
+	glBindTexture(GL_TEXTURE_2D, s_groundTex);
+	if (s_groundDirty)
+	{
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, PSYX_VOLFOG_GROUND_N, PSYX_VOLFOG_GROUND_N, GL_RED, GL_FLOAT, s_ground);
+		s_groundDirty = 0;
+	}
 
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_3D, s_tex[s_cur]);
@@ -353,18 +402,27 @@ int GR_VolFogActive(void)
 	return s_active;
 }
 
+/* The ray tracer's receiver pass sets the lit shaders up before the shadow
+ * map is drawn, so the uniforms are sent again once it is. */
+void GR_VolFogShadowDrawn(void)
+{
+	s_shadowOk = 1;
+	s_serial++;
+}
+
 int GR_VolFogFrame(void)
 {
 	return s_frame;
 }
 
 /* The lit shaders' fog uniforms, in the order GR_VolFogLocations fills them. */
-enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_COUNT };
+enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_COUNT };
 
 void GR_VolFogLocations(GLuint program, GLint* loc)
 {
 	static const char* const names[VFL_COUNT] = {
-		"u_volOn", "u_volM", "u_volC", "u_volP", "u_volColor", "u_volBeamPos", "u_volBeamDir", "u_volBeamCone" };
+		"u_volOn", "u_volM", "u_volC", "u_volP", "u_volColor", "u_volBeamPos", "u_volBeamDir", "u_volBeamCone",
+		"u_volShadowM" };
 	GLint t;
 	int   i;
 
@@ -373,10 +431,12 @@ void GR_VolFogLocations(GLuint program, GLint* loc)
 	t = glGetUniformLocation(program, "u_volTex");
 	if (t != -1)
 	{
-		GLint prev = 0;
+		GLint prev = 0, st = glGetUniformLocation(program, "u_volShadowTex");
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
 		glUseProgram(program);
 		glUniform1i(t, VF_UNIT);
+		if (st != -1)
+			glUniform1i(st, VF_SHADOW_UNIT);
 		glUseProgram((GLuint)prev);
 	}
 }
@@ -403,9 +463,9 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 {
 	float m[16], c[4], p[4], bpos[4], bdir[4], bcone[4];
 
-	if (loc[VFL_ON] == -1 || *uploadedFrame == s_frame)
+	if (loc[VFL_ON] == -1 || *uploadedFrame == s_serial)
 		return;
-	*uploadedFrame = s_frame;
+	*uploadedFrame = s_serial;
 	glUniform1i(loc[VFL_ON], s_active);
 	if (!s_active)
 		return;
@@ -420,7 +480,7 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 	/* Extinction per view unit at density 1: about a quarter of the light
 	 * lost over 10 m of the settled layer. */
 	p[0] = 0.05f / 256.0f;
-	p[1] = 0.0f;
+	p[1] = 0.0f; /* the shadow map's bias, below */
 	p[2] = 0.0f;
 	p[3] = 0.0f;
 	bpos[0] = g_PsyX_FlashlightPos[0];
@@ -444,6 +504,22 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 		bcone[2] = 0.4f * lum * g_PsyX_FlashlightIntensity;
 		bcone[3] = 0.0f;
 	}
+	if (s_shadowOk && bpos[3] > 0.0f)
+	{
+		unsigned     tex;
+		const float* sm;
+
+		GR_VolFogShadowInfo(&tex, &sm, &p[1]);
+		if (tex != 0)
+		{
+			glActiveTexture(GL_TEXTURE0 + VF_SHADOW_UNIT);
+			glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+			glActiveTexture(GL_TEXTURE0);
+			if (loc[VFL_SHM] != -1)
+				glUniformMatrix4fv(loc[VFL_SHM], 1, GL_FALSE, sm);
+			bcone[3] = 1.0f;
+		}
+	}
 
 	glUniformMatrix4fv(loc[VFL_M], 1, GL_FALSE, m);
 	glUniform4fv(loc[VFL_C], 1, c);
@@ -463,7 +539,9 @@ extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float cente
 {
 	(void)viewToWorld; (void)center; (void)dt; (void)bodies; (void)count;
 }
+extern "C" void PsyX_VolFog_Ground(const float* heights, float cell) { (void)heights; (void)cell; }
 void GR_VolFogSimulate(void) {}
 int  GR_VolFogActive(void) { return 0; }
+void GR_VolFogShadowDrawn(void) {}
 
 #endif

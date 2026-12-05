@@ -433,6 +433,12 @@ extern void  PsyX_VolFog_WarmUp(void);
  * (the player's feet). dt 0 holds the fog still. */
 extern void  PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3], float dt,
                                const PsyXVolFogBody* bodies, int count);
+/* The floor the mist lies on: n x n heights in world metres, one per cell of
+ * `cell` metres, wrapped the same way as the grid (the world cell (ix, iz) is
+ * heights[(iz mod n) * n + (ix mod n)]). Sent when it changes; without one the
+ * floor is the height of `center`. */
+#define PSYX_VOLFOG_GROUND_N 40
+extern void  PsyX_VolFog_Ground(const float* heights, float cell);
 
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 }

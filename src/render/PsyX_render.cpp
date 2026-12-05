@@ -2299,7 +2299,7 @@ typedef struct
 	GLint shadowStrengthLoc;
 	GLint shadowClipLoc;
 	GLint shadowFadeDistLoc;
-	GLint volLoc[8];         /* PsyX_volfog.cpp GR_VolFogLocations */
+	GLint volLoc[12];        /* PsyX_volfog.cpp GR_VolFogLocations */
 	int   volFrame;          /* the fog frame its fog uniforms were last set for */
 #endif
 } GTEShader;
@@ -3130,6 +3130,8 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_volBeamPos;\n"\
 	"	uniform vec4 u_volBeamDir;\n"\
 	"	uniform vec4 u_volBeamCone;\n"\
+	"	uniform mat4 u_volShadowM;\n"\
+	"	uniform sampler2D u_volShadowTex;\n"\
 	"#endif\n"\
 	"	vec3 PpHero(vec3 m, vec3 Nout) {\n"\
 	"		float h = max(dot(Nout, u_ppHero.xyz), 0.0);\n"\
@@ -3490,16 +3492,38 @@ int g_PsxFogToBlack = 0;
 	"					vec3 vfE = abs(vfTc - u_volC.xyz);\n"\
 	"					float vfEdge = smoothstep(0.5, 0.36, max(vfE.x, vfE.y)) * smoothstep(0.5, 0.36, vfE.z);\n"\
 	"					float vfA = 1.0 - exp(-textureLod(u_volTex, vfTc, 0.0).a * vfEdge * u_volP.x * vfStep);\n"\
-	"					vec3 vfLit = u_volColor;\n"\
-	"					if (u_volBeamPos.w > 0.0) {\n"\
-	"						vec3 vfLq = vfQ - u_volBeamPos.xyz;\n"\
-	"						float vfLd = max(length(vfLq), 1.0);\n"\
-	"						float vfCone = smoothstep(u_volBeamCone.y, u_volBeamCone.x, dot(vfLq, u_volBeamDir.xyz) / vfLd);\n"\
-	"						float vfAtt = clamp(1.0 - vfLd / u_volBeamDir.w, 0.0, 1.0);\n"\
-	"						vfLit += vec3(u_volBeamCone.z * vfCone * vfAtt * vfAtt);\n"\
-	"					}\n"\
-	"					vfS += vfT * vfA * vfLit;\n"\
+	"					vfS += vfT * vfA * u_volColor;\n"\
 	"					vfT *= 1.0 - vfA;\n"\
+	"				}\n"\
+	/* The beam, marched on its own over its own reach in finer steps: the fog it lights is shadowed through the flashlight's shadow map (u_volBeamCone.w), so what stands in the beam casts a dark shaft. */\
+	"				float vbL = min(vfLen, u_volBeamDir.w);\n"\
+	"				if (u_volBeamPos.w > 0.0 && vbL > 1.0) {\n"\
+	"					float vbStep = vbL / 20.0;\n"\
+	"					float vbJ = fract(vfJ + 0.618034);\n"\
+	"					float vbT = 1.0;\n"\
+	"					float vbS = 0.0;\n"\
+	"					for (int k = 0; k < 20; k++) {\n"\
+	"						vec3 vbQ = vfD * ((float(k) + vbJ) * vbStep);\n"\
+	"						vec3 vbLq = vbQ - u_volBeamPos.xyz;\n"\
+	"						float vbLd = max(length(vbLq), 1.0);\n"\
+	"						float vbCone = smoothstep(u_volBeamCone.y, u_volBeamCone.x, dot(vbLq, u_volBeamDir.xyz) / vbLd);\n"\
+	"						vec3 vbTc = (u_volM * vec4(vbQ, 1.0)).xyz;\n"\
+	"						vec3 vbE = abs(vbTc - u_volC.xyz);\n"\
+	"						float vbEdge = smoothstep(0.5, 0.36, max(vbE.x, vbE.y)) * smoothstep(0.5, 0.36, vbE.z);\n"\
+	"						float vbA = 1.0 - exp(-textureLod(u_volTex, vbTc, 0.0).a * vbEdge * u_volP.x * vbStep);\n"\
+	"						if (vbCone > 0.0 && u_volBeamCone.w > 0.0) {\n"\
+	"							vec4 vbLp = u_volShadowM * vec4(vbQ, 1.0);\n"\
+	"							if (vbLp.w > 0.0) {\n"\
+	"								vec3 vbUv = vbLp.xyz / vbLp.w * 0.5 + 0.5;\n"\
+	"								if (vbUv.x > 0.0 && vbUv.x < 1.0 && vbUv.y > 0.0 && vbUv.y < 1.0 && vbUv.z < 1.0 && vbUv.z - u_volP.y > textureLod(u_volShadowTex, vbUv.xy, 0.0).r)\n"\
+	"									vbCone = 0.0;\n"\
+	"							}\n"\
+	"						}\n"\
+	"						float vbAtt = clamp(1.0 - vbLd / u_volBeamDir.w, 0.0, 1.0);\n"\
+	"						vbS += vbT * vbA * vbCone * vbAtt * vbAtt;\n"\
+	"						vbT *= 1.0 - vbA;\n"\
+	"					}\n"\
+	"					vfS += vec3(vbS * u_volBeamCone.z);\n"\
 	"				}\n"\
 	"				fragColor.rgb = (u_fogToBlack > 0 || RT_MODE >= 12) ? fragColor.rgb * vfT : fragColor.rgb * vfT + vfS;\n"\
 	"			}\n"\
@@ -7315,6 +7339,24 @@ int GR_FlashlightShadowActive(void)
 	        !g_PsxPresentLastFrame) ? 1 : 0;
 }
 
+/* The volumetric fog's beam is shadowed through the flashlight's shadow map,
+ * so the map is drawn for it even where the surfaces take their shadows from
+ * the ray tracer or take none. A flame shines every way and is left out. */
+int GR_VolFogShadowWanted(void)
+{
+	extern int GR_VolFogActive(void);
+
+	return (GR_VolFogActive() && g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint && g_PsyX_ShadowsAllowed &&
+	        !g_PsxPresentLastFrame) ? 1 : 0;
+}
+
+void GR_VolFogShadowInfo(unsigned* tex, const float** matrix, float* bias)
+{
+	*tex    = g_shadowDepthTex;
+	*matrix = g_shadowLightMatrix;
+	*bias   = g_PsyX_FlashlightShadowBias;
+}
+
 static GLint s_shadowPrevFBO = 0;
 static GLint s_shadowPrevViewport[4] = { 0, 0, 0, 0 };
 
@@ -7791,6 +7833,7 @@ void GR_ShadowPassSplit(TextureID texture, TexFormat texFormat, int mixed, int s
                         int nativeW, int nativeH, int offsetX, int offsetY)
 { (void)texture; (void)texFormat; (void)mixed; (void)semi; (void)nativeW; (void)nativeH; (void)offsetX; (void)offsetY; }
 void GR_ShadowPassEnd(void) {}
+int  GR_VolFogShadowWanted(void) { return 0; }
 #endif
 
 /* See g_PsxPresentLastFrame above. Called from PsyX_EndScene after the
