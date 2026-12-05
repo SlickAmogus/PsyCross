@@ -4473,8 +4473,27 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 #if defined(RENDERER_OGL)
 	GR_VolFogLocations(sh->shader, sh->volLoc);
 #else
-	for (int v = 0; v < 8; v++)
+	for (int v = 0; v < (int)(sizeof(sh->volLoc) / sizeof(sh->volLoc[0])); v++)
 		sh->volLoc[v] = -1;
+	/* The fog tail is compiled in here too and its samplers stay active (the
+	 * branch on u_volOn is a runtime one). Left on unit 0, u_volTex is a
+	 * sampler3D on s_texture's unit, which GLES 3.0 and WebGL 2 reject at
+	 * every draw (INVALID_OPERATION): give both the units native GL uses. */
+	{
+		GLint t = glGetUniformLocation(sh->shader, "u_volTex");
+		GLint st = glGetUniformLocation(sh->shader, "u_volShadowTex");
+		if (t != -1 || st != -1)
+		{
+			GLint prevProg = 0;
+			glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+			glUseProgram(sh->shader);
+			if (t != -1)
+				glUniform1i(t, 7);
+			if (st != -1)
+				glUniform1i(st, 10);
+			glUseProgram(prevProg);
+		}
+	}
 #endif
 	sh->volFrame = -1;
 #endif
