@@ -2404,6 +2404,11 @@ int   g_PsyX_UseRtReflections = 0;
 /* Ray-traced ambient occlusion: the game's baked light is dimmed where a
  * surface is closed in by what is near it. */
 int   g_PsyX_UseRtAo          = 0;
+/* Outdoors under daylight fog the occlusion greys the whole picture by a
+ * level or two and a roughness map reflects only fog, for about 5 and 4 ms
+ * a frame (daytime street, built-in materials, 2026-12-06): neither runs. */
+int   g_PsyX_RtDaylight       = 0;
+int   g_PsyX_RtTraced         = 0;
 int   g_PsyX_RtAoSamples      = 4;
 int   g_PsyX_RtDenoise        = 1;
 /* Bounce light: rays a pixel, strength, and how far a bounce ray looks
@@ -7526,7 +7531,7 @@ int GR_RtReflectionsEnabled(void)
 
 int GR_RtAoActive(void)
 {
-	return (g_PsyX_UseRtAo && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
+	return (g_PsyX_UseRtAo && !g_PsyX_RtDaylight && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
 }
 
 int GR_RtGiActive(void)

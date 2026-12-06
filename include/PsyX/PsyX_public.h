@@ -119,6 +119,11 @@ extern int							GR_RtWarmUp(void);
  * Same requirements as the shadows; independent of them and of the flashlight. */
 extern int							g_PsyX_UseRtReflections;
 extern int							g_PsyX_UseRtAo;
+/* The game says when the view is outdoors under daylight fog, where the
+ * occlusion and a roughness map's reflection show next to nothing. */
+extern int							g_PsyX_RtDaylight;
+/* Set whenever the tracer runs; the game reads and clears it. */
+extern int							g_PsyX_RtTraced;
 extern int							g_PsyX_RtAoSamples;
 /* Ray-traced shadows and occlusion are blended with the frames before. */
 extern int							g_PsyX_RtDenoise;
