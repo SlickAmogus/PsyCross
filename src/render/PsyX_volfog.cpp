@@ -24,6 +24,7 @@
 
 int   g_PsyX_VolFog        = 0;
 float g_PsyX_VolFogDensity = 1.0f;
+int   g_PsyX_VolFogTakeover = 0;
 
 #if defined(RENDERER_OGL)
 
@@ -64,20 +65,18 @@ extern int       g_PreviousScissorState;
 /* How far a fragment marches, in view units (1/256 m): the grid reaches 20 m
  * each way from the player and fades out over its outer quarter. */
 #define VF_MARCH (30.0f * 256.0f)
-/* The ground mist's own light where the map fogs to black, and the density it
- * starts at (the haze is ~0.2, the settled mist 0.4-3), see GR_VolFogUniforms. */
-#define VF_NIGHT_R    2.50f
-#define VF_NIGHT_G    2.70f
-#define VF_NIGHT_B    3.30f
-#define VF_NIGHT_FROM 0.35f
-/* The lit shaders' fog is thin (0.05 a metre); the pass's mist is thicker
- * and its night light is scaled down to match. */
-#define VF_NIGHT_LIT_SCALE  1.0f
-#define VF_NIGHT_POST_SCALE 0.16f
-/* The pass: extinction a metre at density 1 (the settled mist runs 0.4-3, so
- * knee-high it hides the floor a few metres off), and the lamp's strength. */
-#define VF_POST_EXTINCTION 0.35f
-#define VF_POST_BEAM       2.5f
+/* The fog's own light where the map fogs to black: a dim, cool grey, the
+ * same everywhere, so a dark room reads as one full of dust rather than
+ * empty. Lighting only the thick parts made them glow like smoke. */
+#define VF_NIGHT_R    0.075f
+#define VF_NIGHT_G    0.080f
+#define VF_NIGHT_B    0.095f
+/* Extinction a metre at density 1. The haze runs 0.35 up high to 0.6 at the
+ * floor, so about a third of the light is lost over 4 m, two thirds over 10 m:
+ * close and heavy, while Harry and what is near him stay clear. */
+#define VF_EXTINCTION 0.35f
+/* The lamp's strength in the fog. */
+#define VF_POST_BEAM  1.5f
 
 static GLuint   s_tex[2];
 static GLuint   s_fbo;
@@ -150,13 +149,12 @@ static const char* s_simSrc =
 	"	           mix(mix(Hash(i + vec3(0.0, 0.0, 1.0)), Hash(i + vec3(1.0, 0.0, 1.0)), f.x),\n"
 	"	               mix(Hash(i + vec3(0.0, 1.0, 1.0)), Hash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y), f.z);\n"
 	"}\n"
-	/* What a cell settles back to: knee-high mist over the floor, broken into slow-drifting banks, under a thin haze; none below the floor, which inside a solid block would stand as a wall of fog at its sides. */
+	/* What a cell settles back to: an even haze filling the air, a little heavier toward the floor, with only broad, slow unevenness (banks with their own shape read as smoke and came and went as they drifted by); none below the floor, which inside a solid block would stand as a wall of fog at its sides. */
 	"float Base(vec3 w) {\n"
 	"	float g = (u_groundOn > 0.0) ? textureLod(u_ground, w.xz * u_groundOn, 0.0).r : u_t.w;\n"
 	"	float h = max(w.y - g, 0.0);\n"
-	"	vec3 q = w * 0.35 - u_wind * (u_t.y * 0.35);\n"
-	"	float n = Noise(q) * 0.65 + Noise(q * 2.3 + 7.1) * 0.35;\n"
-	"	return u_t.z * (exp(-h / 0.6) * (0.2 + 2.6 * n * n) + 0.04 * exp(-h / 4.0)) * smoothstep(g - 1.0, g - 0.25, w.y);\n"
+	"	float n = Noise(w * 0.12 - u_wind * (u_t.y * 0.05));\n"
+	"	return u_t.z * (0.35 + 0.25 * exp(-h / 1.2)) * (0.85 + 0.3 * n) * smoothstep(g - 1.0, g - 0.25, w.y);\n"
 	"}\n"
 	"vec3 Tc(vec3 w) { return vec3(w.x, w.z, w.y) / (u_n * u_cell); }\n"
 	"void main() {\n"
@@ -172,7 +170,7 @@ static const char* s_simSrc =
 	"		vec3 cur = textureLod(u_prev, Tc(w), 0.0).rgb;\n"
 	"		vec4 a = textureLod(u_prev, Tc(w - cur * dt), 0.0);\n"
 	"		v = mix(a.rgb, u_wind, 1.0 - exp(-dt / 0.8));\n"
-	"		d = a.a + (base - a.a) * (1.0 - exp(-dt / 4.0));\n"
+	"		d = a.a + (base - a.a) * (1.0 - exp(-dt / 6.0));\n"
 	"	}\n"
 	/* A body clears the fog it moves through and drags it along: the faster it
 	 * goes, the more it clears and the further it throws the fog to its sides.
@@ -191,21 +189,27 @@ static const char* s_simSrc =
 	/* The body's own radius, but never under a cell's reach: a 0.3 m body
 	 * between cell centres would touch none of them and clear nothing. */
 	"		float rc = max(r, u_cell * 0.8);\n"
-	"		float kd = clamp(1.0 - dist / rc, 0.0, 1.0);\n"
+	"		float kd = smoothstep(rc * 1.2, rc * 0.6, dist);\n"
 	/* What is cleared is the body's own width; the air it moves reaches a
-	 * little further, so the mist beside it stirs without being emptied. */
+	 * little further, so the fog beside it stirs without being emptied. A
+	 * walking body empties what it passes through (a body crosses a cell in
+	 * about half a second at a walk), so the path it leaves stands open. */
 	"		float kv = clamp(1.0 - dist / (rc * 2.5), 0.0, 1.0);\n"
+	"		float go = clamp(sp / 0.6, 0.0, 1.0);\n"
 	"		if (kd > 0.0)\n"
-	"			d *= exp(-dt * kd * kd * 10.0 * clamp(sp / 3.0, 0.0, 1.0));\n"
+	"			d *= exp(-dt * kd * 30.0 * go);\n"
+	/* What it clears is not lost: it bunches up just outside the body, ahead
+	 * and to the sides, and the push carries it off, so the fog is seen to
+	 * be shoved aside, not only to vanish. */
+	"		float kr = clamp(1.0 - abs(dist - rc * 1.6) / (rc * 0.6), 0.0, 1.0);\n"
+	"		if (kr > 0.0)\n"
+	"			d = min(d + dt * kr * go * base * 2.5, base * 1.8);\n"
 	"		if (kv > 0.0) {\n"
 	"			vec3 rad = (dist > 0.001) ? dv / dist : vec3(0.0);\n"
 	"			rad.y *= 0.3;\n"
+	/* Outward only. Air drawn back in behind the body refilled its path in a
+	 * tenth of a second at a run, so no path was ever seen. */
 	"			vec3 push = u_bB[i].xyz * 0.15 + rad * sp * 1.2;\n"
-	/* Behind a moving body the mist it threw aside curls back in toward its
-	 * path, which is what turns a wake into eddies instead of a clean cut. */
-	"			vec2 md = (sp > 0.05) ? u_bB[i].xz / sp : vec2(0.0);\n"
-	"			float behind = clamp(-dot(rad.xz, md), 0.0, 1.0);\n"
-	"			push += vec3(-rad.x, 0.0, -rad.z) * (sp * 0.9 * behind) + vec3(-rad.z, 0.0, rad.x) * (sp * 0.5 * behind * sign(md.x * rad.z - md.y * rad.x));\n"
 	"			v = mix(v, push, 1.0 - exp(-dt * kv * kv * 4.0));\n"
 	"		}\n"
 	"	}\n"
@@ -630,20 +634,22 @@ static void VF_Beam(float bpos[4], float bdir[4], float bcone[4], float bcol[3],
 		bcone[3] = 1.0f;
 }
 
-/* Dark maps fog to black, and black mist only shows where a lamp crosses it:
- * none round Harry's feet, no wake behind anyone. There the ground mist gets a
- * dim cool light of its own, fading out as the map's fog colour brightens
- * toward daytime grey. `scale` sets it for the path's own extinction. */
-static void VF_Night(float n[4], float scale)
+/* Dark maps fog to black, and black fog only shows where a lamp crosses it:
+ * no dust in the air, no path behind anyone. There the fog gets a dim cool
+ * light of its own, fading out as the map's fog colour brightens toward
+ * daytime grey. */
+static void VF_Night(float n[4])
 {
 	const float fogLum = (g_PsyX_FogColor[0] + g_PsyX_FogColor[1] + g_PsyX_FogColor[2]) / 3.0f;
 	float       w = 1.0f - (fogLum - 0.05f) / 0.15f;
 
 	w = (w < 0.0f) ? 0.0f : ((w > 1.0f) ? 1.0f : w);
-	n[0] = VF_NIGHT_R * scale * w;
-	n[1] = VF_NIGHT_G * scale * w;
-	n[2] = VF_NIGHT_B * scale * w;
-	n[3] = VF_NIGHT_FROM;
+	n[0] = VF_NIGHT_R * w;
+	n[1] = VF_NIGHT_G * w;
+	n[2] = VF_NIGHT_B * w;
+	/* Where the density threshold of the night light starts: below every
+	 * density, so it lights all of the fog evenly. */
+	n[3] = -2.0f;
 }
 
 static void VF_Center(float c[4])
@@ -669,9 +675,7 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 
 	VF_ViewToTex(m);
 	VF_Center(c);
-	/* Extinction per view unit at density 1: about a quarter of the light
-	 * lost over 10 m of the settled layer. */
-	p[0] = 0.05f / 256.0f;
+	p[0] = VF_EXTINCTION / 256.0f;
 	p[2] = 0.0f;
 	p[3] = 0.0f;
 	VF_Beam(bpos, bdir, bcone, bcol, &p[1]);
@@ -699,7 +703,7 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 	glUniform3fv(loc[VFL_COLOR], 1, g_PsyX_FogColor);
 	if (loc[VFL_NIGHT] != -1)
 	{
-		VF_Night(n, VF_NIGHT_LIT_SCALE);
+		VF_Night(n);
 		glUniform4fv(loc[VFL_NIGHT], 1, n);
 	}
 	glUniform4fv(loc[VFL_BPOS], 1, bpos);
@@ -707,6 +711,13 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 	glUniform4fv(loc[VFL_BCONE], 1, bcone);
 	if (loc[VFL_BCOL] != -1)
 		glUniform3fv(loc[VFL_BCOL], 1, bcol);
+}
+
+/* With the whole town drawn by day the game's fog is thinned or gone; the
+ * pass takes its place, the grid's haze carried on as far as the eye goes. */
+int GR_VolFogTakeover(void)
+{
+	return g_PsyX_VolFogTakeover && s_active && s_post;
 }
 
 int GR_VolFogPostParams(PsyXVolFogPost* p)
@@ -731,10 +742,12 @@ int GR_VolFogPostParams(PsyXVolFogPost* p)
 	p->gridMetres[1] = VF_NZ * VF_CELL;
 	p->gridMetres[2] = VF_NY * VF_CELL;
 	p->gridMetres[3] = VF_CELL;
-	p->extinction    = VF_POST_EXTINCTION / 256.0f;
+	p->extinction    = VF_EXTINCTION / 256.0f;
+	/* The haze the grid settles to up high (Base), so the grid's edge does not show. */
+	p->farExtinction = GR_VolFogTakeover() ? VF_EXTINCTION * 0.35f * g_PsyX_VolFogDensity / 256.0f : 0.0f;
 	p->time          = s_time;
 	memcpy(p->fogColor, g_PsyX_FogColor, sizeof(p->fogColor));
-	VF_Night(p->night, VF_NIGHT_POST_SCALE);
+	VF_Night(p->night);
 	p->wind[0] = 0.35f;
 	p->wind[1] = 0.0f;
 	p->wind[2] = 0.2f;
@@ -769,6 +782,7 @@ void GR_VolFogSimulate(void) {}
 int  GR_VolFogActive(void) { return 0; }
 int  GR_VolFogRunning(void) { return 0; }
 int  GR_VolFogPostParams(PsyXVolFogPost* p) { (void)p; return 0; }
+int  GR_VolFogTakeover(void) { return 0; }
 void GR_VolFogShadowDrawn(void) {}
 
 #endif

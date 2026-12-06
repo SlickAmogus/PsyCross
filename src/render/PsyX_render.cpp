@@ -2315,6 +2315,7 @@ int  GR_VolFogActive(void);
 #if defined(RENDERER_OGL)
 void GR_VolFogLocations(GLuint program, GLint* loc);
 void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
+int  GR_VolFogTakeover(void);
 #endif
 
 /* The same five programs built with SH_LEAN: no filtered-sampling loop and no
@@ -5164,7 +5165,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		UC_1i(u_fogToBlackLoc, g_PsxFogToBlack);
 
 	if (u_fogStrengthLoc != -1)
-		UC_1f(u_fogStrengthLoc, g_PsyX_FogStrength);
+		UC_1f(u_fogStrengthLoc, GR_VolFogTakeover() ? 0.0f : g_PsyX_FogStrength);
 #if defined(RENDERER_OGL)
 	GR_VolFogUniforms(shader->volLoc, &shader->volFrame);
 #endif

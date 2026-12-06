@@ -8,10 +8,9 @@
  * pixel the view position comes back from the depth buffer (metric with PGXP:
  * view Z over 262144), and a ray from the camera to it is marched through the
  * simulation's grid, at half resolution: 64 steps clipped to the grid's box.
- * Each step takes the grid's density times a finer detail noise carried along
- * by the grid's own flow, is lit by the map's fog colour, dimmed by the mist
- * above it (a sky that the mist itself shades), plus on dark maps the mist's
- * own night light, plus the lamp: its cone, its reach, the flashlight's shadow
+ * Each step takes the grid's density, with a faint grain carried along by the
+ * grid's own flow, lit evenly by the map's fog colour, plus on dark maps the
+ * fog's own dim light, plus the lamp: its cone, its reach, the flashlight's shadow
  * map and a two-lobed phase function, so a beam seen end on glows and seen
  * from behind still shows. The result (light added, light let through) is
  * brought up to full size with a depth-aware filter and blended over the
@@ -33,19 +32,12 @@ static int      s_vfpW = 0, s_vfpH = 0, s_vfpHW = 0, s_vfpHH = 0;
 static ShaderID s_vfpMarch = (ShaderID)-1, s_vfpComp = (ShaderID)-1;
 static int      s_vfpFailed = 0;
 
-/* The mist's light against the map's fog colour: where mist lies thick above
- * a point it is shaded down to LO, where open to the sky lifted to HI. Over
- * 1 the open tops stand out against the background fog by day, which an
- * even fog-coloured mist never did. THICK scales the extinction, LAMP the
- * beam. */
-#define VFP_SHADE_LO 0.65f
-#define VFP_SHADE_HI 1.5f
-#define VFP_THICK    1.8f
-#define VFP_LAMP     1.8f
+/* The lamp's strength in the pass, over the lit shaders'. */
+#define VFP_LAMP     0.9f
 
 enum {
 	VFP_ORTHO = 0, VFP_VP, VFP_PROJ, VFP_V2T, VFP_V2W, VFP_C, VFP_GM, VFP_P, VFP_FOG, VFP_NIGHT, VFP_WIND,
-	VFP_BPOS, VFP_BDIR, VFP_BCONE, VFP_BCOL, VFP_SHM, VFP_TUNE, VFP_COUNT
+	VFP_BPOS, VFP_BDIR, VFP_BCONE, VFP_BCOL, VFP_SHM, VFP_COUNT
 };
 static GLint s_vfpLoc[VFP_COUNT];
 static GLint s_vfpCompVp, s_vfpCompHalf;
@@ -70,7 +62,7 @@ static const char* s_vfpMarchSrc =
 	"uniform mat4 u_v2w;\n"
 	"uniform vec4 u_c;\n"      /* grid middle (texture coords), w: march cap (view units) */
 	"uniform vec4 u_gm;\n"     /* grid size in metres, texture order; w: cell */
-	"uniform vec4 u_p;\n"      /* extinction per view unit, time, shadow bias, - */
+	"uniform vec4 u_p;\n"      /* extinction per view unit, time, shadow bias, far haze extinction per view unit */
 	"uniform vec3 u_fog;\n"
 	"uniform vec4 u_night;\n"
 	"uniform vec3 u_wind;\n"
@@ -79,7 +71,6 @@ static const char* s_vfpMarchSrc =
 	"uniform vec4 u_bCone;\n"
 	"uniform vec3 u_bCol;\n"
 	"uniform mat4 u_shM;\n"
-	"uniform vec4 u_tune;\n"
 	"const float SZMAX = 262144.0;\n"
 	"vec3 viewAt(vec2 uv, float z) {\n"
 	"	vec2 f = (uv - u_vp.xy) / u_vp.zw;\n"
@@ -109,7 +100,9 @@ static const char* s_vfpMarchSrc =
 	"	vec3 tn = min(ta, tb), tx = max(ta, tb);\n"
 	"	float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0));\n"
 	"	float t1 = min(min(tx.x, tx.y), min(tx.z, min(sd, u_c.w)));\n"
-	"	if (t1 <= t0) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+	"	float far = u_p.w / max(u_p.x, 1e-12);\n"
+	"	if (t1 <= t0) t1 = t0;\n"
+	"	if (t1 <= t0 && far <= 0.0) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
 	"	const int N = 64;\n"
 	"	float stp = (t1 - t0) / float(N);\n"
 	/* Interleaved gradient noise: each pixel starts its steps somewhere else
@@ -117,24 +110,22 @@ static const char* s_vfpMarchSrc =
 	"	float j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
 	"	float T = 1.0;\n"
 	"	vec3 S = vec3(0.0);\n"
-	"	float up = 0.6 / u_gm.z;\n"
 	"	for (int k = 0; k < N; k++) {\n"
 	"		vec3 q = dir * (t0 + (float(k) + j) * stp);\n"
 	"		vec3 tc = (u_v2t * vec4(q, 1.0)).xyz;\n"
 	"		vec3 e = abs(tc - u_c.xyz);\n"
 	"		float edge = smoothstep(0.5, 0.38, max(e.x, e.y)) * smoothstep(0.5, 0.42, e.z);\n"
 	"		vec4 g = textureLod(u_grid, tc, 0.0);\n"
-	"		if (g.a * edge < 0.002) continue;\n"
+	"		float ga = mix(far, g.a, edge);\n"
+	"		if (ga < 0.002) continue;\n"
 	"		vec3 w = (u_v2w * vec4(q, 1.0)).xyz;\n"
-	/* Detail rides the grid's flow, so a body's push shows as the wisps
-	 * moving, not only as the mist thinning. */
-	"		vec3 nq = w - u_wind * (u_p.y * 0.6) - g.rgb * 0.35;\n"
-	"		float n = textureLod(u_noise, nq * 0.25, 0.0).r * 0.62 + textureLod(u_noise, nq * 0.7 + vec3(0.37, 0.11, 0.73), 0.0).r * 0.38;\n"
-	"		float den = g.a * edge * (0.15 + 1.9 * n * n);\n"
-	"		float a = 1.0 - exp(-den * u_p.x * u_tune.z * stp);\n"
-	"		float above = textureLod(u_grid, tc + vec3(0.0, 0.0, up), 0.0).a;\n"
-	"		float occ = mix(u_tune.x, u_tune.y, exp(-above * 1.1));\n"
-	"		vec3 L = (u_fog + u_night.rgb * smoothstep(u_night.w, u_night.w + 1.0, den)) * occ;\n"
+	/* A faint grain, metres across, carried by the grid's flow: dust hanging in
+	 * the air, never the shapes of smoke. */
+	"		vec3 nq = w - u_wind * (u_p.y * 0.3) - g.rgb * 0.35;\n"
+	"		float n = textureLod(u_noise, nq * 0.09, 0.0).r;\n"
+	"		float den = ga * (0.9 + 0.2 * n);\n"
+	"		float a = 1.0 - exp(-den * u_p.x * stp);\n"
+	"		vec3 L = u_fog + u_night.rgb;\n"
 	"		if (u_bPos.w > 0.0) {\n"
 	"			vec3 lq = q - u_bPos.xyz;\n"
 	"			float ld = max(length(lq), 64.0);\n"
@@ -152,12 +143,20 @@ static const char* s_vfpMarchSrc =
 	"			}\n"
 	"			if (cone > 0.0) {\n"
 	"				float c = dot(ln, -dir);\n"
-	"				L += u_bCol * (u_bCone.z * cone * (0.75 * HG(c, 0.6) + 0.25 * HG(c, -0.3)));\n"
+	"				L += u_bCol * (u_bCone.z * cone * (0.75 * HG(c, 0.35) + 0.25 * HG(c, -0.3)));\n"
 	"			}\n"
 	"		}\n"
 	"		S += T * a * L;\n"
 	"		T *= 1.0 - a;\n"
 	"		if (T < 0.01) break;\n"
+	"	}\n"
+	/* Past the grid, and before it when the camera stands outside it, the
+	 * haze goes on evenly to what the pixel shows, or for ever to the sky. */
+	"	if (far > 0.0 && T >= 0.01) {\n"
+	"		float rest = (t1 > t0) ? t0 + max(sd - t1, 0.0) : sd;\n"
+	"		float a = sky ? 1.0 : 1.0 - exp(-u_p.w * rest);\n"
+	"		S += T * a * (u_fog + u_night.rgb);\n"
+	"		T *= 1.0 - a;\n"
 	"	}\n"
 	"	fragColor = vec4(S, T);\n"
 	"}\n"
@@ -228,7 +227,7 @@ static int GR_VfpEnsure(void)
 {
 	static const char* const names[VFP_COUNT] = {
 		"u_ortho", "u_vp", "u_proj", "u_v2t", "u_v2w", "u_c", "u_gm", "u_p", "u_fog", "u_night", "u_wind",
-		"u_bPos", "u_bDir", "u_bCone", "u_bCol", "u_shM", "u_tune" };
+		"u_bPos", "u_bDir", "u_bCone", "u_bCol", "u_shM" };
 	int i, ok = 1;
 
 	if (g_internalFBO == 0 || s_internalW <= 0 || s_internalH <= 0)
@@ -371,7 +370,7 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	pv[0] = p.extinction;
 	pv[1] = p.time;
 	pv[2] = p.shadowBias;
-	pv[3] = 0.0f;
+	pv[3] = p.farExtinction;
 	glUniform4fv(s_vfpLoc[VFP_P], 1, pv);
 	glUniform3fv(s_vfpLoc[VFP_FOG], 1, p.fogColor);
 	glUniform4fv(s_vfpLoc[VFP_NIGHT], 1, p.night);
@@ -382,10 +381,8 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	glUniform3fv(s_vfpLoc[VFP_BCOL], 1, p.beamColor);
 	glUniformMatrix4fv(s_vfpLoc[VFP_SHM], 1, GL_FALSE, p.shadowM);
 	{
-		static const float tune[4] = { VFP_SHADE_LO, VFP_SHADE_HI, VFP_THICK, VFP_LAMP };
-		float bc[4] = { p.beamCone[0], p.beamCone[1], p.beamCone[2] * tune[3], p.beamCone[3] };
+		float bc[4] = { p.beamCone[0], p.beamCone[1], p.beamCone[2] * VFP_LAMP, p.beamCone[3] };
 		glUniform4fv(s_vfpLoc[VFP_BCONE], 1, bc);
-		glUniform4fv(s_vfpLoc[VFP_TUNE], 1, tune);
 	}
 	glBindVertexArray(g_postVAO);
 	glDrawArrays(GL_TRIANGLES, 0, 3);

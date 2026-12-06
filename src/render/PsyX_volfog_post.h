@@ -14,7 +14,7 @@ typedef struct
 	float    extinction;     /* per view unit at density 1 */
 	float    time;
 	float    fogColor[3];
-	float    night[4];       /* rgb: the ground mist's own light on dark maps; w: density it starts at */
+	float    night[4];       /* rgb: the fog's own light on dark maps; w: the density it starts at */
 	float    wind[3];
 	float    beamPos[4];     /* w: 1 = a lamp is on */
 	float    beamDir[4];     /* w: reach */
@@ -22,9 +22,12 @@ typedef struct
 	float    beamColor[3];
 	float    shadowM[16];
 	float    shadowBias;
+	float    farExtinction;  /* per view unit; > 0: the fog runs on past the grid as an even haze, to the sky */
 } PsyXVolFogPost;
 
 /* 0 when the grid was not stepped this frame or the pass is not the path in use. */
 int GR_VolFogPostParams(PsyXVolFogPost* p);
+/* 1 while the pass stands in for the game's own fog this frame. */
+int GR_VolFogTakeover(void);
 
 #endif
