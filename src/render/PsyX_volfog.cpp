@@ -607,10 +607,17 @@ static void VF_Beam(float bpos[4], float bdir[4], float bcone[4], float bcol[3],
 	bpos[1] = g_PsyX_FlashlightPos[1];
 	bpos[2] = g_PsyX_FlashlightPos[2];
 	bpos[3] = (g_PsyX_RtLampOn || point) ? 1.0f : 0.0f;
-	bdir[0] = g_PsyX_FlashlightDir[0];
-	bdir[1] = g_PsyX_FlashlightDir[1];
-	bdir[2] = g_PsyX_FlashlightDir[2];
-	bdir[3] = (g_PsyX_FlashlightRange > 1.0f) ? g_PsyX_FlashlightRange : 4096.0f;
+	/* The game's aim is in GTE units, thousands long: as given, every point in
+	 * front of the lamp passed the cone test and the fog lit a half-space
+	 * with a hard edge instead of a beam. */
+	{
+		const float dl = sqrtf(g_PsyX_FlashlightDir[0] * g_PsyX_FlashlightDir[0] + g_PsyX_FlashlightDir[1] * g_PsyX_FlashlightDir[1] +
+		                       g_PsyX_FlashlightDir[2] * g_PsyX_FlashlightDir[2]);
+
+		for (k = 0; k < 3; k++)
+			bdir[k] = (dl > 0.0f) ? g_PsyX_FlashlightDir[k] / dl : ((k == 2) ? 1.0f : 0.0f);
+	}
+	bdir[3] =(g_PsyX_FlashlightRange > 1.0f) ? g_PsyX_FlashlightRange : 4096.0f;
 	if (inner < 0.05f) inner = 0.05f;
 	if (outer < 0.05f) outer = 0.05f;
 	bcone[0] = inner;

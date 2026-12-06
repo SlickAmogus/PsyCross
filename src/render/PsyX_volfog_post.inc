@@ -34,10 +34,12 @@ static int      s_vfpFailed = 0;
 
 /* The lamp's strength in the pass, over the lit shaders'. */
 #define VFP_LAMP     0.9f
+/* The share of the lamp's light the fog gets back from what the beam lights. */
+#define VFP_BOUNCE   0.3f
 
 enum {
 	VFP_ORTHO = 0, VFP_VP, VFP_PROJ, VFP_V2T, VFP_V2W, VFP_C, VFP_GM, VFP_P, VFP_FOG, VFP_NIGHT, VFP_WIND,
-	VFP_BPOS, VFP_BDIR, VFP_BCONE, VFP_BCOL, VFP_SHM, VFP_COUNT
+	VFP_BPOS, VFP_BDIR, VFP_BCONE, VFP_BCOL, VFP_SHM, VFP_BAMB, VFP_COUNT
 };
 static GLint s_vfpLoc[VFP_COUNT];
 static GLint s_vfpCompVp, s_vfpCompHalf;
@@ -71,6 +73,7 @@ static const char* s_vfpMarchSrc =
 	"uniform vec4 u_bCone;\n"
 	"uniform vec3 u_bCol;\n"
 	"uniform mat4 u_shM;\n"
+	"uniform float u_bAmb;\n"
 	"const float SZMAX = 262144.0;\n"
 	"vec3 viewAt(vec2 uv, float z) {\n"
 	"	vec2 f = (uv - u_vp.xy) / u_vp.zw;\n"
@@ -133,6 +136,14 @@ static const char* s_vfpMarchSrc =
 	"			float cone = smoothstep(u_bCone.y, u_bCone.x, dot(ln, u_bDir.xyz));\n"
 	"			float att = clamp(1.0 - ld / u_bDir.w, 0.0, 1.0);\n"
 	"			cone *= att * att;\n"
+	/* What the beam lights throws light back into the room, and the fog is lit
+	 * by it everywhere, behind the lamp and outside its cone too: from where
+	 * the beam lands, a metre and a half ahead, falling off softly with
+	 * distance and never quite to nothing, as light bounced round a room fills
+	 * it. Without it the fog outside the cone stood as a dark veil behind
+	 * Harry, over the rest of the room. No shadow: it comes from every side. */
+	"			float bd = length(q - (u_bPos.xyz + u_bDir.xyz * 384.0)) / u_bDir.w;\n"
+	"			L += u_bCol * (u_bCone.z * u_bAmb / (1.0 + bd * bd));\n"
 	"			if (cone > 0.0 && u_bCone.w > 0.0) {\n"
 	"				vec4 lp = u_shM * vec4(q, 1.0);\n"
 	"				if (lp.w > 0.0) {\n"
@@ -227,7 +238,7 @@ static int GR_VfpEnsure(void)
 {
 	static const char* const names[VFP_COUNT] = {
 		"u_ortho", "u_vp", "u_proj", "u_v2t", "u_v2w", "u_c", "u_gm", "u_p", "u_fog", "u_night", "u_wind",
-		"u_bPos", "u_bDir", "u_bCone", "u_bCol", "u_shM" };
+		"u_bPos", "u_bDir", "u_bCone", "u_bCol", "u_shM", "u_bAmb" };
 	int i, ok = 1;
 
 	if (g_internalFBO == 0 || s_internalW <= 0 || s_internalH <= 0)
@@ -383,6 +394,8 @@ extern "C" void PsyX_VolFog_Composite(int worldValid)
 	{
 		float bc[4] = { p.beamCone[0], p.beamCone[1], p.beamCone[2] * VFP_LAMP, p.beamCone[3] };
 		glUniform4fv(s_vfpLoc[VFP_BCONE], 1, bc);
+		/* The match already lights every way round it. */
+		glUniform1f(s_vfpLoc[VFP_BAMB], (p.beamCone[0] < -1.5f) ? 0.0f : VFP_BOUNCE);
 	}
 	glBindVertexArray(g_postVAO);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
