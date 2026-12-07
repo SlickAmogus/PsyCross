@@ -2925,7 +2925,11 @@ int g_PsxFogToBlack = 0;
 		"		                all(lessThan(abs(fragColor.xyz - u_fogColor), vec3(0.006)))) ? 1.0 : 0.0;\n"\
 		"		float dGate = v_is3d * (1.0 - isVoid);\n"\
 		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * u_ditherForce * dGate * addDither * (1.0 - fogAmt));\n"\
-		"		if (u_ditherForce > 0.5 && dGate > 0.5) {\n"\
+		/* The ray-traced reflection layer (u_shadowOn 12 and up) is added onto a
+		 * surface already drawn and quantized. Truncated to 5 bits on its own it
+		 * lost everything under 8/255, which in the dark is most of a reflection:
+		 * Harry in the sewer water came out as scattered specks. */\
+		"		if (u_ditherForce > 0.5 && dGate > 0.5 && !(RT_MODE >= 12 && v_texcoord.w > 1.5)) {\n"\
 		"		    vec3 qcol = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
 		"		    fragColor.xyz = mix(qcol, fragColor.xyz, fogAmt);\n"\
 		"		}\n"
