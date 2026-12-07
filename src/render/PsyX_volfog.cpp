@@ -29,7 +29,6 @@ int   g_PsyX_VolFogTakeover = 0;
 #if defined(RENDERER_OGL)
 
 extern float g_PsyX_FogColor[3];
-extern float g_PsyX_FogStrength;
 extern int   g_PsyX_RtLampOn;
 extern float g_PsyX_FlashlightPos[3];
 extern float g_PsyX_FlashlightDir[3];
@@ -237,6 +236,13 @@ extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float cente
 		memcpy(s_bodies, bodies, sizeof(PsyXVolFogBody) * count);
 	s_bodyCount = count;
 	s_haveFrame = 1;
+}
+
+/* Everything written so far is dropped: the next step starts every cell from
+ * the settled fog (a room change, the fog coming back on). */
+extern "C" void PsyX_VolFog_Reset(void)
+{
+	s_orgValid = 0;
 }
 
 extern "C" void PsyX_VolFog_Ground(const float* heights, float cell)
@@ -751,11 +757,10 @@ int GR_VolFogPostParams(PsyXVolFogPost* p)
 	p->gridMetres[2] = VF_NY * VF_CELL;
 	p->gridMetres[3] = VF_CELL;
 	p->extinction    = VF_EXTINCTION / 256.0f;
-	/* The haze the grid settles to up high (Base), so the grid's edge does not show,
-	 * times the game's fog strength: standing in for that fog, it is what the
-	 * player turns to thicken or thin the distance (1.0 as set, 2 twice as dense). */
-	p->farExtinction = GR_VolFogTakeover() ? VF_EXTINCTION * 0.35f * g_PsyX_VolFogDensity *
-	                                         (g_PsyX_FogStrength > 0.0f ? g_PsyX_FogStrength : 0.0f) / 256.0f : 0.0f;
+	/* The haze the grid settles to up high (Base), so the grid's edge does not show.
+	 * Standing in for the game's fog, the fog's own intensity is the one control:
+	 * the game's fog strength does not enter. */
+	p->farExtinction = GR_VolFogTakeover() ? VF_EXTINCTION * 0.35f * g_PsyX_VolFogDensity / 256.0f : 0.0f;
 	p->time          = s_time;
 	memcpy(p->fogColor, g_PsyX_FogColor, sizeof(p->fogColor));
 	VF_Night(p->night);
@@ -794,6 +799,7 @@ int  GR_VolFogActive(void) { return 0; }
 int  GR_VolFogRunning(void) { return 0; }
 int  GR_VolFogPostParams(PsyXVolFogPost* p) { (void)p; return 0; }
 int  GR_VolFogTakeover(void) { return 0; }
+extern "C" void PsyX_VolFog_Reset(void) {}
 void GR_VolFogShadowDrawn(void) {}
 
 #endif

@@ -445,6 +445,7 @@ extern void  PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3
  * floor is the height of `center`. */
 #define PSYX_VOLFOG_GROUND_N 40
 extern void  PsyX_VolFog_Ground(const float* heights, float cell);
+extern void  PsyX_VolFog_Reset(void);
 
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 }
