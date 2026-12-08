@@ -3201,7 +3201,9 @@ int g_PsxFogToBlack = 0;
 	"			} else {\n"\
 	"				shade = min(floor((clamp(dot(u_ppLightDir, N) / 4096.0, 0.0, 32767.0) + u_ppWorld.x) / 32.0), 255.0);\n"\
 	"			}\n"\
-	"			return vec4(min(floor(u_ppTint * shade / 128.0), 255.0) / 255.0 * bright, v_color.a);\n"\
+	"			vec3 wrgb = min(floor(u_ppTint * shade / 128.0), 255.0) / 255.0 * bright;\n"\
+	"			if (v_fade > 1.5 && u_flashlightOn > 0) wrgb = max(wrgb, v_color.rgb);\n"\
+	"			return vec4(wrgb, v_color.a);\n"\
 	"		} else {\n"\
 	"			vec3 bk = u_ppBK;\n"\
 	"			vec3 row;\n"\
@@ -3220,6 +3222,8 @@ int g_PsxFogToBlack = 0;
 	"			rgb = floor(clamp(bk + u_ppLC * ir / 65536.0, 0.0, 255.0)) / 255.0 * bright;\n"\
 	/* A character the game is fading out (a Larval Stalker vanishing) darkens by v_fade: the game dims its light for that one draw, which the uniforms, one set a frame, cannot carry. Above 1.5 is Harry's beam marker, not a fade. */\
 	"			if (v_fade <= 1.5) rgb *= 1.0 - clamp(v_fade, 0.0, 1.0);\n"\
+	/* The player's own body under his flashlight: the light sits at his chest, so per fragment almost all of him faces away from it and only the back colour is left, near black once the beam's base dim and the 5-bit step follow. The game's own per-vertex light (v_color) is what the PSX shows him with; he keeps at least that. */\
+	"			if (v_fade > 1.5 && u_flashlightOn > 0) rgb = max(rgb, v_color.rgb);\n"\
 	"		}\n"\
 	"		if (u_ppHeroOn > 0) rgb = PpHero(rgb, -N / 4064.0);\n"\
 	"		return vec4(rgb, v_color.a);\n"\
@@ -3284,7 +3288,8 @@ int g_PsxFogToBlack = 0;
 	"		if (u_flashlightOn > 0 && u_fogToBlack == 0) {\n"\
 	"			vec3 flP = v_viewpos;\n"\
 	"			if (flP.z > 0.0) {\n"\
-	"				fragColor.rgb *= (u_flashlightOn > 1) ? 0.3 : ((u_flStyle > 0) ? 0.49 : 0.15);\n"\
+	/* The player's own body (v_fade >= 2) stands behind his beam, so the Modern style's hard 0.15 surround was all the light he got: about 6/255 on a dark street, which the 5-bit dither step truncates to black. He takes the classic base instead, the share the PSX leaves him. */\
+	"				fragColor.rgb *= (u_flashlightOn > 1) ? 0.3 : ((u_flStyle > 0 || v_fade > 1.5) ? 0.49 : 0.15);\n"\
 	/* normalize() of a zero vector is 0/0 = NaN, and a NaN here propagates through
 	 * dot/smoothstep into the += below, wiping the cone while the dim above has
 	 * already landed -- a dark scene with no beam. Desktop drivers commonly flush
