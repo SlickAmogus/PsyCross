@@ -4525,6 +4525,7 @@ void DrawAllSplits()
 		const bool rtAo         = GR_RtAoActive() != 0;
 		const bool rtGi         = GR_RtGiActive() != 0;
 
+		GR_RtDropInactive(rtShadows, GR_RtReflectionsActive(), rtAo, rtGi);
 		if (shadows || rtReflections || rtAo || rtGi)
 			GR_GpuBucket(0);
 		/* The ray tracer runs for its shadows, for reflections on a frame

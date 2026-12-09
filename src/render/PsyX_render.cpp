@@ -7554,6 +7554,23 @@ int GR_RtReflectionsActive(void)
 	return (GR_RtReflectionsEnabled() && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame) ? 1 : 0;
 }
 
+/* An effect that has stopped (daylight ends ambient occlusion, the flashlight
+ * going off ends bounce light) traces no new image, and the last one traced
+ * would be laid over every frame after it: walking out of a dark house into
+ * the daylit street kept the room's occlusion on the street until the next
+ * door. */
+void GR_RtDropInactive(int shadows, int reflections, int ao, int gi)
+{
+	if (!shadows)
+		s_rtMaskValid = 0;
+	if (!reflections)
+		s_rtReflValid = 0;
+	if (!ao)
+		s_rtAoValid = 0;
+	if (!gi)
+		s_rtGiValid = 0;
+}
+
 static GLuint GR_RtAtlasCompile(GLenum stage, const char* source)
 {
 	GLuint shader = glCreateShader(stage);
@@ -7865,6 +7882,7 @@ int  GR_RtShadowsActive(void) { return 0; }
 int  GR_RtReflectionsEnabled(void) { return 0; }
 int  GR_RtReflectionsActive(void) { return 0; }
 int  GR_RtPassBegin(void) { return 0; }
+void GR_RtDropInactive(int shadows, int reflections, int ao, int gi) { (void)shadows; (void)reflections; (void)ao; (void)gi; }
 int  GR_RtAoActive(void) { return 0; }
 void GR_RtPassEnd(int shadows, int reflections, int ao, int gi) { (void)shadows; (void)reflections; (void)ao; (void)gi; }
 int  GR_RtGiActive(void) { return 0; }
