@@ -6738,6 +6738,9 @@ static TextureID g_postTex = (TextureID)-1;
 static int      g_postW = 0;
 static int      g_postH = 0;
 static unsigned g_postFrame = 0;
+/* Set while presenting a shader preset's output: the adjustments and the
+ * tonemap were applied before the preset ran. */
+static int      s_postPlain = 0;
 
 static const char* s_postShaderSrc =
 	"varying vec2 v_uv;\n"
@@ -6861,6 +6864,9 @@ static const char* s_postShaderSrc =
 	"		ivec2 dc = ivec2(mod(cell, 4.0));\n"
 	"		col += vec3(dith[dc.x][dc.y]);\n"
 	"		col = floor(clamp(col, 0.0, 1.0) * 31.875) / 31.0;\n"
+	"	} else if (u_postMode == 9) {\n"                     /* Cinematic without grain: a preset adds it */
+	"		col = colorGrade(texture2D(s_texture, uv).rgb);\n"
+	"		vec2 d = uv - 0.5; col *= clamp(1.0 - dot(d, d) * 0.9, 0.0, 1.0);\n"
 	"	} else if (u_postMode == 8) {\n"                     /* Cinematic: grade + vignette + grain */
 	"		col = colorGrade(texture2D(s_texture, uv).rgb);\n"
 	"		vec2 d = uv - 0.5; col *= clamp(1.0 - dot(d, d) * 0.9, 0.0, 1.0);\n"
@@ -6970,7 +6976,7 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 	if (g_postLoc_time != -1)
 		glUniform1f(g_postLoc_time, (float)(g_postFrame & 1023));
 	if (g_postLoc_tonemap != -1)
-		glUniform1i(g_postLoc_tonemap, g_cfg_tonemap);
+		glUniform1i(g_postLoc_tonemap, s_postPlain ? 0 : g_cfg_tonemap);
 	if (g_postLoc_postInt != -1)
 		glUniform1f(g_postLoc_postInt, g_cfg_postProcessIntensity);
 	if (g_postLoc_fxPixel != -1)
@@ -6982,11 +6988,11 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 		glUniform1f(g_postLoc_fxPixel, 1.0f / scale);
 	}
 	if (g_postLoc_tmInt != -1)
-		glUniform1f(g_postLoc_tmInt, g_cfg_tonemapIntensity);
+		glUniform1f(g_postLoc_tmInt, s_postPlain ? 0.0f : g_cfg_tonemapIntensity);
 	/* Out of scope = pass neutral rather than skip the pass, since a look filter
 	 * or the tonemap may still need it this frame. */
 	{
-		const int   adj = GR_ImageAdjustActive();
+		const int   adj = GR_ImageAdjustActive() && !s_postPlain;
 		const float br  = adj ? g_cfg_brightness : 1.0f;
 		const float ct  = adj ? g_cfg_contrast   : 1.0f;
 		const float sa  = adj ? g_cfg_saturation : 1.0f;
@@ -6999,7 +7005,7 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 			glUniform1f(g_postLoc_satur, sa);
 	}
 	if (g_postLoc_calib != -1)
-		glUniform1i(g_postLoc_calib, g_cfg_calibBar);
+		glUniform1i(g_postLoc_calib, s_postPlain ? 0 : g_cfg_calibBar);
 
 	glBindTexture(GL_TEXTURE_2D, tex);
 	glBindVertexArray(g_postVAO);
@@ -7026,6 +7032,9 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 /* PC port: post-process the composed backbuffer in place. Resolves the (possibly
  * multisample) default framebuffer into a single-sample texture, then redraws it
  * full-screen through the selected look. No-op when g_cfg_postProcess <= 0. */
+extern "C" int GR_RaWanted(void);
+extern "C" GLuint GR_RaRun(GLuint srcTex, GLuint srcFbo, int w, int h);
+
 void GR_PostProcess(void)
 {
 	/* Also run when an image adjustment is off-neutral or the calibration bar is
@@ -7033,7 +7042,9 @@ void GR_PostProcess(void)
 	const int bcsActive = GR_ImageAdjustActive() &&
 	                      ((g_cfg_brightness != 1.0f) || (g_cfg_contrast != 1.0f) ||
 	                       (g_cfg_saturation != 1.0f) || (g_cfg_calibBar != 0));
-	if (g_cfg_postProcess <= 0 && g_cfg_tonemap <= 0 && !bcsActive)
+	const int raWanted = GR_RaWanted();
+
+	if (g_cfg_postProcess <= 0 && g_cfg_tonemap <= 0 && !bcsActive && !raWanted)
 		return;
 	if (g_postShader == (ShaderID)-1)
 		GR_InitPostProcess();
@@ -7049,6 +7060,38 @@ void GR_PostProcess(void)
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GR_ScreenFBO());
 
 	g_postFrame++;
+	if (raWanted)
+	{
+		/* A built-in filter, the tonemap and the image adjustments go on
+		 * first, so the preset (a display, a film) is the last thing applied. */
+		const int pre = g_cfg_postProcess > 0 || g_cfg_tonemap > 0 || bcsActive;
+		GLuint raOut;
+
+		if (pre)
+		{
+			GR_DrawFullscreenTexture(g_postTex, g_cfg_postProcess);
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, GR_ScreenReadFBO());
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_postFBO);
+			glBlitFramebuffer(0, 0, g_windowWidth, g_windowHeight, 0, 0, g_postW, g_postH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		}
+		raOut = GR_RaRun(g_postTex, g_postFBO, g_postW, g_postH);
+		/* The chain sets the viewport and binds its own textures on the
+		 * units the renderer only re-binds when these say it must. */
+		GR_InvalidateViewScissorCache();
+		s_lutUnitBound = 0;
+		if (raOut)
+		{
+			s_postPlain = 1;
+			GR_DrawFullscreenTexture(raOut, 0);
+			s_postPlain = 0;
+			return;
+		}
+		if (pre)
+		{
+			glBindFramebuffer(GL_FRAMEBUFFER, GR_ScreenFBO());
+			return;
+		}
+	}
 	GR_DrawFullscreenTexture(g_postTex, g_cfg_postProcess);
 }
 
