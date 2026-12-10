@@ -26,7 +26,39 @@
 #include "PsyX/common/glad.h"
 
 #define LIBRA_RUNTIME_OPENGL
+#if !defined(_WIN32)
+/* Windows searches the exe's folder first; dlopen with a bare name searches
+ * only the system paths, so the library is opened by its full path. */
+static void *RA_OpenLibrary(void);
+#define _LIBRASHADER_LOAD RA_OpenLibrary()
+#endif
 #include "librashader/librashader_ld.h"
+
+#if !defined(_WIN32)
+static void *RA_OpenLibrary(void)
+{
+#if defined(__APPLE__)
+	static const char *const name = "librashader.dylib";
+	/* Beside the binary, or Contents/Frameworks from an app's Resources. */
+	static const char *const rel[] = { "", "../Frameworks/" };
+#else
+	static const char *const name = "librashader.so";
+	static const char *const rel[] = { "" };
+#endif
+	char *base = SDL_GetBasePath();
+	void *lib = NULL;
+
+	for (size_t i = 0; base && !lib && i < sizeof(rel) / sizeof(rel[0]); i++)
+	{
+		char path[1024];
+
+		snprintf(path, sizeof(path), "%s%s%s", base, rel[i], name);
+		lib = dlopen(path, RTLD_LAZY);
+	}
+	SDL_free(base);
+	return lib ? lib : dlopen(name, RTLD_LAZY);
+}
+#endif
 
 extern int g_grIsGLES;
 
