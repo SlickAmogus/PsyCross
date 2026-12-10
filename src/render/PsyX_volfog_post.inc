@@ -289,7 +289,14 @@ static int GR_VfpEnsure(void)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glBindFramebuffer(GL_FRAMEBUFFER, s_vfpDepthFBO);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, s_vfpDepthTex, 0);
+#if defined(RENDERER_OGL)
 	glDrawBuffer(GL_NONE);
+#else
+	{
+		const GLenum none = GL_NONE;
+		glDrawBuffers(1, &none);
+	}
+#endif
 	glReadBuffer(GL_NONE);
 	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
 		ok = 0;
