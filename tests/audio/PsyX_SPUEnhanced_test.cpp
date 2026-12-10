@@ -1,5 +1,6 @@
 #include "PsyX_SPUCore.h"
 #include "PsyX_audio_convert.h"
+#include "PsyX/PsyX_public.h"
 
 #include "PsyX_AudioTestCheck.h"
 #include <cmath>
@@ -270,6 +271,95 @@ int main()
         PSYX_TEST_CHECK(std::memcmp(a, b, sizeof(a)) == 0);
         PSYX_TEST_CHECK(ReferenceOutputDecimator::StagesForOutputRate(44100) == 3);
         PSYX_TEST_CHECK(ReferenceOutputDecimator::StagesForOutputRate(48000) == -1);
+    }
+
+    /* Regression: depth-only reverb updates (BGM fade ramps) must NOT reset
+     * IdealReverb's delay line address/tail. */
+    {
+        auto a = std::make_unique<SPUCore>();
+        auto b = std::make_unique<SPUCore>();
+        ConfigureVoice(*a, 0x1000);
+        ConfigureVoice(*b, 0x1000);
+        a->SetRenderer(RendererMode::Ideal, ClipMode::None);
+        b->SetRenderer(RendererMode::Ideal, ClipMode::None);
+        a->SetVoiceReverbSend(SPU_VOICECH(0), true);
+        b->SetVoiceReverbSend(SPU_VOICECH(0), true);
+        a->SetReverbMasterEnable(true);
+        b->SetReverbMasterEnable(true);
+        SpuReverbAttr init{};
+        init.mask = SPU_REV_MODE | SPU_REV_DEPTHL | SPU_REV_DEPTHR;
+        init.mode = 1;
+        init.depth.left = 0x5000;
+        init.depth.right = 0x5000;
+        a->SetReverbModeParam(init);
+        b->SetReverbModeParam(init);
+
+        std::vector<double> outA(512 * 4 * 2);
+        std::vector<double> outB(512 * 4 * 2);
+        a->RenderFramesDouble(outA.data(), 512 * 4);
+        b->RenderFramesDouble(outB.data(), 512 * 4);
+
+        /* Re-write the exact same depth without SPU_REV_MODE on b: output must
+         * remain bit-identical to a (delay pointer was NOT reset). */
+        SpuReverbAttr depthOnly{};
+        depthOnly.mask = SPU_REV_DEPTHL | SPU_REV_DEPTHR;
+        depthOnly.depth.left = 0x5000;
+        depthOnly.depth.right = 0x5000;
+        b->SetReverbModeParam(depthOnly);
+
+        a->RenderFramesDouble(outA.data(), 512 * 4);
+        b->RenderFramesDouble(outB.data(), 512 * 4);
+        PSYX_TEST_CHECK(std::memcmp(outA.data(), outB.data(), outA.size() * sizeof(double)) == 0);
+    }
+
+    /* Regression: loose SFX overrides must feed ReferenceResampler in Modern mode. */
+    {
+        static const short kOverridePcm[64] = {
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000,
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000,
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000,
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000,
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000,
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000,
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000,
+            10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000
+        };
+        g_PsyX_SfxOverride = [](int addr, const short** pcm, int* count, int* rate) -> int {
+            if (addr == 0x1000)
+            {
+                *pcm = kOverridePcm;
+                *count = 64;
+                *rate = 44100;
+                return 1;
+            }
+            return 0;
+        };
+
+        auto reference = std::make_unique<SPUCore>();
+        reference->SetRenderer(RendererMode::Reference, ClipMode::None);
+        WriteBlock(reference->RamData(), 0x1000, 0); /* silent original ADPCM */
+        SpuVoiceAttr attr{};
+        attr.voice = SPU_VOICECH(0);
+        attr.mask = 0xFFFFFFFFu;
+        attr.addr = 0x1000;
+        attr.loop_addr = 0x1000;
+        attr.pitch = 0x1000;
+        attr.volume.left = 0x3FFF;
+        attr.volume.right = 0x3FFF;
+        attr.volmode.left = SPU_VOICE_DIRECT16;
+        attr.volmode.right = SPU_VOICE_DIRECT16;
+        reference->SetVoiceAttrIndexed(0, attr);
+        reference->SetMasterVolume(0x3FFF, 0x3FFF);
+        reference->SetKey(KeyCmd_OnEnvOff, SPU_VOICECH(0));
+
+        std::vector<double> out(32 * 8 * 2, 0.0);
+        reference->RenderFramesDouble(out.data(), 32 * 8);
+        g_PsyX_SfxOverride = nullptr;
+
+        double maxAbs = 0.0;
+        for (double s : out)
+            maxAbs = std::max(maxAbs, std::fabs(s));
+        PSYX_TEST_CHECK(maxAbs > 1000.0);
     }
 
     std::puts("All enhanced SPU integration tests passed.");

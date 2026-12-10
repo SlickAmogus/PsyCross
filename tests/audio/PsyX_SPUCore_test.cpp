@@ -8,6 +8,7 @@
 //   ./spucore_test.exe
 
 #include "PsyX_SPUCore.h"
+#include "PsyX/PsyX_public.h"
 
 #include "PsyX_AudioTestCheck.h"
 #include <cstdio>
@@ -724,6 +725,105 @@ static void Test_CdSilenceOnUnderflow()
     printf("[OK] CD Audio input is silence (not held) once the ingress queue underflows\n");
 }
 
+static const short s_testOverrideWave[64] = {
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000,
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000,
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000,
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000,
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000,
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000,
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000,
+    12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000
+};
+
+static int TestSfxOverrideHook(int spuAddr, const short** pcmOut, int* countOut, int* rateOut)
+{
+    if (spuAddr == 0x2000 || spuAddr == 0x2100)
+    {
+        *pcmOut = s_testOverrideWave;
+        *countOut = 64;
+        *rateOut = 44100;
+        return 1;
+    }
+    return 0;
+}
+
+static void Test_SplitOutputRespectsMute()
+{
+    SPUCore spu;
+    WriteConstAdpcmBlock(spu.RamData(), 0x1000, 0, 0, 0x07, 4);
+
+    SpuVoiceAttr a = MakeAttr(0);
+    a.addr = 0x1000;
+    a.loop_addr = 0x1000;
+    a.pitch = static_cast<unsigned short>(kPitchUnity);
+    a.volume.left = 0x3FFF;
+    a.volume.right = 0x3FFF;
+    a.volmode.left = SPU_VOICE_DIRECT16;
+    a.volmode.right = SPU_VOICE_DIRECT16;
+    a.sl = 15;
+    spu.SetVoiceAttrIndexed(0, a);
+    spu.SetMasterVolume(0x3FFF, 0x3FFF);
+    spu.SetKey(KeyCmd_On, SPU_VOICECH(0));
+
+    int16_t mono[32]{};
+    SPUCore::SplitOutput split{};
+    split.voiceMono[0] = mono;
+    spu.RenderFrames(nullptr, 32, &split);
+    bool nonzeroUnmuted = false;
+    for (int i = 0; i < 32; ++i)
+        if (mono[i] != 0) nonzeroUnmuted = true;
+    PSYX_TEST_CHECK(nonzeroUnmuted);
+
+    spu.SetMute(SPU_ON);
+    spu.RenderFrames(nullptr, 32, &split);
+    for (int i = 0; i < 32; ++i)
+        PSYX_TEST_CHECK(mono[i] == 0);
+
+    printf("[OK] SplitOutput dry voice taps honour SpuSetMute\n");
+}
+
+static void Test_SfxOverrideOneShotAndLooping()
+{
+    SPUCore spu;
+    /* 0x2000: one-shot original ADPCM (End+Mute = 0x01) */
+    WriteConstAdpcmBlock(spu.RamData(), 0x2000, 0, 0, 0x01, 0);
+    /* 0x2100: looping original ADPCM (LoopStart|End|Repeat = 0x07) */
+    WriteConstAdpcmBlock(spu.RamData(), 0x2100, 0, 0, 0x07, 0);
+
+    g_PsyX_SfxOverride = TestSfxOverrideHook;
+
+    SpuVoiceAttr a = MakeAttr(0);
+    a.addr = 0x2000;
+    a.loop_addr = 0x2000;
+    a.pitch = static_cast<unsigned short>(kPitchUnity);
+    a.volume.left = 0x3FFF;
+    a.volume.right = 0x3FFF;
+    a.volmode.left = SPU_VOICE_DIRECT16;
+    a.volmode.right = SPU_VOICE_DIRECT16;
+    a.sl = 15;
+    spu.SetVoiceAttrIndexed(0, a);
+    spu.SetMasterVolume(0x3FFF, 0x3FFF);
+    spu.SetKey(KeyCmd_On, SPU_VOICECH(0));
+
+    int16_t out[200 * 2]{};
+    spu.RenderFrames(out, 200);
+    /* One-shot override played audio early and stopped after 64 samples. */
+    PSYX_TEST_CHECK(out[16 * 2] > 5000);
+    PSYX_TEST_CHECK(out[180 * 2] == 0);
+
+    /* Looping override on 0x2100 keeps playing well past 64 samples. */
+    a.addr = 0x2100;
+    a.loop_addr = 0x2100;
+    spu.SetVoiceAttrIndexed(0, a);
+    spu.SetKey(KeyCmd_On, SPU_VOICECH(0));
+    spu.RenderFrames(out, 200);
+    PSYX_TEST_CHECK(out[180 * 2] > 5000);
+
+    g_PsyX_SfxOverride = nullptr;
+    printf("[OK] SfxOverride honours one-shot and looping original ADPCM flags\n");
+}
+
 // ---------------------------------------------------------------------------
 
 int main()
@@ -748,6 +848,8 @@ int main()
     Test_MasterVolumeDirectAndSweep();
     Test_MasterExemptVoice();
     Test_CdSilenceOnUnderflow();
+    Test_SplitOutputRespectsMute();
+    Test_SfxOverrideOneShotAndLooping();
 
     printf("\nAll PsyX_SPUCore standalone tests passed.\n");
     return 0;
