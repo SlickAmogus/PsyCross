@@ -327,17 +327,6 @@ void AddToSpeaker(const int16_t* interleaved, int frames, int stride, int offset
         d[i] += (float)interleaved[i * stride + offset] * gain;
 }
 
-/* Bus indices, named so the mapping below reads as the layout it describes. */
-enum
-{
-    kBusL90 = 0, kBusL45, kBusC, kBusR45, kBusR90,
-    kBusWetL, kBusWetR,
-    kBusCdL, kBusCdR
-};
-
-/* -3dB, for a bus that has to land between two speakers. */
-const float kHalfPower = 0.70710678f;
-
 void MixDirect(void)
 {
     const int ch  = g_directChannels;
@@ -361,12 +350,7 @@ void RenderBlock(void)
     memset(&split, 0, sizeof(split));
 
     for (int v = 0; v < PsyX::kNumVoices; ++v)
-    {
-        g_voiceBuf[v].assign(kBlockFrames, 0);
         split.voiceMono[v] = g_voiceBuf[v].data();
-    }
-    g_wetBuf.assign((size_t)kBlockFrames * 2, 0);
-    g_cdBuf.assign((size_t)kBlockFrames * 2, 0);
     split.wetLR = g_wetBuf.data();
     split.cdLR  = g_cdBuf.data();
 
@@ -654,6 +638,11 @@ bool PsyX_SPUSpatial_Start(PsyX::SPUCore* core, SDL_mutex* coreMutex, int speake
         alListenerfv(AL_ORIENTATION, orient);
     }
 
+    for (int v = 0; v < PsyX::kNumVoices; ++v)
+        g_voiceBuf[v].assign(kBlockFrames, 0);
+    g_wetBuf.assign((size_t)kBlockFrames * 2, 0);
+    g_cdBuf.assign((size_t)kBlockFrames * 2, 0);
+
     if (g_directOut)
     {
         alGenSources(1, &g_directSource);
@@ -670,8 +659,6 @@ bool PsyX_SPUSpatial_Start(PsyX::SPUCore* core, SDL_mutex* coreMutex, int speake
         alSource3f(g_directSource, AL_POSITION, 0.0f, 0.0f, 0.0f);
         alSourcef(g_directSource, AL_ROLLOFF_FACTOR, 0.0f);
         alSourcef(g_directSource, AL_GAIN, 1.0f);
-        for (int b = 0; b < kTotalBuses; ++b)
-            g_busAccum[b].assign(kBlockFrames, 0.0f);
     }
     else
     for (int b = 0; b < kTotalBuses; ++b)

@@ -24,10 +24,8 @@
 namespace
 {
 /* Constructed on first use, not at static init: SPUCore embeds 512 KiB of SPU
- * RAM plus the Ideal (2 MiB) and Reference (~4.6 MiB) reverb delay lines, all
- * zero-filled by its ctor. As a namespace-scope object that cost was paid by
- * every launch, including the default legacy OpenAL backend which never
- * touches this TU. */
+ * RAM (with Ideal/Reference reverb and sinc resamplers allocated lazily only
+ * when those renderers are chosen). */
 PsyX::SPUCore& g_spu()
 {
 	static PsyX::SPUCore instance;
@@ -35,6 +33,8 @@ PsyX::SPUCore& g_spu()
 }
 PsyX_XAStream* g_xa = nullptr;
 PsyX_ReferenceXA* g_referenceXa = nullptr;
+std::vector<int16_t> g_xaScratchS16;
+std::vector<double> g_xaScratchF64;
 SDL_mutex* g_spuMutex = nullptr;
 bool g_initialized = false;
 PsyXAudioConfig g_audioConfig{};
@@ -110,13 +110,14 @@ void EnsureConfig()
  * its own, so it calls this first and the core mixes CD exactly as before. */
 void SpatialXaPump(void*, int frames)
 {
-    static std::vector<int16_t> xa;
-    xa.resize(static_cast<size_t>(frames) * 2u);
+    const size_t needed = static_cast<size_t>(frames) * 2u;
     SDL_LockMutex(g_spuMutex);
+    if (g_xaScratchS16.size() < needed)
+        g_xaScratchS16.resize(needed);
     uint32_t xaFrames = g_xa && !g_xaPaused ?
-        PsyX_XAStream_Pop44100Stereo(g_xa, xa.data(), frames) : 0;
+        PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), frames) : 0;
     for (uint32_t i = 0; i < xaFrames; ++i)
-        g_spu().PushCdStereoFrame(xa[i * 2], xa[i * 2 + 1]);
+        g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
     SDL_UnlockMutex(g_spuMutex);
 }
 
@@ -124,12 +125,13 @@ uint32_t RenderAudio(void*, int16_t* output, uint32_t frames)
 {
     SDL_LockMutex(g_spuMutex);
 
-    static std::vector<int16_t> xa;
-    xa.resize(static_cast<size_t>(frames) * 2u);
+    const size_t needed = static_cast<size_t>(frames) * 2u;
+    if (g_xaScratchS16.size() < needed)
+        g_xaScratchS16.resize(needed);
     uint32_t xaFrames = g_xa && !g_xaPaused ?
-        PsyX_XAStream_Pop44100Stereo(g_xa, xa.data(), frames) : 0;
+        PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), frames) : 0;
     for (uint32_t i = 0; i < xaFrames; ++i)
-        g_spu().PushCdStereoFrame(xa[i * 2], xa[i * 2 + 1]);
+        g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
 
     g_spu().RenderFrames(output, static_cast<int>(frames));
     SDL_UnlockMutex(g_spuMutex);
@@ -141,12 +143,13 @@ uint32_t RenderAudioFloat64(void*, double* output, uint32_t frames)
     SDL_LockMutex(g_spuMutex);
     if (g_renderer == PsyX::RendererMode::Reference)
     {
-        static std::vector<double> xa;
-        xa.resize(static_cast<size_t>(frames) * 2u);
+        const size_t needed = static_cast<size_t>(frames) * 2u;
+        if (g_xaScratchF64.size() < needed)
+            g_xaScratchF64.resize(needed);
         const size_t xaFrames = g_referenceXa && !g_xaPaused
-            ? PsyX_ReferenceXA_PullStereo(g_referenceXa, xa.data(), frames) : 0;
+            ? PsyX_ReferenceXA_PullStereo(g_referenceXa, g_xaScratchF64.data(), frames) : 0;
         for (size_t i = 0; i < xaFrames; ++i)
-            g_spu().PushCdStereoFrameDouble(xa[i * 2], xa[i * 2 + 1]);
+            g_spu().PushCdStereoFrameDouble(g_xaScratchF64[i * 2], g_xaScratchF64[i * 2 + 1]);
     }
     else
     {
@@ -157,12 +160,13 @@ uint32_t RenderAudioFloat64(void*, double* output, uint32_t frames)
                 ++logicalFrames;
             g_idealNativePhase = (g_idealNativePhase + 1u) & 3u;
         }
-        static std::vector<int16_t> xa;
-        xa.resize(static_cast<size_t>(logicalFrames) * 2u);
+        const size_t needed = static_cast<size_t>(logicalFrames) * 2u;
+        if (g_xaScratchS16.size() < needed)
+            g_xaScratchS16.resize(needed);
         const uint32_t xaFrames = g_xa && !g_xaPaused
-            ? PsyX_XAStream_Pop44100Stereo(g_xa, xa.data(), logicalFrames) : 0;
+            ? PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), logicalFrames) : 0;
         for (uint32_t i = 0; i < xaFrames; ++i)
-            g_spu().PushCdStereoFrame(xa[i * 2], xa[i * 2 + 1]);
+            g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
     }
     g_spu().RenderFramesDouble(output, static_cast<int>(frames));
     SDL_UnlockMutex(g_spuMutex);
@@ -306,16 +310,25 @@ int PsyX_SPUAL_InitSound()
         return 0;
     if (!g_xa)
         g_xa = PsyX_XAStream_Create();
-    if (!g_referenceXa)
-        g_referenceXa = PsyX_ReferenceXA_Create();
-    if (!g_xa || !g_referenceXa)
+    if (!g_xa)
         return 0;
+    if (g_renderer == PsyX::RendererMode::Reference && !g_referenceXa)
+    {
+        g_referenceXa = PsyX_ReferenceXA_Create();
+        if (!g_referenceXa)
+            return 0;
+    }
+    /* Pre-size callback scratch buffers outside the real-time audio path. */
+    g_xaScratchS16.resize(4096u * 2u);
+    if (g_renderer == PsyX::RendererMode::Reference)
+        g_xaScratchF64.resize(1024u * 2u);
 
     SDL_LockMutex(g_spuMutex);
     g_spu().Reset();
     g_spu().SetTransferMode(PsyX::TransferMode::DmaWrite);
     PsyX_XAStream_Reset(g_xa);
-    PsyX_ReferenceXA_Reset(g_referenceXa);
+    if (g_referenceXa)
+        PsyX_ReferenceXA_Reset(g_referenceXa);
     g_xaPaused = false;
     g_idealNativePhase = 0;
     g_spatialActive = false;

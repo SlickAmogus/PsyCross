@@ -165,8 +165,10 @@ void SPUCore::Reset()
     m_reverbMasterEnable = false;
     memset(&m_reverbAttr, 0, sizeof(m_reverbAttr));
     m_reverb.Reset();
-    m_idealReverb.Reset();
-    m_referenceReverb.Reset();
+    if (m_idealReverb)
+        m_idealReverb->Reset();
+    if (m_referenceReverb)
+        m_referenceReverb->Reset();
     m_noiseClock = 0;
     m_noiseCount = 0;
     m_noiseLevel = 1;
@@ -178,15 +180,16 @@ void SPUCore::Reset()
     m_xaMasterGain = 1.0;
     m_cdQueue.clear();
     m_cdQueueDouble.clear();
-    m_lastCdFrame.l = m_lastCdFrame.r = 0;
     m_nativePhase = 0;
     m_referenceSincProcessCount = 0;
     for (int i = 0; i < kNumVoices; ++i)
     {
-        m_referenceVoices[i].resampler.Reset();
-        m_referenceVoices[i].processCount = 0;
-        m_referenceVoices[i].lastBandlimitBucket = 0;
-        m_highRateVoiceSamples[i] = 0.0;
+        if (m_referenceVoices)
+        {
+            m_referenceVoices[i].resampler.Reset();
+            m_referenceVoices[i].processCount = 0;
+            m_referenceVoices[i].lastBandlimitBucket = 0;
+        }
         m_highRateVoiceSteps[i] = 0;
     }
 }
@@ -597,7 +600,6 @@ void SPUCore::KeyOnVoice(SPUVoiceState& v, int voiceIndex)
 {
     v.curAddr = v.attr.addr & (kSpuRamSize - 1u);
     v.repeatAddr = v.attr.loop_addr & (kSpuRamSize - 1u);
-    v.repeatAddrLatchedByBlock = false;
     v.adpcmHist1 = 0;
     v.adpcmHist2 = 0;
     memset(v.blockSamples, 0, sizeof(v.blockSamples));
@@ -666,7 +668,7 @@ void SPUCore::KeyOnVoice(SPUVoiceState& v, int voiceIndex)
             v.ovrLoop = origLoops;
         }
     }
-    if (voiceIndex >= 0 && voiceIndex < kNumVoices)
+    if (m_referenceVoices && voiceIndex >= 0 && voiceIndex < kNumVoices)
     {
         m_referenceVoices[voiceIndex].resampler.Reset();
         if (m_renderer == RendererMode::Reference)
@@ -792,20 +794,55 @@ uint32_t SPUCore::GetVoiceReverbSendMask() const
     return mask;
 }
 
-void SPUCore::SetReverbMasterEnable(bool enable)
+void SPUCore::EnsureIdealState()
 {
-    m_reverbMasterEnable = enable;
-    m_reverb.SetMasterEnable(enable);
-    const int mode = m_reverbAttr.mode & 0xFF;
-    m_idealReverb.SetMasterEnable(enable && mode != static_cast<int>(PsyX_IdealReverb::PresetId::Off));
+    if (m_idealReverb)
+        return;
+    m_idealReverb = std::make_unique<PsyX_IdealReverb::Reverb>(PsyX_IdealReverb::kRate176400);
+    PsyX_IdealReverb::PsyQParameters ideal{};
+    ideal.mode = m_reverbAttr.mode;
+    ideal.depthLeft = m_reverbAttr.depth.left;
+    ideal.depthRight = m_reverbAttr.depth.right;
+    ideal.enabled = m_reverbMasterEnable;
+    m_idealReverb->SetPsyQParameters(ideal);
+}
+
+void SPUCore::SyncReferenceReverbParams()
+{
+    if (!m_referenceReverb)
+        return;
     PsyX_ReferenceReverb::PsyQParameters reference{};
     reference.mode = m_reverbAttr.mode;
     reference.depthLeft = m_reverbAttr.depth.left;
     reference.depthRight = m_reverbAttr.depth.right;
     reference.delay = m_reverbAttr.delay;
     reference.feedback = m_reverbAttr.feedback;
-    reference.enabled = enable;
-    m_referenceReverb.SetPsyQParameters(reference);
+    reference.enabled = m_reverbMasterEnable;
+    m_referenceReverb->SetPsyQParameters(reference);
+}
+
+void SPUCore::EnsureReferenceState()
+{
+    if (!m_referenceReverb)
+    {
+        m_referenceReverb = std::make_unique<PsyX_ReferenceReverb::Reverb>();
+        SyncReferenceReverbParams();
+    }
+    if (!m_referenceVoices)
+        m_referenceVoices = std::make_unique<ReferenceVoiceState[]>(kNumVoices);
+}
+
+void SPUCore::SetReverbMasterEnable(bool enable)
+{
+    m_reverbMasterEnable = enable;
+    m_reverb.SetMasterEnable(enable);
+    if (m_idealReverb)
+    {
+        const int mode = m_reverbAttr.mode & 0xFF;
+        m_idealReverb->SetMasterEnable(
+            enable && mode != static_cast<int>(PsyX_IdealReverb::PresetId::Off));
+    }
+    SyncReferenceReverbParams();
 }
 bool SPUCore::GetReverbMasterEnable() const { return m_reverbMasterEnable; }
 
@@ -821,10 +858,13 @@ void SPUCore::SetReverbModeParam(const SpuReverbAttr& attr)
             const uint16_t mBaseRaw = static_cast<uint16_t>((kSpuRamSize - preset.workAreaBytes) / 8u);
             m_reverb.LoadPreset(presetId);
             m_reverb.SetBaseAddress(mBaseRaw);
-            m_idealReverb.LoadPreset(static_cast<PsyX_IdealReverb::PresetId>(mode));
-            m_idealReverb.SetBaseAddress(mBaseRaw);
-            m_idealReverb.SetMasterEnable(
-                m_reverbMasterEnable && mode != static_cast<int>(PsyX_IdealReverb::PresetId::Off));
+            if (m_idealReverb)
+            {
+                m_idealReverb->LoadPreset(static_cast<PsyX_IdealReverb::PresetId>(mode));
+                m_idealReverb->SetBaseAddress(mBaseRaw);
+                m_idealReverb->SetMasterEnable(
+                    m_reverbMasterEnable && mode != static_cast<int>(PsyX_IdealReverb::PresetId::Off));
+            }
             // The reverb writes [kSpuRamSize - workAreaBytes, kSpuRamSize) every
             // tick, so the allocator must stop below it or a sample allocated up
             // there is overwritten with reverb state. PsyQ does this via
@@ -843,7 +883,8 @@ void SPUCore::SetReverbModeParam(const SpuReverbAttr& attr)
         /* Only update IdealReverb depth here; do NOT call SetPsyQParameters()
          * on depth-only ramps because SetPsyQParameters() re-writes mBASE and
          * resets m_currentAddress every tick during BGM reverb fades. */
-        m_idealReverb.SetOutputDepth(m_reverbAttr.depth.left, m_reverbAttr.depth.right);
+        if (m_idealReverb)
+            m_idealReverb->SetOutputDepth(m_reverbAttr.depth.left, m_reverbAttr.depth.right);
     }
     if (attr.mask & SPU_REV_DELAYTIME)
         m_reverbAttr.delay = attr.delay;
@@ -851,14 +892,7 @@ void SPUCore::SetReverbModeParam(const SpuReverbAttr& attr)
         m_reverbAttr.feedback = attr.feedback;
     m_reverbAttr.mask |= attr.mask;
 
-    PsyX_ReferenceReverb::PsyQParameters reference{};
-    reference.mode = m_reverbAttr.mode;
-    reference.depthLeft = m_reverbAttr.depth.left;
-    reference.depthRight = m_reverbAttr.depth.right;
-    reference.delay = m_reverbAttr.delay;
-    reference.feedback = m_reverbAttr.feedback;
-    reference.enabled = m_reverbMasterEnable;
-    m_referenceReverb.SetPsyQParameters(reference);
+    SyncReferenceReverbParams();
 }
 void SPUCore::GetReverbModeParam(SpuReverbAttr& attr) const { attr = m_reverbAttr; }
 
@@ -871,17 +905,13 @@ void SPUCore::ClearReverbWorkArea()
         PsyX_SPUReverb::GetPreset(static_cast<PsyX_SPUReverb::PresetId>(mode));
     memset(m_ram + kSpuRamSize - preset.workAreaBytes, 0, preset.workAreaBytes);
     m_reverb.ClearDelayState();
-    m_idealReverb.ClearDelayState();
-    m_referenceReverb.Reset();
-
-    PsyX_ReferenceReverb::PsyQParameters reference{};
-    reference.mode = m_reverbAttr.mode;
-    reference.depthLeft = m_reverbAttr.depth.left;
-    reference.depthRight = m_reverbAttr.depth.right;
-    reference.delay = m_reverbAttr.delay;
-    reference.feedback = m_reverbAttr.feedback;
-    reference.enabled = m_reverbMasterEnable;
-    m_referenceReverb.SetPsyQParameters(reference);
+    if (m_idealReverb)
+        m_idealReverb->ClearDelayState();
+    if (m_referenceReverb)
+    {
+        m_referenceReverb->Reset();
+        SyncReferenceReverbParams();
+    }
 }
 
 void SPUCore::SetVoiceNoiseMode(uint32_t voiceBitmask, bool enable)
@@ -1087,7 +1117,8 @@ void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex)
             v.reachedLoopEnd = true;
             v.ovrPcm = nullptr;
         }
-        if (m_renderer == RendererMode::Reference && voiceIndex >= 0 && voiceIndex < kNumVoices)
+        if (m_renderer == RendererMode::Reference && m_referenceVoices &&
+            voiceIndex >= 0 && voiceIndex < kNumVoices)
             m_referenceVoices[voiceIndex].resampler.PushSamples(v.blockSamples, kAdpcmBlockSamples);
         return;
     }
@@ -1158,7 +1189,8 @@ void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex)
     }
 
     v.curAddr += kAdpcmBlockBytes;
-    if (m_renderer == RendererMode::Reference && voiceIndex >= 0 && voiceIndex < kNumVoices)
+    if (m_renderer == RendererMode::Reference && m_referenceVoices &&
+        voiceIndex >= 0 && voiceIndex < kNumVoices)
         m_referenceVoices[voiceIndex].resampler.PushSamples(v.blockSamples, kAdpcmBlockSamples);
 }
 
@@ -1601,7 +1633,6 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
             {
                 cd = m_cdQueue.front();
                 m_cdQueue.pop_front();
-                m_lastCdFrame = cd;
             }
             const int32_t xaL = static_cast<int32_t>(
                 (static_cast<int64_t>(cd.l) * m_xaMasterGainQ16) >> 16);
@@ -1694,14 +1725,20 @@ bool SPUCore::SetRenderer(RendererMode renderer, ClipMode clipMode)
     m_renderer = renderer;
     m_clipMode = clipMode;
     m_nativePhase = 0;
-    m_idealReverb.SetInternalSampleRate(PsyX_IdealReverb::kRate176400);
-    if (renderer == RendererMode::Reference)
-        ReferenceResampler::WarmUpAllBanks();
-    for (int i = 0; i < kNumVoices; ++i)
+    if (renderer == RendererMode::Ideal)
     {
-        m_referenceVoices[i].resampler.Reset();
-        m_referenceVoices[i].processCount = 0;
-        m_referenceVoices[i].lastBandlimitBucket = 0;
+        EnsureIdealState();
+        m_idealReverb->SetInternalSampleRate(PsyX_IdealReverb::kRate176400);
+    }
+    else if (renderer == RendererMode::Reference)
+    {
+        EnsureReferenceState();
+        for (int i = 0; i < kNumVoices; ++i)
+        {
+            m_referenceVoices[i].resampler.Reset();
+            m_referenceVoices[i].processCount = 0;
+            m_referenceVoices[i].lastBandlimitBucket = 0;
+        }
     }
     m_referenceSincProcessCount = 0;
     return true;
@@ -1723,14 +1760,15 @@ uint32_t SPUCore::GetNativeSampleRate() const
 
 int SPUCore::GetReferenceLastBandlimitBucket(int voiceIndex) const
 {
-    return voiceIndex >= 0 && voiceIndex < kNumVoices
+    return (m_referenceVoices && voiceIndex >= 0 && voiceIndex < kNumVoices)
         ? m_referenceVoices[voiceIndex].lastBandlimitBucket : -1;
 }
 
 double SPUCore::GetEnhancedReverbEnergy() const
 {
-    return m_renderer == RendererMode::Reference
-        ? m_referenceReverb.InternalEnergy() : m_idealReverb.InternalEnergy();
+    if (m_renderer == RendererMode::Reference)
+        return m_referenceReverb ? m_referenceReverb->InternalEnergy() : 0.0;
+    return m_idealReverb ? m_idealReverb->InternalEnergy() : 0.0;
 }
 
 double SPUCore::ApplyClip(double value, ClipMode mode)
@@ -1797,7 +1835,6 @@ void SPUCore::BeginHighRateLogicalFrame()
     {
         const CdFrame cd = m_cdQueue.front();
         m_cdQueue.pop_front();
-        m_lastCdFrame = cd;
         m_highRateCdL = cd.l;
         m_highRateCdR = cd.r;
     }
@@ -1909,10 +1946,10 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
 
     double wetL = 0.0;
     double wetR = 0.0;
-    if (m_renderer == RendererMode::Reference)
-        m_referenceReverb.Process(reverbInL, reverbInR, &wetL, &wetR);
-    else
-        m_idealReverb.Process(reverbInL, reverbInR, &wetL, &wetR);
+    if (m_renderer == RendererMode::Reference && m_referenceReverb)
+        m_referenceReverb->Process(reverbInL, reverbInR, &wetL, &wetR);
+    else if (m_idealReverb)
+        m_idealReverb->Process(reverbInL, reverbInR, &wetL, &wetR);
     mixL += wetL;
     mixR += wetR;
 

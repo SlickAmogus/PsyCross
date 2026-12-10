@@ -26,16 +26,10 @@
 //   - The 16bit pitch counter (12bit fraction, i.e. 0x1000 == 1.0x) with the
 //     0x3FFF->0x4000 step clipping rule.
 //   - The ADSR envelope shift/step/counter stepping rules.
-// PMON pitch modulation, the shared noise generator, and per-voice/master
-// volume sweep envelopes ARE implemented (see StepVoiceOneSample()'s PMON
-// handling, StepSharedNoise(), and StepVolumeSweep() in the .cpp), following
-// the exact documented register formulas. The Reverb DSP is the one
-// subsystem intentionally NOT silently approximated: real reverb involves a
-// large, timing-sensitive delay-line network that is out of scope here, so
-// it is exposed only as explicit state-only hook methods
-// (IsReverbDspImplemented() returns false) so callers/tests can see exactly
-// what is and isn't modeled instead of getting a plausible-looking but
-// wrong guess.
+// PMON pitch modulation, the shared noise generator, per-voice/master volume
+// sweep envelopes, and the RAM-backed PSX reverb DSP (plus optional Ideal and
+// Reference renderers/reverbs, allocated lazily when selected) are all
+// implemented here following the documented register formulas.
 
 #include "psx/types.h"
 #include "psx/libspu.h"
@@ -47,6 +41,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <deque>
+#include <memory>
 #include <vector>
 
 namespace PsyX
@@ -142,7 +137,6 @@ struct SPUVoiceState
     // -- ADPCM playback position (all addresses are BYTE offsets into SPU RAM) --
     uint32_t curAddr;          // address of the ADPCM block currently loaded/loading
     uint32_t repeatAddr;       // loop/repeat address (register LSAX mirror + hw auto-latch)
-    bool     repeatAddrLatchedByBlock; // true once a Loop-Start header bit auto-latched it
 
     // ADPCM decoder history, persists across block boundaries (this is what
     // makes the filter "block-on-demand": we do not pre-decode a whole
@@ -182,11 +176,7 @@ struct SPUVoiceState
     int32_t  envLevel;         // current ADSR volume, nominally 0..0x7FFF
     uint32_t envCounter;       // accumulator; bit15 (0x8000) set => time to step
 
-    // -- Reverb-send / noise / pitch-mod hardware bits. reverbSend (EON) is
-    // state-only (the reverb DSP is NOT implemented, see
-    // SPUCore::IsReverbDspImplemented()); noiseMode (NON) and pitchModEnable
-    // (PMON) ARE implemented (see RenderFrames()'s shared noise generator
-    // and StepVoiceOneSample()'s pitch-modulation formula).
+    // -- Reverb-send / noise / pitch-mod hardware bits (all implemented). --
     bool     reverbSend;       // EON bit
     bool     noiseMode;        // NON bit (ADPCM decode keeps running regardless - see RenderFrames)
     bool     pitchModEnable;   // PMON bit (this voice's pitch is modulated by voice (index-1)'s VxOUTX)
@@ -484,8 +474,11 @@ private:
     bool    m_reverbMasterEnable;
     SpuReverbAttr m_reverbAttr;
     PsyX_SPUReverb::Reverb m_reverb;
-    PsyX_IdealReverb::Reverb m_idealReverb;
-    PsyX_ReferenceReverb::Reverb m_referenceReverb;
+    /* Allocated lazily on first switch to Ideal or Reference mode so the
+     * default Exact renderer does not allocate ~6.7 MiB of unused delay lines
+     * or 24 sinc-resampler instances. */
+    std::unique_ptr<PsyX_IdealReverb::Reverb> m_idealReverb;
+    std::unique_ptr<PsyX_ReferenceReverb::Reverb> m_referenceReverb;
 
     // -- Shared noise generator (one generator for the whole SPU, not per
     // voice - see StepSharedNoise()/IsNoiseGeneratorImplemented()). --
@@ -500,7 +493,6 @@ private:
     double m_xaMasterGain;
     struct CdFrame { int16_t l, r; };
     std::deque<CdFrame> m_cdQueue;
-    CdFrame m_lastCdFrame;
     struct CdFrameDouble { double l, r; };
     std::deque<CdFrameDouble> m_cdQueueDouble;
 
@@ -510,15 +502,18 @@ private:
         uint64_t processCount = 0;
         int lastBandlimitBucket = 0;
     };
-    ReferenceVoiceState m_referenceVoices[kNumVoices];
+    std::unique_ptr<ReferenceVoiceState[]> m_referenceVoices;
     RendererMode m_renderer = RendererMode::Exact;
     ClipMode m_clipMode = ClipMode::None;
     uint32_t m_nativePhase = 0;
     uint64_t m_referenceSincProcessCount = 0;
-    double m_highRateVoiceSamples[kNumVoices]{};
     int32_t m_highRateVoiceSteps[kNumVoices]{};
     double m_highRateCdL = 0.0;
     double m_highRateCdR = 0.0;
+
+    void EnsureIdealState();
+    void EnsureReferenceState();
+    void SyncReferenceReverbParams();
 
     void ResetVoice(SPUVoiceState& v);
     void ApplyVoiceAttrFields(SPUVoiceState& v, const SpuVoiceAttr& src, uint32_t mask);
