@@ -438,7 +438,23 @@ public:
         int32_t  masterR;               // out: live master volume, end of block
         uint32_t masterExempt;          // out: voices the caller must not scale by master
     };
+    struct SplitOutputFloat
+    {
+        float*   voiceMono[kNumVoices]; // per voice, frameCount44100 samples (may be null)
+        float*   wetLR;                 // reverb return, interleaved (may be null)
+        float*   cdLR;                  // CD/XA post-volume, interleaved (may be null)
+        int32_t  panL[kNumVoices];      // out: live voice volume, end of block
+        int32_t  panR[kNumVoices];      // out: live voice volume, end of block
+        int32_t  masterL;               // out: live master volume, end of block
+        int32_t  masterR;               // out: live master volume, end of block
+        uint32_t masterExempt;          // out: voices the caller must not scale by master
+    };
     void RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutput* split = nullptr);
+    /* Renders frameCount44100 logical 44.1 kHz frames into float split taps for
+     * the spatialiser, supporting Exact (44.1 kHz), Ideal (176.4 kHz -> 4:1
+     * half-band decimated), and Reference (352.8 kHz -> 8:1 half-band decimated)
+     * with matched linear-phase group delay across all voices, reverb, and CD/XA. */
+    void RenderFramesSplitFloat(int frameCount44100, SplitOutputFloat* split);
     bool SetRenderer(RendererMode renderer, ClipMode clipMode = ClipMode::None);
     RendererMode GetRenderer() const { return m_renderer; }
     ClipMode GetClipMode() const { return m_clipMode; }
@@ -554,6 +570,23 @@ private:
         int lastBandlimitBucket = 0;
     };
     std::unique_ptr<ReferenceVoiceState[]> m_referenceVoices;
+    /* Lazily allocated only when RenderFramesSplitFloat() runs in Ideal or
+     * Reference mode, keeping default non-spatial footprint unchanged. */
+    struct SplitDecimatorState
+    {
+        int stages = 0;
+        HalfBandDecimator voice[kNumVoices][3];
+        int voiceFlushLeft[kNumVoices]{};
+        HalfBandDecimator wetL[3];
+        HalfBandDecimator wetR[3];
+        HalfBandDecimator cdL[3];
+        HalfBandDecimator cdR[3];
+        std::vector<int16_t> exactVoice[kNumVoices];
+        std::vector<int16_t> exactWet;
+        std::vector<int16_t> exactCd;
+        void Reset(int stageCount);
+    };
+    std::unique_ptr<SplitDecimatorState> m_splitDecimators;
     RendererMode m_renderer = RendererMode::Exact;
     ClipMode m_clipMode = ClipMode::None;
     uint32_t m_nativePhase = 0;

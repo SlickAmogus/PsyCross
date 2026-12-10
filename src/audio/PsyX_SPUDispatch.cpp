@@ -58,6 +58,7 @@ int PsyX_SPUSoftware_ClearReverbWorkArea();
 void PsyX_SPUSoftware_ConfigureOutput(int, int, int, int);
 int PsyX_SPUSoftware_ConfigureRenderer(int, int, int, int);
 void PsyX_SPUSoftware_ConfigureSpatial(int, int);
+void PsyX_SPUSoftware_ConfigureSpatialTuning(float, float);
 void PsyX_SPUSoftware_SetKeyOnMasterExempt(int);
 int PsyX_SPUSoftware_PushXaFrames(const short*, u_int, int, int);
 void PsyX_SPUSoftware_ResetXa();
@@ -99,6 +100,11 @@ void PsyX_SPUAL_ConfigureOutput(int backend, int mode, int rate, int bitPerfect)
 void PsyX_SPUAL_ConfigureSpatial(int enable, int speakers)
 {
 	PsyX_SPUSoftware_ConfigureSpatial(enable, speakers);
+}
+
+void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float reverbFront)
+{
+	PsyX_SPUSoftware_ConfigureSpatialTuning(lfeGain, reverbFront);
 }
 
 int PsyX_SPUAL_ConfigureRenderer(

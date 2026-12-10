@@ -207,7 +207,7 @@ int    g_xaFadeInTotal = 0;
 
 int XaDeclickLengthForCurrentMode()
 {
-    if (g_spatialActive || g_renderer == PsyX::RendererMode::Exact)
+    if (g_renderer == PsyX::RendererMode::Exact)
         return kXaDeclickFrames44100;
     return g_renderer == PsyX::RendererMode::Reference
         ? (kXaDeclickFrames44100 * 8) : (kXaDeclickFrames44100 * 4);
@@ -341,10 +341,10 @@ void PushXaBlockF64Locked(uint32_t frames)
 }
 
 /* Both High Precision (176.4 kHz) and Modern (352.8 kHz) renderers use the
- * high-rate rational sinc XA path whenever stereo float64 output is active. */
+ * high-rate rational sinc XA path in both stereo and spatial modes. */
 bool UseReferenceXa()
 {
-    return g_renderer != PsyX::RendererMode::Exact && !g_spatialActive;
+    return g_renderer != PsyX::RendererMode::Exact;
 }
 
 void EnsureConfig()
@@ -363,7 +363,16 @@ void SpatialXaPump(void*, int frames)
 {
     SDL_LockMutex(g_spuMutex);
     FlushPendingCommandsLocked();
-    PushXaBlockS16Locked(static_cast<uint32_t>(frames));
+    if (g_renderer == PsyX::RendererMode::Exact)
+    {
+        PushXaBlockS16Locked(static_cast<uint32_t>(frames));
+    }
+    else
+    {
+        const uint32_t oversample =
+            g_renderer == PsyX::RendererMode::Reference ? 8u : 4u;
+        PushXaBlockF64Locked(static_cast<uint32_t>(frames) * oversample);
+    }
     SDL_UnlockMutex(g_spuMutex);
 }
 
@@ -484,6 +493,11 @@ PSX_API_EXPORT void PsyX_SPUAL_ConfigureSpatial(int enable, int speakers)
     g_spatialSpeakers  = speakers;
 }
 
+PSX_API_EXPORT void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float reverbFront)
+{
+    PsyX_SPUSpatial_SetTuning(lfeGain, reverbFront);
+}
+
 PSX_API_EXPORT int PsyX_SPUAL_ConfigureRenderer(
     int renderer, int idealClip, int referenceClip, int referenceDither)
 {
@@ -582,8 +596,6 @@ int PsyX_SPUAL_InitSound()
 
     if (g_spatialRequested)
     {
-        if (g_renderer != PsyX::RendererMode::Exact)
-            eprintinfo("Spatial output uses the 44.1kHz exact SPU/XA synthesis path\n");
         PsyX_SPUSpatial_SetXaPump(SpatialXaPump, nullptr);
         if (PsyX_SPUSpatial_Start(&g_spu(), g_spuMutex, g_spatialSpeakers))
         {

@@ -47,4 +47,9 @@ int  PsyX_SPUSpatial_SurroundActive(void);
 /* Pending XA/CD frames are pushed by the owner before each render block. */
 void PsyX_SPUSpatial_SetXaPump(void (*pump)(void* user, int frames), void* user);
 
+/* Spatial mix tuning (clamped to [0.0, 1.0], safe to call before or after Start):
+ *   lfeGain     - 80 Hz Butterworth subwoofer send on 5.1/7.1 layouts (default 0.5; 0 = off).
+ *   reverbFront - constant-power diffuse front/side reverb blend (default 0.25; 0 = rear-only). */
+void PsyX_SPUSpatial_SetTuning(float lfeGain, float reverbFront);
+
 #endif

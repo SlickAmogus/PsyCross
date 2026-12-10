@@ -362,6 +362,70 @@ int main()
         PSYX_TEST_CHECK(maxAbs > 1000.0);
     }
 
+    /* Spatial float split-tap rendering across Exact, Ideal, and Reference:
+     * verify dry voice, wet reverb, high-rate CD/XA, and mute silencing. */
+    for (RendererMode mode : { RendererMode::Exact, RendererMode::Ideal, RendererMode::Reference })
+    {
+        auto spu = std::make_unique<SPUCore>();
+        ConfigureVoice(*spu, 0x1000);
+        spu->SetRenderer(mode, ClipMode::None);
+        spu->SetVoiceReverbSend(SPU_VOICECH(0), true);
+        spu->SetReverbMasterEnable(true);
+        SpuReverbAttr rev{};
+        rev.mask = SPU_REV_MODE | SPU_REV_DEPTHL | SPU_REV_DEPTHR;
+        rev.mode = 1;
+        rev.depth.left = 0x5000;
+        rev.depth.right = 0x5000;
+        spu->SetReverbModeParam(rev);
+        spu->SetCdAudioEnable(true);
+        spu->SetCdVolume(0x7FFF, 0x7FFF);
+
+        const int kBlock = 512;
+        const int oversample = mode == RendererMode::Reference ? 8 :
+                               mode == RendererMode::Ideal ? 4 : 1;
+        std::vector<float> voiceBuf(kBlock, 0.0f);
+        std::vector<float> wetBuf(kBlock * 2, 0.0f);
+        std::vector<float> cdBuf(kBlock * 2, 0.0f);
+        SPUCore::SplitOutputFloat split{};
+        split.voiceMono[0] = voiceBuf.data();
+        split.wetLR = wetBuf.data();
+        split.cdLR = cdBuf.data();
+
+        /* Render ~139 ms (12x 512 frames) so Room reverb delay lines (~112 ms)
+         * and half-band decimators produce measurable wet reflections. */
+        for (int b = 0; b < 12; ++b)
+        {
+            if (mode == RendererMode::Exact)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                    spu->PushCdStereoFrame(8000, -8000);
+            }
+            else
+            {
+                for (int i = 0; i < kBlock * oversample; ++i)
+                    spu->PushCdStereoFrameDouble(8000.0, -8000.0);
+            }
+            spu->RenderFramesSplitFloat(kBlock, &split);
+        }
+
+        float maxVoice = 0.0f, maxWet = 0.0f, maxCd = 0.0f;
+        for (float s : voiceBuf) maxVoice = std::max(maxVoice, std::fabs(s));
+        for (float s : wetBuf)   maxWet   = std::max(maxWet,   std::fabs(s));
+        for (float s : cdBuf)    maxCd    = std::max(maxCd,    std::fabs(s));
+        PSYX_TEST_CHECK(maxVoice > 500.0f);
+        PSYX_TEST_CHECK(maxWet > 1.0f);
+        PSYX_TEST_CHECK(maxCd > 2000.0f);
+        PSYX_TEST_CHECK(split.masterL != 0 && split.masterR != 0);
+
+        /* Mute must silence voice taps after decimator flush. */
+        spu->SetMute(SPU_ON);
+        spu->RenderFramesSplitFloat(kBlock, &split);
+        float maxMuted = 0.0f;
+        for (int i = 96; i < kBlock; ++i)
+            maxMuted = std::max(maxMuted, std::fabs(voiceBuf[static_cast<size_t>(i)]));
+        PSYX_TEST_CHECK(maxMuted == 0.0f);
+    }
+
     std::puts("All enhanced SPU integration tests passed.");
     return 0;
 }

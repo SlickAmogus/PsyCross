@@ -82,7 +82,14 @@ u_int PsyX_SPUSoftware_GetPitchLFOVoice() { return g_pmonMask; }
 void PsyX_SPUSoftware_GetReverbModeParam(SpuReverbAttr*) {}
 int PsyX_SPUSoftware_ClearReverbWorkArea() { return 0; }
 void PsyX_SPUSoftware_ConfigureOutput(int, int, int, int) {}
+static float g_spatialLfe = -1.0f;
+static float g_spatialReverbFront = -1.0f;
 void PsyX_SPUSoftware_ConfigureSpatial(int, int) {}
+void PsyX_SPUSoftware_ConfigureSpatialTuning(float lfe, float revFront)
+{
+	g_spatialLfe = lfe;
+	g_spatialReverbFront = revFront;
+}
 void PsyX_SPUSoftware_SetKeyOnMasterExempt(int) {}
 int PsyX_SPUSoftware_ConfigureRenderer(int renderer, int, int, int)
 {
@@ -135,5 +142,7 @@ int main()
 	PSYX_TEST_CHECK(PsyX_SPUAL_SetPitchLFOVoice(0, 0x02) == 0x08);
 	PSYX_TEST_CHECK(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 17);
 	PSYX_TEST_CHECK(PsyX_SPUAL_GetQueuedXaFrames() == 23);
+	PsyX_SPUAL_ConfigureSpatialTuning(0.75f, 0.35f);
+	PSYX_TEST_CHECK(g_spatialLfe == 0.75f && g_spatialReverbFront == 0.35f);
 	return 0;
 }

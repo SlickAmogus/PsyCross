@@ -19,8 +19,10 @@ Precision do not render natively at 352.8 kHz; Modern can be decimated to any
 lower listed rate.
 
 `PsyX_SPUAL_ConfigureSpatial` enables an optional OpenAL spatial sink (stereo,
-quad, 5.1, 7.1, or HRTF) over the 44.1 kHz Authentic per-voice synthesis and XA
-path.
+quad, 5.1, 7.1, or HRTF) across all three software renderers (Authentic 44.1 kHz,
+High Precision 176.4 kHz decimated 4:1, and Modern 352.8 kHz decimated 8:1),
+with per-block linear pan/gain ramping, optional 80 Hz LFE bass management on
+5.1/7.1, and constant-power front/side reverb envelopment (`PsyX_SPUAL_ConfigureSpatialTuning`).
 
 High Precision and Modern DSP state (reverb banks, 64-tap windowed-sinc
 resamplers, and Reference XA) are allocated lazily on first use of those modes,
@@ -40,8 +42,8 @@ keeping the default Authentic footprint around ~531 KiB.
 | Voice volume and sweeps | Original PsyCross behavior | Signed PSX direct-volume and sweep rules | Same control law with high-precision multiplication | Same control law with high-precision multiplication |
 | Mixing | OpenAL mixer | Ordered integer voice/CD/reverb summation with PSX-style saturation stages | `float64` accumulation without incidental fixed-point clipping | `float64` high-rate accumulation |
 | Reverb | Original OpenAL EFX path | PSX RAM-backed fixed-point reverb network | Same PSX topology, delays, and coefficient mapping in `float64` | Modern high-rate feedback-delay network mapped from PsyQ controls |
-| Decoded CD/XA ingress | Existing application-specific legacy path | PSX zigzag conversion to 44.1 kHz | Currently uses the same zigzag conversion as Authentic | 128-tap rational sinc conversion to 352.8 kHz |
-| Output conversion | OpenAL/device behavior | Signed 16-bit native output; direct-family rate expansion supported | High-precision output with direct-family decimation | High-precision output with direct-family decimation |
+| Decoded CD/XA ingress | Existing application-specific legacy path | PSX zigzag conversion to 44.1 kHz (plus arbitrary loose WAV rates) | 128-tap rational sinc conversion to 176.4 kHz (plus arbitrary loose WAV rates) | 128-tap rational sinc conversion to 352.8 kHz (plus arbitrary loose WAV rates) |
+| Output conversion | OpenAL/device behavior | Signed 16-bit native output; direct-family rate expansion supported | High-precision output (32-bit float on SDL & WASAPI) with direct-family decimation | High-precision output (32-bit float on SDL & WASAPI) with direct-family decimation |
 | Determinism | Depends on OpenAL implementation | Deterministic integer renderer | Deterministic for a matching build/toolchain | Deterministic for a matching build/toolchain |
 
 ## Implemented software-visible behavior

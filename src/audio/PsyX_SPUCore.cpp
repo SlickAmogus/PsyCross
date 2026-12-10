@@ -169,6 +169,8 @@ void SPUCore::Reset()
         m_idealReverb->Reset();
     if (m_referenceReverb)
         m_referenceReverb->Reset();
+    if (m_splitDecimators)
+        m_splitDecimators->Reset(m_splitDecimators->stages);
     m_noiseClock = 0;
     m_noiseCount = 0;
     m_noiseLevel = 1;
@@ -1730,6 +1732,9 @@ bool SPUCore::SetRenderer(RendererMode renderer, ClipMode clipMode)
     m_renderer = renderer;
     m_clipMode = clipMode;
     m_nativePhase = 0;
+    if (m_splitDecimators)
+        m_splitDecimators->Reset(renderer == RendererMode::Reference ? 3 :
+                                 renderer == RendererMode::Ideal ? 2 : 0);
     if (renderer == RendererMode::Ideal)
     {
         EnsureIdealState();
@@ -2177,6 +2182,314 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
 
         f += static_cast<int>(oversample);
     }
+}
+
+void SPUCore::SplitDecimatorState::Reset(int stageCount)
+{
+    stages = stageCount;
+    for (int v = 0; v < kNumVoices; ++v)
+    {
+        voiceFlushLeft[v] = 0;
+        for (int st = 0; st < 3; ++st)
+            voice[v][st].Reset();
+    }
+    for (int st = 0; st < 3; ++st)
+    {
+        wetL[st].Reset();
+        wetR[st].Reset();
+        cdL[st].Reset();
+        cdR[st].Reset();
+    }
+}
+
+namespace
+{
+inline double DecimateMonoBlock(HalfBandDecimator stages[3], int stageCount, const double* in)
+{
+    if (stageCount == 2)
+    {
+        const double m0 = stages[0].Process(in[0], in[1]);
+        const double m1 = stages[0].Process(in[2], in[3]);
+        return stages[1].Process(m0, m1);
+    }
+    const double a0 = stages[0].Process(in[0], in[1]);
+    const double a1 = stages[0].Process(in[2], in[3]);
+    const double a2 = stages[0].Process(in[4], in[5]);
+    const double a3 = stages[0].Process(in[6], in[7]);
+    const double b0 = stages[1].Process(a0, a1);
+    const double b1 = stages[1].Process(a2, a3);
+    return stages[2].Process(b0, b1);
+}
+} // namespace
+
+void SPUCore::RenderFramesSplitFloat(int frameCount44100, SplitOutputFloat* split)
+{
+    if (!split || frameCount44100 <= 0)
+        return;
+
+    if (m_renderer == RendererMode::Exact)
+    {
+        if (!m_splitDecimators)
+        {
+            m_splitDecimators = std::make_unique<SplitDecimatorState>();
+            m_splitDecimators->Reset(0);
+        }
+        SplitOutput s16{};
+        for (int vi = 0; vi < kNumVoices; ++vi)
+        {
+            if (split->voiceMono[vi])
+            {
+                if (m_splitDecimators->exactVoice[vi].size() < static_cast<size_t>(frameCount44100))
+                    m_splitDecimators->exactVoice[vi].resize(static_cast<size_t>(frameCount44100));
+                s16.voiceMono[vi] = m_splitDecimators->exactVoice[vi].data();
+            }
+        }
+        if (split->wetLR)
+        {
+            if (m_splitDecimators->exactWet.size() < static_cast<size_t>(frameCount44100) * 2u)
+                m_splitDecimators->exactWet.resize(static_cast<size_t>(frameCount44100) * 2u);
+            s16.wetLR = m_splitDecimators->exactWet.data();
+        }
+        if (split->cdLR)
+        {
+            if (m_splitDecimators->exactCd.size() < static_cast<size_t>(frameCount44100) * 2u)
+                m_splitDecimators->exactCd.resize(static_cast<size_t>(frameCount44100) * 2u);
+            s16.cdLR = m_splitDecimators->exactCd.data();
+        }
+        RenderFrames(nullptr, frameCount44100, &s16);
+        for (int vi = 0; vi < kNumVoices; ++vi)
+        {
+            if (split->voiceMono[vi])
+            {
+                const int16_t* src = m_splitDecimators->exactVoice[vi].data();
+                for (int f = 0; f < frameCount44100; ++f)
+                    split->voiceMono[vi][f] = static_cast<float>(src[f]);
+            }
+            split->panL[vi] = s16.panL[vi];
+            split->panR[vi] = s16.panR[vi];
+        }
+        if (split->wetLR)
+        {
+            const int16_t* src = m_splitDecimators->exactWet.data();
+            for (int i = 0; i < frameCount44100 * 2; ++i)
+                split->wetLR[i] = static_cast<float>(src[i]);
+        }
+        if (split->cdLR)
+        {
+            const int16_t* src = m_splitDecimators->exactCd.data();
+            for (int i = 0; i < frameCount44100 * 2; ++i)
+                split->cdLR[i] = static_cast<float>(src[i]);
+        }
+        split->masterL = s16.masterL;
+        split->masterR = s16.masterR;
+        split->masterExempt = s16.masterExempt;
+        return;
+    }
+
+    const int stages = m_renderer == RendererMode::Reference ? 3 : 2;
+    const uint32_t oversample = m_renderer == RendererMode::Reference ? 8u : 4u;
+    if (!m_splitDecimators)
+    {
+        m_splitDecimators = std::make_unique<SplitDecimatorState>();
+        m_splitDecimators->Reset(stages);
+    }
+    else if (m_splitDecimators->stages != stages)
+    {
+        m_splitDecimators->Reset(stages);
+    }
+
+    static constexpr int kFlushLogicalFrames = 64;
+    static constexpr double kZeroBlock[8] = {};
+
+    for (int f = 0; f < frameCount44100; ++f)
+    {
+        BeginHighRateLogicalFrame();
+
+        double reverbInL[8]{};
+        double reverbInR[8]{};
+        double voiceRaw[8];
+        double voiceEnv[8];
+
+        for (int vi = 0; vi < kNumVoices; ++vi)
+        {
+            SPUVoiceState& v = m_voices[vi];
+            const uint32_t step32 = static_cast<uint32_t>(m_highRateVoiceSteps[vi]);
+            bool activeVoice = false;
+
+            if (m_renderer == RendererMode::Reference)
+            {
+                ReferenceVoiceState& reference = m_referenceVoices[vi];
+                const uint64_t step = ReferenceResampler::PitchToStep(step32);
+                if (v.envLevel == 0)
+                {
+                    reference.resampler.Advance(step * oversample);
+                }
+                else
+                {
+                    activeVoice = true;
+                    reference.resampler.ProcessBlockDouble(step, oversample, voiceRaw);
+                    reference.processCount += oversample;
+                    m_referenceSincProcessCount += oversample;
+                    if (v.noiseMode)
+                    {
+                        const double noiseSample = static_cast<double>(static_cast<int16_t>(m_noiseLevel));
+                        for (uint32_t s = 0; s < oversample; ++s)
+                            voiceRaw[s] = noiseSample;
+                    }
+                }
+            }
+            else
+            {
+                if (v.envLevel == 0)
+                {
+                    if (step32 != 0u)
+                    {
+                        v.pitchCounter += step32;
+                        while (v.pitchCounter >= kPitchUnity)
+                        {
+                            ShiftInNextRawSample(v, vi);
+                            v.pitchCounter -= kPitchUnity;
+                        }
+                    }
+                }
+                else
+                {
+                    activeVoice = true;
+                    const double noiseSample = static_cast<double>(static_cast<int16_t>(m_noiseLevel));
+                    uint32_t prevSplit = 0;
+                    for (uint32_t s = 0; s < oversample; ++s)
+                    {
+                        const uint32_t curSplit = (step32 * (s + 1u)) / oversample;
+                        const uint32_t delta = curSplit - prevSplit;
+                        prevSplit = curSplit;
+                        if (delta != 0u)
+                        {
+                            v.pitchCounter += delta;
+                            while (v.pitchCounter >= kPitchUnity)
+                            {
+                                ShiftInNextRawSample(v, vi);
+                                v.pitchCounter -= kPitchUnity;
+                            }
+                        }
+                        voiceRaw[s] = v.noiseMode
+                            ? noiseSample
+                            : GaussInterpolateDouble(v.interpTaps, v.pitchCounter);
+                    }
+                }
+            }
+
+            if (activeVoice && !m_muted)
+            {
+                const double envGain = static_cast<double>(v.envLevel) * (1.0 / 32768.0);
+                for (uint32_t s = 0; s < oversample; ++s)
+                    voiceEnv[s] = voiceRaw[s] * envGain;
+
+                if (v.reverbSend)
+                {
+                    const double volL = static_cast<double>(v.curVolL) * (1.0 / 32768.0);
+                    const double volR = static_cast<double>(v.curVolR) * (1.0 / 32768.0);
+                    for (uint32_t s = 0; s < oversample; ++s)
+                    {
+                        reverbInL[s] += voiceEnv[s] * volL;
+                        reverbInR[s] += voiceEnv[s] * volR;
+                    }
+                }
+
+                if (split->voiceMono[vi])
+                {
+                    m_splitDecimators->voiceFlushLeft[vi] = kFlushLogicalFrames;
+                    const double dec = DecimateMonoBlock(
+                        m_splitDecimators->voice[vi], stages, voiceEnv);
+                    split->voiceMono[vi][f] = static_cast<float>(ApplyClip(dec, m_clipMode));
+                }
+            }
+            else if (split->voiceMono[vi])
+            {
+                if (m_splitDecimators->voiceFlushLeft[vi] > 0)
+                {
+                    --m_splitDecimators->voiceFlushLeft[vi];
+                    const double dec = DecimateMonoBlock(
+                        m_splitDecimators->voice[vi], stages, kZeroBlock);
+                    split->voiceMono[vi][f] = static_cast<float>(ApplyClip(dec, m_clipMode));
+                }
+                else
+                {
+                    split->voiceMono[vi][f] = 0.0f;
+                }
+            }
+        }
+
+        const double cdScaleL = m_xaMasterGain * static_cast<double>(m_cdVolL) * (1.0 / 32768.0);
+        const double cdScaleR = m_xaMasterGain * static_cast<double>(m_cdVolR) * (1.0 / 32768.0);
+        double cdBlockL[8]{};
+        double cdBlockR[8]{};
+        double wetBlockL[8]{};
+        double wetBlockR[8]{};
+
+        for (uint32_t s = 0; s < oversample; ++s)
+        {
+            double rL = reverbInL[s];
+            double rR = reverbInR[s];
+
+            if (m_cdEnable)
+            {
+                double cdL = m_highRateCdL;
+                double cdR = m_highRateCdR;
+                if (!m_cdQueueDouble.empty())
+                {
+                    const CdFrameDouble cd = m_cdQueueDouble.pop_front_val();
+                    cdL = cd.l;
+                    cdR = cd.r;
+                }
+                else if (m_renderer == RendererMode::Reference)
+                {
+                    cdL = cdR = 0.0;
+                }
+                cdL *= cdScaleL;
+                cdR *= cdScaleR;
+                cdBlockL[s] = cdL;
+                cdBlockR[s] = cdR;
+                if (m_cdReverb)
+                {
+                    rL += cdL;
+                    rR += cdR;
+                }
+            }
+
+            double wetL = 0.0;
+            double wetR = 0.0;
+            if (m_renderer == RendererMode::Reference && m_referenceReverb)
+                m_referenceReverb->Process(rL, rR, &wetL, &wetR);
+            else if (m_idealReverb)
+                m_idealReverb->Process(rL, rR, &wetL, &wetR);
+            wetBlockL[s] = wetL;
+            wetBlockR[s] = wetR;
+        }
+
+        if (split->wetLR)
+        {
+            const double outWetL = DecimateMonoBlock(m_splitDecimators->wetL, stages, wetBlockL);
+            const double outWetR = DecimateMonoBlock(m_splitDecimators->wetR, stages, wetBlockR);
+            split->wetLR[f * 2 + 0] = static_cast<float>(ApplyClip(outWetL, m_clipMode));
+            split->wetLR[f * 2 + 1] = static_cast<float>(ApplyClip(outWetR, m_clipMode));
+        }
+        if (split->cdLR)
+        {
+            const double outCdL = DecimateMonoBlock(m_splitDecimators->cdL, stages, cdBlockL);
+            const double outCdR = DecimateMonoBlock(m_splitDecimators->cdR, stages, cdBlockR);
+            split->cdLR[f * 2 + 0] = static_cast<float>(ApplyClip(outCdL, m_clipMode));
+            split->cdLR[f * 2 + 1] = static_cast<float>(ApplyClip(outCdR, m_clipMode));
+        }
+    }
+
+    for (int vi = 0; vi < kNumVoices; ++vi)
+    {
+        split->panL[vi] = m_voices[vi].curVolL;
+        split->panR[vi] = m_voices[vi].curVolR;
+    }
+    split->masterL = m_curMasterVolL;
+    split->masterR = m_curMasterVolR;
+    split->masterExempt = GetVoiceMasterExemptMask();
 }
 
 } // namespace PsyX

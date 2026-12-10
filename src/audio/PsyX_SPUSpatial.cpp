@@ -155,10 +155,71 @@ std::atomic<int>  g_active{0};
 void (*g_xaPump)(void* user, int frames) = NULL;
 void*  g_xaPumpUser = NULL;
 
-std::vector<int16_t> g_voiceBuf[PsyX::kNumVoices];
-std::vector<int16_t> g_wetBuf;
-std::vector<int16_t> g_cdBuf;
-std::vector<float>   g_busAccum[kTotalBuses];
+std::vector<float> g_voiceBuf[PsyX::kNumVoices];
+std::vector<float> g_wetBuf;
+std::vector<float> g_cdBuf;
+std::vector<float> g_busAccum[kTotalBuses];
+
+/* Per-block gain-ramp state: linearly interpolating each voice's speaker/bus
+ * weights and stereo-bed master gains across kBlockFrames removes 86 Hz
+ * zipper noise during rapid camera turns or volume fades. */
+float g_prevVoiceSpkGain[PsyX::kNumVoices][8];
+float g_prevVoiceBusGain[PsyX::kNumVoices][kDryBuses];
+float g_prevMasterL = 0.0f;
+float g_prevMasterR = 0.0f;
+
+/* Optional spatial tuning (atomic so config/console updates are lock-free). */
+std::atomic<float> g_lfeGain{0.5f};
+std::atomic<float> g_reverbFront{0.25f};
+
+/* 2nd-order Butterworth low-pass (fc = 80 Hz @ 44100 Hz, Q = 1/sqrt(2)) in
+ * double-precision transposed direct form II for 5.1/7.1 LFE bass fill. */
+struct LfeLowpass
+{
+    double b0, b1, b2, a1, a2;
+    double z1, z2;
+
+    void Init()
+    {
+        const double w0 = 2.0 * 3.14159265358979323846 * 80.0 / (double)kRate;
+        const double cosw = cos(w0);
+        const double sinw = sin(w0);
+        const double alpha = sinw / 1.41421356237309504880;
+        const double a0 = 1.0 + alpha;
+        b0 = ((1.0 - cosw) * 0.5) / a0;
+        b1 = (1.0 - cosw) / a0;
+        b2 = b0;
+        a1 = (-2.0 * cosw) / a0;
+        a2 = (1.0 - alpha) / a0;
+        z1 = 0.0;
+        z2 = 0.0;
+    }
+
+    void Reset()
+    {
+        z1 = 0.0;
+        z2 = 0.0;
+    }
+
+    inline float Process(double x)
+    {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return (float)y;
+    }
+};
+
+LfeLowpass g_lfeFilter;
+
+void ResetMixHistory()
+{
+    memset(g_prevVoiceSpkGain, 0, sizeof(g_prevVoiceSpkGain));
+    memset(g_prevVoiceBusGain, 0, sizeof(g_prevVoiceBusGain));
+    g_prevMasterL = 0.0f;
+    g_prevMasterR = 0.0f;
+    g_lfeFilter.Init();
+}
 
 void PlaceSource(ALuint src, float azimuthDeg)
 {
@@ -194,10 +255,11 @@ void VoiceAzimuthGain(int32_t volL, int32_t volR, float* azDeg, float* gain)
         *gain = 1.0f;
 }
 
-/* Spread one voice across the two adjacent buses on the 360-degree dry ring,
- * wrapping cleanly across the rear (-180 / +180 boundary). */
-void AccumulateVoice(const int16_t* mono, int frames, float azDeg, float gain)
+/* Compute constant-power weights on the 8-bus 360-degree dry ring, wrapping
+ * cleanly across the rear (-180 / +180 boundary). */
+void ComputeDryBusGains(float azDeg, float gain, float outGains[kDryBuses])
 {
+    memset(outGains, 0, sizeof(float) * (size_t)kDryBuses);
     if (gain <= 0.0f)
         return;
 
@@ -230,27 +292,53 @@ void AccumulateVoice(const int16_t* mono, int frames, float azDeg, float gain)
 
     /* Constant-power crossfade: a linear one dips about 3dB as a voice passes
      * between two buses, which is audible on a slow pan. */
-    const float gLo = cosf(t * 1.57079632679f) * gain;
-    const float gHi = sinf(t * 1.57079632679f) * gain;
+    outGains[lo] = cosf(t * 1.57079632679f) * gain;
+    outGains[hi] = sinf(t * 1.57079632679f) * gain;
+}
 
-    float* dstLo = g_busAccum[lo].data();
-    float* dstHi = g_busAccum[hi].data();
-    for (int i = 0; i < frames; ++i)
+void AccumulateVoiceRamped(int voiceIdx, const float* mono, int frames, float azDeg, float gain)
+{
+    float target[kDryBuses];
+    ComputeDryBusGains(azDeg, gain, target);
+    const float invFrames = 1.0f / (float)frames;
+    float* prev = g_prevVoiceBusGain[voiceIdx];
+
+    for (int b = 0; b < kDryBuses; ++b)
     {
-        const float s = (float)mono[i];
-        dstLo[i] += s * gLo;
-        dstHi[i] += s * gHi;
+        const float g0 = prev[b];
+        const float g1 = target[b];
+        prev[b] = g1;
+        if (g0 == 0.0f && g1 == 0.0f)
+            continue;
+        float* dst = g_busAccum[b].data();
+        const float dg = (g1 - g0) * invFrames;
+        float g = g0;
+        for (int i = 0; i < frames; ++i)
+        {
+            dst[i] += mono[i] * g;
+            g += dg;
+        }
     }
 }
 
-void AccumulateStereoBed(const int16_t* interleaved, int frames, int busL, int busR, float gainL, float gainR)
+void AccumulateStereoBedRamped(const float* interleaved, int frames, int busL, int busR,
+                               float gainL0, float gainL1, float gainR0, float gainR1)
 {
+    if (gainL0 == 0.0f && gainL1 == 0.0f && gainR0 == 0.0f && gainR1 == 0.0f)
+        return;
     float* dl = g_busAccum[busL].data();
     float* dr = g_busAccum[busR].data();
+    const float invFrames = 1.0f / (float)frames;
+    const float dgL = (gainL1 - gainL0) * invFrames;
+    const float dgR = (gainR1 - gainR0) * invFrames;
+    float gL = gainL0;
+    float gR = gainR0;
     for (int i = 0; i < frames; ++i)
     {
-        dl[i] += (float)interleaved[i * 2 + 0] * gainL;
-        dr[i] += (float)interleaved[i * 2 + 1] * gainR;
+        dl[i] += interleaved[i * 2 + 0] * gL;
+        dr[i] += interleaved[i * 2 + 1] * gR;
+        gL += dgL;
+        gR += dgR;
     }
 }
 
@@ -275,8 +363,9 @@ int        g_ringCount = 0;
 /* Direct mode accumulates straight into speakers. */
 std::vector<float> g_spkAccum[8];
 
-void PanToSpeakers(const int16_t* mono, int frames, float azDeg, float gain)
+void ComputeSpeakerGains(float azDeg, float gain, float outGains[8])
 {
+    memset(outGains, 0, sizeof(float) * 8u);
     if (gain <= 0.0f || g_ringCount <= 0)
         return;
 
@@ -308,23 +397,48 @@ void PanToSpeakers(const int16_t* mono, int frames, float azDeg, float gain)
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
 
-    const float gLo = cosf(t * 1.57079632679f) * gain;
-    const float gHi = sinf(t * 1.57079632679f) * gain;
-    float* dLo = g_spkAccum[g_ring[lo].ch].data();
-    float* dHi = g_spkAccum[g_ring[hi].ch].data();
-    for (int i = 0; i < frames; ++i)
+    outGains[g_ring[lo].ch] = cosf(t * 1.57079632679f) * gain;
+    outGains[g_ring[hi].ch] = sinf(t * 1.57079632679f) * gain;
+}
+
+void PanToSpeakersRamped(int voiceIdx, const float* mono, int frames, float azDeg, float gain)
+{
+    float target[8];
+    ComputeSpeakerGains(azDeg, gain, target);
+    const float invFrames = 1.0f / (float)frames;
+    float* prev = g_prevVoiceSpkGain[voiceIdx];
+
+    for (int ch = 0; ch < g_directChannels; ++ch)
     {
-        const float v = (float)mono[i];
-        dLo[i] += v * gLo;
-        dHi[i] += v * gHi;
+        const float g0 = prev[ch];
+        const float g1 = target[ch];
+        prev[ch] = g1;
+        if (g0 == 0.0f && g1 == 0.0f)
+            continue;
+        float* dst = g_spkAccum[ch].data();
+        const float dg = (g1 - g0) * invFrames;
+        float g = g0;
+        for (int i = 0; i < frames; ++i)
+        {
+            dst[i] += mono[i] * g;
+            g += dg;
+        }
     }
 }
 
-void AddToSpeaker(const int16_t* interleaved, int frames, int stride, int offset, int ch, float gain)
+void AddToSpeakerRamped(const float* interleaved, int frames, int stride, int offset,
+                        int ch, float gain0, float gain1)
 {
+    if (gain0 == 0.0f && gain1 == 0.0f)
+        return;
     float* d = g_spkAccum[ch].data();
+    const float dg = (gain1 - gain0) / (float)frames;
+    float g = gain0;
     for (int i = 0; i < frames; ++i)
-        d[i] += (float)interleaved[i * stride + offset] * gain;
+    {
+        d[i] += interleaved[i * stride + offset] * g;
+        g += dg;
+    }
 }
 
 void MixDirect(void)
@@ -346,7 +460,7 @@ void MixDirect(void)
 
 void RenderBlock(void)
 {
-    SPUCore::SplitOutput split;
+    SPUCore::SplitOutputFloat split;
     memset(&split, 0, sizeof(split));
 
     for (int v = 0; v < PsyX::kNumVoices; ++v)
@@ -358,8 +472,7 @@ void RenderBlock(void)
         g_xaPump(g_xaPumpUser, kBlockFrames);
 
     SDL_LockMutex(g_coreMutex);
-    /* No stereo destination: that downmix is exactly what this replaces. */
-    g_core->RenderFrames(NULL, kBlockFrames, &split);
+    g_core->RenderFramesSplitFloat(kBlockFrames, &split);
     SDL_UnlockMutex(g_coreMutex);
 
     /* Master volume after the voice mix and before the final clamp, matching
@@ -374,6 +487,14 @@ void RenderBlock(void)
     const float masterMag = (mvAbsL > mvAbsR ? mvAbsL : mvAbsR);
     const float master = masterMag > 1.0f ? 1.0f : masterMag;
 
+    /* Constant-power split between rear reverb return and optional diffuse
+     * front/side envelopment so total wet loudness stays constant. */
+    const float rf = g_reverbFront.load(std::memory_order_relaxed);
+    const float rearScale = sqrtf(1.0f - 0.5f * rf);
+    const float frontScale = sqrtf(0.5f * rf);
+    const float prevML = g_prevMasterL;
+    const float prevMR = g_prevMasterR;
+
     if (g_directOut)
     {
         for (int k = 0; k < g_directChannels; ++k)
@@ -385,27 +506,73 @@ void RenderBlock(void)
             int   azQ12 = 0;
 
             VoiceAzimuthGain(split.panL[v], split.panR[v], &az, &gain);
-            /* The emitter true bearing when the game supplied one: the L/R
-             * balance it would otherwise be derived from only spans the front
-             * arc. Gain still comes from the louder side, since the balance
-             * attenuation is already baked into those volumes. */
             if (PsyX_SPUSoftware_VoiceAzimuth(v, &azQ12))
                 az = (float)azQ12 * (360.0f / 4096.0f);
             if (!(split.masterExempt & (1u << v)))
                 gain *= master;
 
-            PanToSpeakers(g_voiceBuf[v].data(), kBlockFrames, az, gain);
+            PanToSpeakersRamped(v, g_voiceBuf[v].data(), kBlockFrames, az, gain);
         }
 
-        /* Reverb return behind the listener, CD/XA as a front bed. */
+        /* Reverb return primarily behind the listener, with optional diffuse
+         * front/side envelopment; CD/XA as a front stereo bed. */
         {
             const int bl = (g_directChannels == 4) ? 2 : 4;
             const int br = (g_directChannels == 4) ? 3 : 5;
-            AddToSpeaker(g_wetBuf.data(), kBlockFrames, 2, 0, bl, masterL);
-            AddToSpeaker(g_wetBuf.data(), kBlockFrames, 2, 1, br, masterR);
-            AddToSpeaker(g_cdBuf.data(),  kBlockFrames, 2, 0, 0, masterL);
-            AddToSpeaker(g_cdBuf.data(),  kBlockFrames, 2, 1, 1, masterR);
+            AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 0, bl,
+                               prevML * rearScale, masterL * rearScale);
+            AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 1, br,
+                               prevMR * rearScale, masterR * rearScale);
+            if (frontScale > 0.0f)
+            {
+                if (g_directChannels == 8)
+                {
+                    /* 7.1: equal-power split of front envelopment across FL/FR and SL/SR. */
+                    const float sideFrontScale = frontScale * 0.70710678f;
+                    AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 0, 0,
+                                       prevML * sideFrontScale, masterL * sideFrontScale);
+                    AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 1, 1,
+                                       prevMR * sideFrontScale, masterR * sideFrontScale);
+                    AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 0, 6,
+                                       prevML * sideFrontScale, masterL * sideFrontScale);
+                    AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 1, 7,
+                                       prevMR * sideFrontScale, masterR * sideFrontScale);
+                }
+                else
+                {
+                    AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 0, 0,
+                                       prevML * frontScale, masterL * frontScale);
+                    AddToSpeakerRamped(g_wetBuf.data(), kBlockFrames, 2, 1, 1,
+                                       prevMR * frontScale, masterR * frontScale);
+                }
+            }
+            AddToSpeakerRamped(g_cdBuf.data(), kBlockFrames, 2, 0, 0, prevML, masterL);
+            AddToSpeakerRamped(g_cdBuf.data(), kBlockFrames, 2, 1, 1, prevMR, masterR);
         }
+
+        /* Optional 80 Hz Butterworth LFE bass fill for 5.1 / 7.1 layouts (channel 3). */
+        if (g_directChannels >= 6)
+        {
+            const float lfeGain = g_lfeGain.load(std::memory_order_relaxed);
+            if (lfeGain > 0.0f)
+            {
+                float* lfeDst = g_spkAccum[3].data();
+                const double scale = 0.5 * (double)lfeGain;
+                for (int i = 0; i < kBlockFrames; ++i)
+                {
+                    double sum = 0.0;
+                    for (int ch = 0; ch < g_directChannels; ++ch)
+                    {
+                        if (ch != 3)
+                            sum += (double)g_spkAccum[ch][i];
+                    }
+                    lfeDst[i] = g_lfeFilter.Process(sum * scale);
+                }
+            }
+        }
+
+        g_prevMasterL = masterL;
+        g_prevMasterR = masterR;
         MixDirect();
         return;
     }
@@ -424,12 +591,23 @@ void RenderBlock(void)
                 az = (float)azQ12 * (360.0f / 4096.0f);
             if (!(split.masterExempt & (1u << v)))
                 gain *= master;
-            AccumulateVoice(g_voiceBuf[v].data(), kBlockFrames, az, gain);
+            AccumulateVoiceRamped(v, g_voiceBuf[v].data(), kBlockFrames, az, gain);
         }
 
-        AccumulateStereoBed(g_wetBuf.data(), kBlockFrames, kDryBuses, kDryBuses + 1, masterL, masterR);
-        AccumulateStereoBed(g_cdBuf.data(), kBlockFrames, kDryBuses + kWetBuses,
-                            kDryBuses + kWetBuses + 1, masterL, masterR);
+        AccumulateStereoBedRamped(g_wetBuf.data(), kBlockFrames, kDryBuses, kDryBuses + 1,
+                                  prevML * rearScale, masterL * rearScale,
+                                  prevMR * rearScale, masterR * rearScale);
+        if (frontScale > 0.0f)
+        {
+            /* Blend front diffuse reverb into the +-45 deg dry ring buses (indices 2 and 4). */
+            AccumulateStereoBedRamped(g_wetBuf.data(), kBlockFrames, 2, 4,
+                                      prevML * frontScale, masterL * frontScale,
+                                      prevMR * frontScale, masterR * frontScale);
+        }
+        AccumulateStereoBedRamped(g_cdBuf.data(), kBlockFrames, kDryBuses + kWetBuses,
+                                  kDryBuses + kWetBuses + 1, prevML, masterL, prevMR, masterR);
+        g_prevMasterL = masterL;
+        g_prevMasterR = masterR;
     }
 
     for (int b = 0; b < kTotalBuses; ++b)
@@ -639,9 +817,10 @@ bool PsyX_SPUSpatial_Start(PsyX::SPUCore* core, SDL_mutex* coreMutex, int speake
     }
 
     for (int v = 0; v < PsyX::kNumVoices; ++v)
-        g_voiceBuf[v].assign(kBlockFrames, 0);
-    g_wetBuf.assign((size_t)kBlockFrames * 2, 0);
-    g_cdBuf.assign((size_t)kBlockFrames * 2, 0);
+        g_voiceBuf[v].assign(kBlockFrames, 0.0f);
+    g_wetBuf.assign((size_t)kBlockFrames * 2, 0.0f);
+    g_cdBuf.assign((size_t)kBlockFrames * 2, 0.0f);
+    ResetMixHistory();
 
     if (g_directOut)
     {
@@ -755,6 +934,7 @@ void PsyX_SPUSpatial_Stop(void)
     g_achievedSpeakers.store(1, std::memory_order_release);
     g_surroundActive.store(0, std::memory_order_release);
     g_active.store(0, std::memory_order_release);
+    ResetMixHistory();
 }
 
 int PsyX_SPUSpatial_Active(void)
@@ -776,4 +956,14 @@ void PsyX_SPUSpatial_SetXaPump(void (*pump)(void* user, int frames), void* user)
 {
     g_xaPump = pump;
     g_xaPumpUser = user;
+}
+
+void PsyX_SPUSpatial_SetTuning(float lfeGain, float reverbFront)
+{
+    if (lfeGain < 0.0f) lfeGain = 0.0f;
+    if (lfeGain > 1.0f) lfeGain = 1.0f;
+    if (reverbFront < 0.0f) reverbFront = 0.0f;
+    if (reverbFront > 1.0f) reverbFront = 1.0f;
+    g_lfeGain.store(lfeGain, std::memory_order_relaxed);
+    g_reverbFront.store(reverbFront, std::memory_order_relaxed);
 }
