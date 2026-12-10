@@ -11,6 +11,8 @@
 
 #include <SDL.h>
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 #if defined(__GNUC__) && !defined(_WIN32)
@@ -47,6 +49,13 @@ bool g_rendererConfigValid = true;
  * by OpenAL instead of being downmixed here. Opt-in via audio_spatial. */
 bool g_spatialRequested = false;
 int  g_spatialSpeakers = 0;
+bool g_spatialActive = false;
+
+/* Protects the azimuth and master-exempt side channels shared across the main
+ * thread, psyX_intr timer thread, and the spatial pump thread. Separate from
+ * g_spuMutex so side-channel updates never stall on DSP rendering and work
+ * safely even before InitSound() creates g_spuMutex. */
+std::mutex g_sideStateMutex;
 
 /* Emitter azimuth side-channel (PSX Q12 angle: 0 = dead ahead, positive =
  * right, 4096 = full circle). The game recovers each emitter true bearing
@@ -76,6 +85,14 @@ Uint32 s_nextAzMs     = 0;
 int    s_keyOnExempt       = 0;
 Uint32 s_keyOnExemptThread = 0;
 uint32_t g_idealNativePhase = 0;
+
+/* Spatial mode always renders via SPUCore::RenderFrames (44.1 kHz Exact path)
+ * and consumes XA from g_xa, so route XA ingress/status to g_xa whenever
+ * spatial output is active even if the user selected the Modern renderer. */
+bool UseReferenceXa()
+{
+    return g_renderer == PsyX::RendererMode::Reference && !g_spatialActive;
+}
 
 void EnsureConfig()
 {
@@ -257,15 +274,31 @@ int PsyX_SPUAL_InitSound()
     PsyX_ReferenceXA_Reset(g_referenceXa);
     g_xaPaused = false;
     g_idealNativePhase = 0;
+    g_spatialActive = false;
     SDL_UnlockMutex(g_spuMutex);
+
+    {
+        std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+        std::memset(g_voiceAzQ12, 0, sizeof(g_voiceAzQ12));
+        std::memset(g_voiceAzValid, 0, sizeof(g_voiceAzValid));
+        s_nextAzQ12 = 0;
+        s_nextAzValid = 0;
+        s_nextAzThread = 0;
+        s_nextAzMs = 0;
+        s_keyOnExempt = 0;
+        s_keyOnExemptThread = 0;
+    }
 
     EnsureConfig();
 
     if (g_spatialRequested)
     {
+        if (g_renderer != PsyX::RendererMode::Exact)
+            eprintinfo("Spatial output uses the 44.1kHz exact SPU/XA synthesis path\n");
         PsyX_SPUSpatial_SetXaPump(SpatialXaPump, nullptr);
         if (PsyX_SPUSpatial_Start(&g_spu(), g_spuMutex, g_spatialSpeakers))
         {
+            g_spatialActive = true;
             g_initialized = true;
             return 1;
         }
@@ -298,6 +331,12 @@ int PsyX_SPUAL_InitSound()
 
 void PsyX_SPUAL_ShutdownSound()
 {
+    /* Stop the spatial pump thread BEFORE destroying g_xa / g_spuMutex so it
+     * cannot lock a freed mutex or call SpatialXaPump on freed XA state. */
+    PsyX_SPUSpatial_Stop();
+    PsyX_SPUSpatial_SetXaPump(nullptr, nullptr);
+    g_spatialActive = false;
+
     PsyX_AudioStop();
     if (g_spuMutex)
         SDL_LockMutex(g_spuMutex);
@@ -391,9 +430,12 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* attr)
      * reused voice can never inherit the previous sound position. */
     if (attr->mask & SPU_VOICE_WDSA)
     {
+        const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+        const Uint32 now = SDL_GetTicks();
+        std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
         const int claim = s_nextAzValid &&
-                          s_nextAzThread == (Uint32)SDL_ThreadID() &&
-                          (Uint32)(SDL_GetTicks() - s_nextAzMs) <= AZIMUTH_STASH_TTL_MS;
+                          s_nextAzThread == tid &&
+                          (Uint32)(now - s_nextAzMs) <= AZIMUTH_STASH_TTL_MS;
         for (int v = 0; v < PsyX::kNumVoices; ++v)
         {
             if (!(attr->voice & (1u << v)))
@@ -437,10 +479,16 @@ void PsyX_SPUAL_GetCommonAttr(SpuCommonAttr* attr)
 
 void PsyX_SPUAL_SetKey(int onOff, u_int voiceBits)
 {
+    bool exempt = false;
+    if (onOff == SPU_ON)
+    {
+        const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+        std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+        exempt = s_keyOnExempt && s_keyOnExemptThread == tid;
+    }
     SDL_LockMutex(g_spuMutex);
     if (onOff == SPU_ON)
-        g_spu().SetVoiceMasterExempt(voiceBits,
-            s_keyOnExempt && s_keyOnExemptThread == (Uint32)SDL_ThreadID());
+        g_spu().SetVoiceMasterExempt(voiceBits, exempt);
     g_spu().SetKey(onOff, voiceBits);
     SDL_UnlockMutex(g_spuMutex);
 }
@@ -503,20 +551,26 @@ PSX_API_EXPORT int PsyX_SPUAL_GetSurroundActive(void)
 
 PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
 {
+    const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+    const Uint32 now = SDL_GetTicks();
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     s_nextAzQ12    = azimuthQ12;
     s_nextAzValid  = 1;
-    s_nextAzThread = (Uint32)SDL_ThreadID();
-    s_nextAzMs     = SDL_GetTicks();
+    s_nextAzThread = tid;
+    s_nextAzMs     = now;
 }
 
 PSX_API_EXPORT void PsyX_SPUAL_ClearNextKeyOnAzimuth(void)
 {
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     s_nextAzValid = 0;
 }
 
 PSX_API_EXPORT void PsyX_SPUAL_SetKeyOnMasterExempt(int on)
 {
-    s_keyOnExemptThread = (Uint32)SDL_ThreadID();
+    const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+    s_keyOnExemptThread = tid;
     s_keyOnExempt       = on ? 1 : 0;
 }
 
@@ -524,6 +578,7 @@ PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
 {
     if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
         return;
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     g_voiceAzQ12[voiceIdx]   = azimuthQ12;
     g_voiceAzValid[voiceIdx] = 1;
 }
@@ -531,7 +586,10 @@ PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
 /* Read by the spatial sink when it places a voice. */
 int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
 {
-    if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices || !g_voiceAzValid[voiceIdx])
+    if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
+        return 0;
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+    if (!g_voiceAzValid[voiceIdx])
         return 0;
     if (azQ12)
         *azQ12 = g_voiceAzQ12[voiceIdx];
@@ -628,7 +686,7 @@ int PsyX_SPUAL_PushXaFrames(const short* samples, u_int frames, int sourceRate, 
 {
     if ((!g_xa && !g_referenceXa) || !samples) return 0;
     SDL_LockMutex(g_spuMutex);
-    int result = g_renderer == PsyX::RendererMode::Reference
+    int result = UseReferenceXa()
         ? PsyX_ReferenceXA_Push(g_referenceXa, samples, frames, sourceRate, channels)
         : PsyX_XAStream_Push(g_xa, samples, frames, sourceRate, channels);
     SDL_UnlockMutex(g_spuMutex);
@@ -649,7 +707,7 @@ void PsyX_SPUAL_FinishXa(void)
 {
     if (!g_xa && !g_referenceXa) return;
     SDL_LockMutex(g_spuMutex);
-    if (g_renderer == PsyX::RendererMode::Reference)
+    if (UseReferenceXa())
         PsyX_ReferenceXA_Finish(g_referenceXa);
     else
         PsyX_XAStream_Drain(g_xa);
@@ -660,7 +718,7 @@ int PsyX_SPUAL_IsXaDrained(void)
 {
     if (!g_xa && !g_referenceXa) return 1;
     SDL_LockMutex(g_spuMutex);
-    const int result = g_renderer == PsyX::RendererMode::Reference
+    const int result = UseReferenceXa()
         ? PsyX_ReferenceXA_IsDrained(g_referenceXa)
         : PsyX_XAStream_PeekQueuedOutputFrames(g_xa) == 0;
     SDL_UnlockMutex(g_spuMutex);
@@ -688,7 +746,7 @@ u_int PsyX_SPUAL_GetQueuedXaFrames(void)
     if (!g_xa && !g_referenceXa) return 0;
     SDL_LockMutex(g_spuMutex);
     uint32_t result;
-    if (g_renderer == PsyX::RendererMode::Reference)
+    if (UseReferenceXa())
     {
         const size_t highRateFrames =
             PsyX_ReferenceXA_QueuedFrames(g_referenceXa);

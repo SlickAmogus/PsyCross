@@ -1539,9 +1539,12 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
             v.attr.envx = static_cast<int16_t>(v.envLevel);
 
             /* Pre-pan mono tap for the spatialiser: the exact sample the mix
-             * below is about to pan, so the two can never disagree. */
+             * below is about to pan, so the two can never disagree. Honour
+             * m_muted here as well so SpuSetMute(SPU_ON) silences dry voices
+             * in spatial output just as it does in the stereo downmix. */
             if (split && split->voiceMono[vi])
-                split->voiceMono[vi][f] = SaturateS16(envScaled);
+                split->voiceMono[vi][f] = m_muted ? static_cast<int16_t>(0)
+                                                  : static_cast<int16_t>(outX);
 
             int32_t voiceL = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolL) >> 15);
             int32_t voiceR = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolR) >> 15);
