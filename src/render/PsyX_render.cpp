@@ -2573,6 +2573,7 @@ int  GR_VolFogActive(void);
 #if defined(RENDERER_OGL)
 void GR_VolFogLocations(GLuint program, GLint* loc);
 void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
+int  GR_VolFogTakeover(void);
 #endif
 
 /* The same five programs built with SH_LEAN: no filtered-sampling loop and no
@@ -2661,6 +2662,11 @@ int   g_PsyX_UseRtReflections = 0;
 /* Ray-traced ambient occlusion: the game's baked light is dimmed where a
  * surface is closed in by what is near it. */
 int   g_PsyX_UseRtAo          = 0;
+/* Outdoors under daylight fog the occlusion greys the whole picture by a
+ * level or two and a roughness map reflects only fog, for about 5 and 4 ms
+ * a frame (daytime street, built-in materials, 2026-12-06): neither runs. */
+int   g_PsyX_RtDaylight       = 0;
+int   g_PsyX_RtTraced         = 0;
 int   g_PsyX_RtAoSamples      = 4;
 int   g_PsyX_RtDenoise        = 1;
 /* Bounce light: rays a pixel, strength, and how far a bounce ray looks
@@ -3394,6 +3400,7 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_volC;\n"\
 	"	uniform vec4 u_volP;\n"\
 	"	uniform vec3 u_volColor;\n"\
+	"	uniform vec4 u_volNight;\n"\
 	"	uniform vec4 u_volBeamPos;\n"\
 	"	uniform vec4 u_volBeamDir;\n"\
 	"	uniform vec4 u_volBeamCone;\n"\
@@ -3746,7 +3753,7 @@ int g_PsxFogToBlack = 0;
 	"			fragColor.rgb *= (1.0 - fogAmt);\n"\
 	"		else\n"\
 	"			fragColor.rgb = mix(fragColor.rgb, u_fogColor, fogAmt);\n"\
-	/* Volumetric fog (PsyX_volfog.cpp): march from the camera to this fragment through the grid. The fog dims what lies behind it and adds its own light: the map's fog colour, and the flashlight's beam where it crosses the fog. An additive or subtractive prim is only dimmed. */\
+	/* Volumetric fog (PsyX_volfog.cpp): march from the camera to this fragment through the grid. The fog dims what lies behind it and adds its own light: the map's fog colour, and the flashlight's beam where it crosses the fog. An additive or subtractive prim is only dimmed. Where the map fogs to black, u_volNight lights the thick ground mist only: the thin haze over a long view would otherwise gather it into a veil at the far edges. */\
 	"#ifndef SH_LEAN\n"\
 	"#if __VERSION__ >= 130\n"\
 	"		if (u_volOn > 0 && v_shadowViewPos.w > 0.0 && RT_MODE != 3) {\n"\
@@ -3764,8 +3771,9 @@ int g_PsxFogToBlack = 0;
 	"					vec3 vfTc = (u_volM * vec4(vfQ, 1.0)).xyz;\n"\
 	"					vec3 vfE = abs(vfTc - u_volC.xyz);\n"\
 	"					float vfEdge = smoothstep(0.5, 0.36, max(vfE.x, vfE.y)) * smoothstep(0.5, 0.36, vfE.z);\n"\
-	"					float vfA = 1.0 - exp(-textureLod(u_volTex, vfTc, 0.0).a * vfEdge * u_volP.x * vfStep);\n"\
-	"					vfS += vfT * vfA * u_volColor;\n"\
+	"					float vfDen = textureLod(u_volTex, vfTc, 0.0).a;\n"\
+	"					float vfA = 1.0 - exp(-vfDen * vfEdge * u_volP.x * vfStep);\n"\
+	"					vfS += vfT * vfA * (u_volColor + u_volNight.rgb * smoothstep(u_volNight.w, u_volNight.w + 1.0, vfDen));\n"\
 	"					vfT *= 1.0 - vfA;\n"\
 	"				}\n"\
 	/* The beam, marched on its own over its own reach in finer steps: the fog it lights is shadowed through the flashlight's shadow map (u_volBeamCone.w), so what stands in the beam casts a dark shaft. */\
@@ -5498,7 +5506,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		UC_1i(u_fogToBlackLoc, g_PsxFogToBlack);
 
 	if (u_fogStrengthLoc != -1)
-		UC_1f(u_fogStrengthLoc, g_PsyX_FogStrength);
+		UC_1f(u_fogStrengthLoc, GR_VolFogTakeover() ? 0.0f : g_PsyX_FogStrength);
 #if defined(RENDERER_OGL)
 	GR_VolFogUniforms(shader->volLoc, &shader->volFrame);
 #endif
@@ -7064,6 +7072,9 @@ static TextureID g_postTex = (TextureID)-1;
 static int      g_postW = 0;
 static int      g_postH = 0;
 static unsigned g_postFrame = 0;
+/* Set while presenting a shader preset's output: the adjustments and the
+ * tonemap were applied before the preset ran. */
+static int      s_postPlain = 0;
 
 static const char* s_postShaderSrc =
 	"varying vec2 v_uv;\n"
@@ -7187,6 +7198,9 @@ static const char* s_postShaderSrc =
 	"		ivec2 dc = ivec2(mod(cell, 4.0));\n"
 	"		col += vec3(dith[dc.x][dc.y]);\n"
 	"		col = floor(clamp(col, 0.0, 1.0) * 31.875) / 31.0;\n"
+	"	} else if (u_postMode == 9) {\n"                     /* Cinematic without grain: a preset adds it */
+	"		col = colorGrade(texture2D(s_texture, uv).rgb);\n"
+	"		vec2 d = uv - 0.5; col *= clamp(1.0 - dot(d, d) * 0.9, 0.0, 1.0);\n"
 	"	} else if (u_postMode == 8) {\n"                     /* Cinematic: grade + vignette + grain */
 	"		col = colorGrade(texture2D(s_texture, uv).rgb);\n"
 	"		vec2 d = uv - 0.5; col *= clamp(1.0 - dot(d, d) * 0.9, 0.0, 1.0);\n"
@@ -7296,7 +7310,7 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 	if (g_postLoc_time != -1)
 		glUniform1f(g_postLoc_time, (float)(g_postFrame & 1023));
 	if (g_postLoc_tonemap != -1)
-		glUniform1i(g_postLoc_tonemap, g_cfg_tonemap);
+		glUniform1i(g_postLoc_tonemap, s_postPlain ? 0 : g_cfg_tonemap);
 	if (g_postLoc_postInt != -1)
 		glUniform1f(g_postLoc_postInt, g_cfg_postProcessIntensity);
 	if (g_postLoc_fxPixel != -1)
@@ -7308,11 +7322,11 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 		glUniform1f(g_postLoc_fxPixel, 1.0f / scale);
 	}
 	if (g_postLoc_tmInt != -1)
-		glUniform1f(g_postLoc_tmInt, g_cfg_tonemapIntensity);
+		glUniform1f(g_postLoc_tmInt, s_postPlain ? 0.0f : g_cfg_tonemapIntensity);
 	/* Out of scope = pass neutral rather than skip the pass, since a look filter
 	 * or the tonemap may still need it this frame. */
 	{
-		const int   adj = GR_ImageAdjustActive();
+		const int   adj = GR_ImageAdjustActive() && !s_postPlain;
 		const float br  = adj ? g_cfg_brightness : 1.0f;
 		const float ct  = adj ? g_cfg_contrast   : 1.0f;
 		const float sa  = adj ? g_cfg_saturation : 1.0f;
@@ -7325,7 +7339,7 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 			glUniform1f(g_postLoc_satur, sa);
 	}
 	if (g_postLoc_calib != -1)
-		glUniform1i(g_postLoc_calib, g_cfg_calibBar);
+		glUniform1i(g_postLoc_calib, s_postPlain ? 0 : g_cfg_calibBar);
 
 	glBindTexture(GL_TEXTURE_2D, tex);
 	glBindVertexArray(g_postVAO);
@@ -7352,6 +7366,9 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 /* PC port: post-process the composed backbuffer in place. Resolves the (possibly
  * multisample) default framebuffer into a single-sample texture, then redraws it
  * full-screen through the selected look. No-op when g_cfg_postProcess <= 0. */
+extern "C" int GR_RaWanted(void);
+extern "C" GLuint GR_RaRun(GLuint srcTex, GLuint srcFbo, int w, int h);
+
 void GR_PostProcess(void)
 {
 	/* Also run when an image adjustment is off-neutral or the calibration bar is
@@ -7359,7 +7376,9 @@ void GR_PostProcess(void)
 	const int bcsActive = GR_ImageAdjustActive() &&
 	                      ((g_cfg_brightness != 1.0f) || (g_cfg_contrast != 1.0f) ||
 	                       (g_cfg_saturation != 1.0f) || (g_cfg_calibBar != 0));
-	if (g_cfg_postProcess <= 0 && g_cfg_tonemap <= 0 && !bcsActive)
+	const int raWanted = GR_RaWanted();
+
+	if (g_cfg_postProcess <= 0 && g_cfg_tonemap <= 0 && !bcsActive && !raWanted)
 		return;
 	if (g_postShader == (ShaderID)-1)
 		GR_InitPostProcess();
@@ -7375,6 +7394,38 @@ void GR_PostProcess(void)
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GR_ScreenFBO());
 
 	g_postFrame++;
+	if (raWanted)
+	{
+		/* A built-in filter, the tonemap and the image adjustments go on
+		 * first, so the preset (a display, a film) is the last thing applied. */
+		const int pre = g_cfg_postProcess > 0 || g_cfg_tonemap > 0 || bcsActive;
+		GLuint raOut;
+
+		if (pre)
+		{
+			GR_DrawFullscreenTexture(g_postTex, g_cfg_postProcess);
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, GR_ScreenReadFBO());
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_postFBO);
+			glBlitFramebuffer(0, 0, g_windowWidth, g_windowHeight, 0, 0, g_postW, g_postH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		}
+		raOut = GR_RaRun(g_postTex, g_postFBO, g_postW, g_postH);
+		/* The chain sets the viewport and binds its own textures on the
+		 * units the renderer only re-binds when these say it must. */
+		GR_InvalidateViewScissorCache();
+		s_lutUnitBound = 0;
+		if (raOut)
+		{
+			s_postPlain = 1;
+			GR_DrawFullscreenTexture(raOut, 0);
+			s_postPlain = 0;
+			return;
+		}
+		if (pre)
+		{
+			glBindFramebuffer(GL_FRAMEBUFFER, GR_ScreenFBO());
+			return;
+		}
+	}
 	GR_DrawFullscreenTexture(g_postTex, g_cfg_postProcess);
 }
 
@@ -7724,9 +7775,9 @@ int GR_FlashlightShadowActive(void)
  * the ray tracer or take none. A flame shines every way and is left out. */
 int GR_VolFogShadowWanted(void)
 {
-	extern int GR_VolFogActive(void);
+	extern int GR_VolFogRunning(void);
 
-	return (GR_VolFogActive() && g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint && g_PsyX_ShadowsAllowed &&
+	return (GR_VolFogRunning() && g_PsyX_RtLampOn && !g_PsyX_FlashlightPoint && g_PsyX_ShadowsAllowed &&
 	        !g_PsxPresentLastFrame) ? 1 : 0;
 }
 
@@ -7878,7 +7929,7 @@ int GR_RtReflectionsEnabled(void)
 
 int GR_RtAoActive(void)
 {
-	return (g_PsyX_UseRtAo && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
+	return (g_PsyX_UseRtAo && !g_PsyX_RtDaylight && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame && GR_RtReady()) ? 1 : 0;
 }
 
 int GR_RtGiActive(void)
@@ -7890,6 +7941,23 @@ int GR_RtGiActive(void)
 int GR_RtReflectionsActive(void)
 {
 	return (GR_RtReflectionsEnabled() && g_PsyX_ShadowsAllowed && !g_PsxPresentLastFrame) ? 1 : 0;
+}
+
+/* An effect that has stopped (daylight ends ambient occlusion, the flashlight
+ * going off ends bounce light) traces no new image, and the last one traced
+ * would be laid over every frame after it: walking out of a dark house into
+ * the daylit street kept the room's occlusion on the street until the next
+ * door. */
+void GR_RtDropInactive(int shadows, int reflections, int ao, int gi)
+{
+	if (!shadows)
+		s_rtMaskValid = 0;
+	if (!reflections)
+		s_rtReflValid = 0;
+	if (!ao)
+		s_rtAoValid = 0;
+	if (!gi)
+		s_rtGiValid = 0;
 }
 
 static GLuint GR_RtAtlasCompile(GLenum stage, const char* source)
@@ -8203,6 +8271,7 @@ int  GR_RtShadowsActive(void) { return 0; }
 int  GR_RtReflectionsEnabled(void) { return 0; }
 int  GR_RtReflectionsActive(void) { return 0; }
 int  GR_RtPassBegin(void) { return 0; }
+void GR_RtDropInactive(int shadows, int reflections, int ao, int gi) { (void)shadows; (void)reflections; (void)ao; (void)gi; }
 int  GR_RtAoActive(void) { return 0; }
 void GR_RtPassEnd(int shadows, int reflections, int ao, int gi) { (void)shadows; (void)reflections; (void)ao; (void)gi; }
 int  GR_RtGiActive(void) { return 0; }
@@ -10016,6 +10085,7 @@ static void GR_GpuTimerFrame(int beforeSwap)
 #endif
 
 #include "PsyX_framegen.inc"
+#include "PsyX_volfog_post.inc"
 
 void GR_SwapWindow()
 {

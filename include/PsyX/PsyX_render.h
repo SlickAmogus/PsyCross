@@ -496,6 +496,7 @@ extern void			GR_RtPassEnd(int shadows, int reflections, int ao, int gi);
 extern int			GR_RtAoActive(void);
 /* Bounce light: on, and a flashlight or flame is lit to bounce. */
 extern int			GR_RtGiActive(void);
+extern void			GR_RtDropInactive(int shadows, int reflections, int ao, int gi);
 
 extern void			GR_PushDebugLabel(const char* label);
 extern void			GR_PopDebugLabel();

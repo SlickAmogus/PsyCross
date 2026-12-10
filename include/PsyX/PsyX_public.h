@@ -126,6 +126,11 @@ extern int							GR_RtWarmUp(void);
  * Same requirements as the shadows; independent of them and of the flashlight. */
 extern int							g_PsyX_UseRtReflections;
 extern int							g_PsyX_UseRtAo;
+/* The game says when the view is outdoors under daylight fog, where the
+ * occlusion and a roughness map's reflection show next to nothing. */
+extern int							g_PsyX_RtDaylight;
+/* Set whenever the tracer runs; the game reads and clears it. */
+extern int							g_PsyX_RtTraced;
 extern int							g_PsyX_RtAoSamples;
 /* Ray-traced shadows and occlusion are blended with the frames before. */
 extern int							g_PsyX_RtDenoise;
@@ -445,6 +450,7 @@ typedef struct
 #define PSYX_VOLFOG_MAX_BODIES 16
 extern int   g_PsyX_VolFog;         /* 1 = wanted (config vol_fog) */
 extern float g_PsyX_VolFogDensity;  /* scale on the fog's thickness (config vol_fog_density) */
+extern int   g_PsyX_VolFogTakeover; /* 1 = the game asks the fog to stand in for its own distance fog */
 extern int   PsyX_VolFog_Supported(void);
 extern void  PsyX_VolFog_WarmUp(void);
 /* Once per game frame in play. viewToWorld is a 3x4 row-major matrix from the
@@ -458,6 +464,7 @@ extern void  PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3
  * floor is the height of `center`. */
 #define PSYX_VOLFOG_GROUND_N 40
 extern void  PsyX_VolFog_Ground(const float* heights, float cell);
+extern void  PsyX_VolFog_Reset(void);
 
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 }

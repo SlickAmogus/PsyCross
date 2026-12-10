@@ -17,12 +17,14 @@
 #include "PsyX/PsyX_render.h"
 #include "PsyX/PsyX_backend.h"
 #include "../platform.h"
+#include "PsyX_volfog_post.h"
 
 #include <math.h>
 #include <string.h>
 
 int   g_PsyX_VolFog        = 0;
 float g_PsyX_VolFogDensity = 1.0f;
+int   g_PsyX_VolFogTakeover = 0;
 
 #if defined(RENDERER_OGL)
 
@@ -50,16 +52,31 @@ extern int       g_PreviousDepthMode;
 extern int       g_PreviousStencilMode;
 extern int       g_PreviousScissorState;
 
-#define VF_NX    80   /* world X */
-#define VF_NZ    80   /* world Z */
-#define VF_NY    20   /* height */
-#define VF_CELL  0.5f /* metres */
+/* Quarter-metre cells: fine enough that a pair of legs moves the mist they
+ * stand in, not a block of it. 32 m across, 8 m high. */
+#define VF_NX    128  /* world X */
+#define VF_NZ    128  /* world Z */
+#define VF_NY    32   /* height */
+#define VF_CELL  0.25f /* metres */
+#define VF_NOISE_N 64 /* the detail noise's tile, texels a side */
 #define VF_UNIT  7    /* texture unit the lit shaders read the grid on */
 #define VF_SHADOW_UNIT 10 /* and the flashlight's shadow map, for the beam */
 #define VF_GROUND_UNIT 11 /* the ground map, read by the simulation only */
 /* How far a fragment marches, in view units (1/256 m): the grid reaches 20 m
  * each way from the player and fades out over its outer quarter. */
 #define VF_MARCH (30.0f * 256.0f)
+/* The fog's own light where the map fogs to black: a dim, cool grey, the
+ * same everywhere, so a dark room reads as one full of dust rather than
+ * empty. Lighting only the thick parts made them glow like smoke. */
+#define VF_NIGHT_R    0.075f
+#define VF_NIGHT_G    0.080f
+#define VF_NIGHT_B    0.095f
+/* Extinction a metre at density 1. The haze runs 0.35 up high to 0.6 at the
+ * floor, so about a third of the light is lost over 4 m, two thirds over 10 m:
+ * close and heavy, while Harry and what is near him stay clear. */
+#define VF_EXTINCTION 0.35f
+/* The lamp's strength in the fog. */
+#define VF_POST_BEAM  1.5f
 
 static GLuint   s_tex[2];
 static GLuint   s_fbo;
@@ -68,7 +85,9 @@ static ShaderID s_prog = (ShaderID)-1;
 static int      s_failed;
 static int      s_cur;          /* the texture holding this frame's fog */
 static int      s_haveFrame;    /* PsyX_VolFog_Frame since the last simulate */
-static int      s_active;       /* the lit shaders fog this draw */
+static int      s_active;       /* the grid was stepped this frame */
+static int      s_post;         /* drawn as a pass over the finished world, not by the lit shaders */
+static GLuint   s_noiseTex;
 static int      s_shadowOk;     /* the shadow map was drawn this frame for the beam */
 static int      s_frame;
 static int      s_serial;       /* bumped whenever the lit shaders' fog uniforms change */
@@ -130,13 +149,12 @@ static const char* s_simSrc =
 	"	           mix(mix(Hash(i + vec3(0.0, 0.0, 1.0)), Hash(i + vec3(1.0, 0.0, 1.0)), f.x),\n"
 	"	               mix(Hash(i + vec3(0.0, 1.0, 1.0)), Hash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y), f.z);\n"
 	"}\n"
-	/* What a cell settles back to: knee-high mist over the floor, broken into slow-drifting banks, under a thin haze; none below the floor, which inside a solid block would stand as a wall of fog at its sides. */
+	/* What a cell settles back to: an even haze filling the air, a little heavier toward the floor, with only broad, slow unevenness (banks with their own shape read as smoke and came and went as they drifted by); none below the floor, which inside a solid block would stand as a wall of fog at its sides. */
 	"float Base(vec3 w) {\n"
 	"	float g = (u_groundOn > 0.0) ? textureLod(u_ground, w.xz * u_groundOn, 0.0).r : u_t.w;\n"
 	"	float h = max(w.y - g, 0.0);\n"
-	"	vec3 q = w * 0.35 - u_wind * (u_t.y * 0.35);\n"
-	"	float n = Noise(q) * 0.65 + Noise(q * 2.3 + 7.1) * 0.35;\n"
-	"	return u_t.z * (exp(-h / 0.6) * (0.2 + 2.6 * n * n) + 0.18 * exp(-h / 4.0)) * smoothstep(g - 1.0, g - 0.25, w.y);\n"
+	"	float n = Noise(w * 0.12 - u_wind * (u_t.y * 0.05));\n"
+	"	return u_t.z * (0.35 + 0.25 * exp(-h / 1.2)) * (0.85 + 0.3 * n) * smoothstep(g - 1.0, g - 0.25, w.y);\n"
 	"}\n"
 	"vec3 Tc(vec3 w) { return vec3(w.x, w.z, w.y) / (u_n * u_cell); }\n"
 	"void main() {\n"
@@ -152,13 +170,14 @@ static const char* s_simSrc =
 	"		vec3 cur = textureLod(u_prev, Tc(w), 0.0).rgb;\n"
 	"		vec4 a = textureLod(u_prev, Tc(w - cur * dt), 0.0);\n"
 	"		v = mix(a.rgb, u_wind, 1.0 - exp(-dt / 0.8));\n"
-	"		d = a.a + (base - a.a) * (1.0 - exp(-dt / 4.0));\n"
+	"		d = a.a + (base - a.a) * (1.0 - exp(-dt / 6.0));\n"
 	"	}\n"
 	/* A body clears the fog it moves through and drags it along: the faster it
 	 * goes, the more it clears and the further it throws the fog to its sides.
-	 * Rates per second, so a body standing still keeps a shallow hollow (the
-	 * refill above balances it) instead of emptying its cells. The drag reaches
-	 * past the body, which is what leaves a wake. */
+	 * Rates per second, scaled by speed: a body standing still clears nothing,
+	 * so the mist settles back round its feet (a standing hollow left Harry
+	 * always ringed by bare floor). The drag reaches past the body, which is
+	 * what leaves a wake. */
 	"	for (int i = 0; i < 16; i++) {\n"
 	"		if (i >= u_bodies) break;\n"
 	"		vec3 f = u_bA[i].xyz;\n"
@@ -167,14 +186,31 @@ static const char* s_simSrc =
 	"		vec3 dv = w - c;\n"
 	"		float dist = length(dv);\n"
 	"		float sp = length(u_bB[i].xyz);\n"
-	"		float kd = clamp(1.0 - dist / (r * 1.2), 0.0, 1.0);\n"
-	"		float kv = clamp(1.0 - dist / (r * 1.8), 0.0, 1.0);\n"
+	/* The body's own radius, but never under a cell's reach: a 0.3 m body
+	 * between cell centres would touch none of them and clear nothing. */
+	"		float rc = max(r, u_cell * 0.8);\n"
+	"		float kd = smoothstep(rc * 1.2, rc * 0.6, dist);\n"
+	/* What is cleared is the body's own width; the air it moves reaches a
+	 * little further, so the fog beside it stirs without being emptied. A
+	 * walking body empties what it passes through (a body crosses a cell in
+	 * about half a second at a walk), so the path it leaves stands open. */
+	"		float kv = clamp(1.0 - dist / (rc * 2.5), 0.0, 1.0);\n"
+	"		float go = clamp(sp / 0.6, 0.0, 1.0);\n"
 	"		if (kd > 0.0)\n"
-	"			d *= exp(-dt * kd * kd * (0.5 + 6.0 * clamp(sp / 3.0, 0.0, 1.0)));\n"
+	"			d *= exp(-dt * kd * 30.0 * go);\n"
+	/* What it clears is not lost: it bunches up just outside the body, ahead
+	 * and to the sides, and the push carries it off, so the fog is seen to
+	 * be shoved aside, not only to vanish. */
+	"		float kr = clamp(1.0 - abs(dist - rc * 1.6) / (rc * 0.6), 0.0, 1.0);\n"
+	"		if (kr > 0.0)\n"
+	"			d = min(d + dt * kr * go * base * 2.5, base * 1.8);\n"
 	"		if (kv > 0.0) {\n"
 	"			vec3 rad = (dist > 0.001) ? dv / dist : vec3(0.0);\n"
 	"			rad.y *= 0.3;\n"
-	"			v = mix(v, u_bB[i].xyz * 0.15 + rad * sp * 1.2, 1.0 - exp(-dt * kv * kv * 4.0));\n"
+	/* Outward only. Air drawn back in behind the body refilled its path in a
+	 * tenth of a second at a run, so no path was ever seen. */
+	"			vec3 push = u_bB[i].xyz * 0.15 + rad * sp * 1.2;\n"
+	"			v = mix(v, push, 1.0 - exp(-dt * kv * kv * 4.0));\n"
 	"		}\n"
 	"	}\n"
 	"	float vl = length(v);\n"
@@ -202,6 +238,13 @@ extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float cente
 	s_haveFrame = 1;
 }
 
+/* Everything written so far is dropped: the next step starts every cell from
+ * the settled fog (a room change, the fog coming back on). */
+extern "C" void PsyX_VolFog_Reset(void)
+{
+	s_orgValid = 0;
+}
+
 extern "C" void PsyX_VolFog_Ground(const float* heights, float cell)
 {
 	if (!heights || cell <= 0.0f)
@@ -213,6 +256,65 @@ extern "C" void PsyX_VolFog_Ground(const float* heights, float cell)
 	s_groundCell  = cell;
 	s_groundDirty = 1;
 	s_groundOn    = 1;
+}
+
+static float VF_Lattice(int x, int y, int z, int period)
+{
+	unsigned h;
+
+	x &= period - 1;
+	y &= period - 1;
+	z &= period - 1;
+	h = (unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^ (unsigned)z * 83492791u ^ (unsigned)period * 2654435761u;
+	h ^= h >> 13;
+	h *= 0x5bd1e995u;
+	h ^= h >> 15;
+	return (float)(h & 0xFFFF) / 65535.0f;
+}
+
+static float VF_ValueNoise(float x, float y, float z, int period)
+{
+	const int   ix = (int)floorf(x), iy = (int)floorf(y), iz = (int)floorf(z);
+	float       fx = x - ix, fy = y - iy, fz = z - iz, r[2][2];
+	int         j, k;
+
+	fx = fx * fx * (3.0f - 2.0f * fx);
+	fy = fy * fy * (3.0f - 2.0f * fy);
+	fz = fz * fz * (3.0f - 2.0f * fz);
+	for (k = 0; k < 2; k++)
+		for (j = 0; j < 2; j++)
+		{
+			const float a = VF_Lattice(ix, iy + j, iz + k, period), b = VF_Lattice(ix + 1, iy + j, iz + k, period);
+			r[k][j] = a + (b - a) * fx;
+		}
+	return (r[0][0] + (r[0][1] - r[0][0]) * fy) * (1.0f - fz) + (r[1][0] + (r[1][1] - r[1][0]) * fy) * fz;
+}
+
+static void VF_BuildNoise(unsigned char* out)
+{
+	int x, y, z;
+
+	for (z = 0; z < VF_NOISE_N; z++)
+		for (y = 0; y < VF_NOISE_N; y++)
+			for (x = 0; x < VF_NOISE_N; x++)
+			{
+				/* Periods 8, 16, 32 lattice cells over the 64-texel tile, so
+				 * every octave wraps with it. */
+				float v = 0.0f, amp = 0.5f, sum = 0.0f;
+				int   period;
+
+				for (period = 8; period <= 32; period *= 2)
+				{
+					const float s = (float)period / VF_NOISE_N;
+					v   += amp * VF_ValueNoise(x * s, y * s, z * s, period);
+					sum += amp;
+					amp *= 0.55f;
+				}
+				v /= sum;
+				/* Stretch the middle out: fBm piles up around 0.5. */
+				v = (v - 0.5f) * 2.2f + 0.5f;
+				out[(z * VF_NOISE_N + y) * VF_NOISE_N + x] = (unsigned char)(v < 0.0f ? 0 : (v > 1.0f ? 255 : (int)(v * 255.0f + 0.5f)));
+			}
 }
 
 static int VF_Init(void)
@@ -265,6 +367,23 @@ static int VF_Init(void)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
 	glBindTexture(GL_TEXTURE_2D, 0);
+	{
+		/* Detail for the pass over the world: tiling value-noise fBm, finer
+		 * than the grid, so the mist reads as wisps rather than 25 cm blocks. */
+		static unsigned char noise[VF_NOISE_N * VF_NOISE_N * VF_NOISE_N];
+		VF_BuildNoise(noise);
+		glGenTextures(1, &s_noiseTex);
+		glBindTexture(GL_TEXTURE_3D, s_noiseTex);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, VF_NOISE_N, VF_NOISE_N, VF_NOISE_N, 0, GL_RED, GL_UNSIGNED_BYTE, noise);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+		glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
+		glBindTexture(GL_TEXTURE_3D, 0);
+	}
 	glGenFramebuffers(1, &s_fbo);
 	glGenVertexArrays(1, &s_vao);
 	eprintf("[VOLFOG] grid %dx%dx%d cells of %.2f m\n", VF_NX, VF_NZ, VF_NY, VF_CELL);
@@ -294,6 +413,13 @@ void GR_VolFogSimulate(void)
 	{
 		s_active = 0;
 		return;
+	}
+	/* With metric depth the fog is one pass over the finished world: every
+	 * pixel once, the empty air in front of the sky included. Without it the
+	 * lit shaders fog their own fragments, as before. */
+	{
+		extern int GR_VolFogPostCapable(void);
+		s_post = GR_VolFogPostCapable();
 	}
 	s_haveFrame = 0;
 	s_shadowOk  = 0;
@@ -401,7 +527,14 @@ void GR_VolFogSimulate(void)
 	s_active = 1;
 }
 
+/* The lit shaders fog their own fragments this frame. */
 int GR_VolFogActive(void)
+{
+	return s_active && !s_post;
+}
+
+/* The grid was stepped this frame, by either path. */
+int GR_VolFogRunning(void)
 {
 	return s_active;
 }
@@ -420,13 +553,13 @@ int GR_VolFogFrame(void)
 }
 
 /* The lit shaders' fog uniforms, in the order GR_VolFogLocations fills them. */
-enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_BCOL, VFL_COUNT };
+enum { VFL_ON = 0, VFL_M, VFL_C, VFL_P, VFL_COLOR, VFL_BPOS, VFL_BDIR, VFL_BCONE, VFL_SHM, VFL_BCOL, VFL_NIGHT, VFL_COUNT };
 
 void GR_VolFogLocations(GLuint program, GLint* loc)
 {
 	static const char* const names[VFL_COUNT] = {
 		"u_volOn", "u_volM", "u_volC", "u_volP", "u_volColor", "u_volBeamPos", "u_volBeamDir", "u_volBeamCone",
-		"u_volShadowM", "u_volBeamColor" };
+		"u_volShadowM", "u_volBeamColor", "u_volNight" };
 	GLint t;
 	int   i;
 
@@ -463,74 +596,110 @@ static void VF_ViewToTex(float m[16])
 	}
 }
 
-void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
+/* The lamp as the fog sees it: where it is, where it points, how wide, how
+ * strong, its colour, and whether the shadow map is there to shade it. */
+static void VF_Beam(float bpos[4], float bdir[4], float bcone[4], float bcol[3], float* bias)
 {
-	float m[16], c[4], p[4], bpos[4], bdir[4], bcone[4], bcol[3] = { 1.0f, 1.0f, 1.0f };
 	/* The match (g_PsyX_FlashlightPoint) shines every way: a cone that takes
 	 * in every direction, its own short reach, its flame's colour, and no
 	 * shadow map (that would take six, one a side). */
-	const int point = g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive && g_PsyX_FlashlightPoint;
+	const int   point = g_PsyX_UsePerPixelFlashlight && g_PsyX_FlashlightActive && g_PsyX_FlashlightPoint;
+	const float size  = (g_PsyX_FlashlightSize > 0.0f) ? g_PsyX_FlashlightSize : 1.0f;
+	float       inner = 1.0f - size * (1.0f - g_PsyX_FlashlightInnerCos);
+	float       outer = 1.0f - size * (1.0f - g_PsyX_FlashlightOuterCos);
+	const float lum   = (g_PsyX_FlashlightColor[0] + g_PsyX_FlashlightColor[1] + g_PsyX_FlashlightColor[2]) / 3.0f;
+	int         k;
 
-	if (loc[VFL_ON] == -1 || *uploadedFrame == s_serial)
-		return;
-	*uploadedFrame = s_serial;
-	glUniform1i(loc[VFL_ON], s_active);
-	if (!s_active)
-		return;
+	bpos[0] = g_PsyX_FlashlightPos[0];
+	bpos[1] = g_PsyX_FlashlightPos[1];
+	bpos[2] = g_PsyX_FlashlightPos[2];
+	bpos[3] = (g_PsyX_RtLampOn || point) ? 1.0f : 0.0f;
+	/* The game's aim is in GTE units, thousands long: as given, every point in
+	 * front of the lamp passed the cone test and the fog lit a half-space
+	 * with a hard edge instead of a beam. */
+	{
+		const float dl = sqrtf(g_PsyX_FlashlightDir[0] * g_PsyX_FlashlightDir[0] + g_PsyX_FlashlightDir[1] * g_PsyX_FlashlightDir[1] +
+		                       g_PsyX_FlashlightDir[2] * g_PsyX_FlashlightDir[2]);
 
-	VF_ViewToTex(m);
+		for (k = 0; k < 3; k++)
+			bdir[k] = (dl > 0.0f) ? g_PsyX_FlashlightDir[k] / dl : ((k == 2) ? 1.0f : 0.0f);
+	}
+	bdir[3] =(g_PsyX_FlashlightRange > 1.0f) ? g_PsyX_FlashlightRange : 4096.0f;
+	if (inner < 0.05f) inner = 0.05f;
+	if (outer < 0.05f) outer = 0.05f;
+	bcone[0] = inner;
+	bcone[1] = outer;
+	bcone[2] = 0.4f * lum * g_PsyX_FlashlightIntensity;
+	bcone[3] = 0.0f;
+	bcol[0] = bcol[1] = bcol[2] = 1.0f;
+	*bias = 0.0f;
+	if (point)
+	{
+		bcone[0] = -2.0f;
+		bcone[1] = -3.0f;
+		/* The flame lights a few metres of thin mist, not a long beam's
+		 * worth: at the beam's strength it measured invisible (2026-12-05). */
+		bcone[2] = 4.0f * lum;
+		bdir[3]  = 0.6f * g_PsyX_FlashlightPointRange;
+		for (k = 0; k < 3; k++)
+			bcol[k] = (lum > 0.0f) ? g_PsyX_FlashlightColor[k] / lum : 1.0f;
+	}
+	else if (s_shadowOk && bpos[3] > 0.0f)
+		bcone[3] = 1.0f;
+}
+
+/* Dark maps fog to black, and black fog only shows where a lamp crosses it:
+ * no dust in the air, no path behind anyone. There the fog gets a dim cool
+ * light of its own, fading out as the map's fog colour brightens toward
+ * daytime grey. */
+static void VF_Night(float n[4])
+{
+	const float fogLum = (g_PsyX_FogColor[0] + g_PsyX_FogColor[1] + g_PsyX_FogColor[2]) / 3.0f;
+	float       w = 1.0f - (fogLum - 0.05f) / 0.15f;
+
+	w = (w < 0.0f) ? 0.0f : ((w > 1.0f) ? 1.0f : w);
+	n[0] = VF_NIGHT_R * w;
+	n[1] = VF_NIGHT_G * w;
+	n[2] = VF_NIGHT_B * w;
+	/* Where the density threshold of the night light starts: below every
+	 * density, so it lights all of the fog evenly. */
+	n[3] = -2.0f;
+}
+
+static void VF_Center(float c[4])
+{
 	/* The grid's middle in texture coordinates, unwrapped, the way the march
 	 * computes them, so a sample can tell how near the grid's edge it is. */
 	c[0] = (s_org[0] + VF_NX * 0.5f) / VF_NX;
 	c[1] = (s_org[1] + VF_NZ * 0.5f) / VF_NZ;
 	c[2] = (s_org[2] + VF_NY * 0.5f) / VF_NY;
 	c[3] = VF_MARCH;
-	/* Extinction per view unit at density 1: about a quarter of the light
-	 * lost over 10 m of the settled layer. */
-	p[0] = 0.05f / 256.0f;
-	p[1] = 0.0f; /* the shadow map's bias, below */
+}
+
+void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
+{
+	float m[16], c[4], p[4], bpos[4], bdir[4], bcone[4], bcol[3], n[4];
+
+	if (loc[VFL_ON] == -1 || *uploadedFrame == s_serial)
+		return;
+	*uploadedFrame = s_serial;
+	glUniform1i(loc[VFL_ON], GR_VolFogActive());
+	if (!GR_VolFogActive())
+		return;
+
+	VF_ViewToTex(m);
+	VF_Center(c);
+	p[0] = VF_EXTINCTION / 256.0f;
 	p[2] = 0.0f;
 	p[3] = 0.0f;
-	bpos[0] = g_PsyX_FlashlightPos[0];
-	bpos[1] = g_PsyX_FlashlightPos[1];
-	bpos[2] = g_PsyX_FlashlightPos[2];
-	bpos[3] = (g_PsyX_RtLampOn || point) ? 1.0f : 0.0f;
-	bdir[0] = g_PsyX_FlashlightDir[0];
-	bdir[1] = g_PsyX_FlashlightDir[1];
-	bdir[2] = g_PsyX_FlashlightDir[2];
-	bdir[3] = (g_PsyX_FlashlightRange > 1.0f) ? g_PsyX_FlashlightRange : 4096.0f;
-	{
-		const float size  = (g_PsyX_FlashlightSize > 0.0f) ? g_PsyX_FlashlightSize : 1.0f;
-		float       inner = 1.0f - size * (1.0f - g_PsyX_FlashlightInnerCos);
-		float       outer = 1.0f - size * (1.0f - g_PsyX_FlashlightOuterCos);
-		const float lum   = (g_PsyX_FlashlightColor[0] + g_PsyX_FlashlightColor[1] + g_PsyX_FlashlightColor[2]) / 3.0f;
-
-		if (inner < 0.05f) inner = 0.05f;
-		if (outer < 0.05f) outer = 0.05f;
-		bcone[0] = inner;
-		bcone[1] = outer;
-		bcone[2] = 0.4f * lum * g_PsyX_FlashlightIntensity;
-		bcone[3] = 0.0f;
-		if (point)
-		{
-			int k;
-
-			bcone[0] = -2.0f;
-			bcone[1] = -3.0f;
-			/* The flame lights a few metres of thin mist, not a long beam's
-			 * worth: at the beam's strength it measured invisible (2026-12-05). */
-			bcone[2] = 4.0f * lum;
-			bdir[3]  = 0.6f * g_PsyX_FlashlightPointRange;
-			for (k = 0; k < 3; k++)
-				bcol[k] = (lum > 0.0f) ? g_PsyX_FlashlightColor[k] / lum : 1.0f;
-		}
-	}
-	if (s_shadowOk && bpos[3] > 0.0f && !point)
+	VF_Beam(bpos, bdir, bcone, bcol, &p[1]);
+	if (bcone[3] > 0.0f)
 	{
 		unsigned     tex;
 		const float* sm;
 
 		GR_VolFogShadowInfo(&tex, &sm, &p[1]);
+		bcone[3] = 0.0f;
 		if (tex != 0)
 		{
 			glActiveTexture(GL_TEXTURE0 + VF_SHADOW_UNIT);
@@ -546,11 +715,73 @@ void GR_VolFogUniforms(GLint* loc, int* uploadedFrame)
 	glUniform4fv(loc[VFL_C], 1, c);
 	glUniform4fv(loc[VFL_P], 1, p);
 	glUniform3fv(loc[VFL_COLOR], 1, g_PsyX_FogColor);
+	if (loc[VFL_NIGHT] != -1)
+	{
+		VF_Night(n);
+		glUniform4fv(loc[VFL_NIGHT], 1, n);
+	}
 	glUniform4fv(loc[VFL_BPOS], 1, bpos);
 	glUniform4fv(loc[VFL_BDIR], 1, bdir);
 	glUniform4fv(loc[VFL_BCONE], 1, bcone);
 	if (loc[VFL_BCOL] != -1)
 		glUniform3fv(loc[VFL_BCOL], 1, bcol);
+}
+
+/* With the whole town drawn by day the game's fog is thinned or gone; the
+ * pass takes its place, the grid's haze carried on as far as the eye goes. */
+int GR_VolFogTakeover(void)
+{
+	return g_PsyX_VolFogTakeover && s_active && s_post;
+}
+
+int GR_VolFogPostParams(PsyXVolFogPost* p)
+{
+	int k;
+
+	if (!s_active || !s_post)
+		return 0;
+	memset(p, 0, sizeof(*p));
+	p->gridTex  = s_tex[s_cur];
+	p->noiseTex = s_noiseTex;
+	VF_ViewToTex(p->viewToTex);
+	for (k = 0; k < 4; k++)
+	{
+		p->viewToWorld[k * 4 + 0] = s_viewToWorld[0 * 4 + k];
+		p->viewToWorld[k * 4 + 1] = s_viewToWorld[1 * 4 + k];
+		p->viewToWorld[k * 4 + 2] = s_viewToWorld[2 * 4 + k];
+		p->viewToWorld[k * 4 + 3] = (k == 3) ? 1.0f : 0.0f;
+	}
+	VF_Center(p->center);
+	p->gridMetres[0] = VF_NX * VF_CELL;
+	p->gridMetres[1] = VF_NZ * VF_CELL;
+	p->gridMetres[2] = VF_NY * VF_CELL;
+	p->gridMetres[3] = VF_CELL;
+	p->extinction    = VF_EXTINCTION / 256.0f;
+	/* The haze the grid settles to up high (Base), so the grid's edge does not show.
+	 * Standing in for the game's fog, the fog's own intensity is the one control:
+	 * the game's fog strength does not enter. */
+	p->farExtinction = GR_VolFogTakeover() ? VF_EXTINCTION * 0.35f * g_PsyX_VolFogDensity / 256.0f : 0.0f;
+	p->time          = s_time;
+	memcpy(p->fogColor, g_PsyX_FogColor, sizeof(p->fogColor));
+	VF_Night(p->night);
+	p->wind[0] = 0.35f;
+	p->wind[1] = 0.0f;
+	p->wind[2] = 0.2f;
+	VF_Beam(p->beamPos, p->beamDir, p->beamCone, p->beamColor, &p->shadowBias);
+	/* The pass marches far more finely and through thicker mist than the
+	 * lit shaders did: the lamp's share is set for it here. */
+	p->beamCone[2] *= VF_POST_BEAM;
+	if (p->beamCone[3] > 0.0f)
+	{
+		const float* sm;
+
+		GR_VolFogShadowInfo(&p->shadowTex, &sm, &p->shadowBias);
+		if (p->shadowTex != 0)
+			memcpy(p->shadowM, sm, sizeof(p->shadowM));
+		else
+			p->beamCone[3] = 0.0f;
+	}
+	return 1;
 }
 
 #else /* !RENDERER_OGL */
@@ -565,6 +796,10 @@ extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float cente
 extern "C" void PsyX_VolFog_Ground(const float* heights, float cell) { (void)heights; (void)cell; }
 void GR_VolFogSimulate(void) {}
 int  GR_VolFogActive(void) { return 0; }
+int  GR_VolFogRunning(void) { return 0; }
+int  GR_VolFogPostParams(PsyXVolFogPost* p) { (void)p; return 0; }
+int  GR_VolFogTakeover(void) { return 0; }
+extern "C" void PsyX_VolFog_Reset(void) {}
 void GR_VolFogShadowDrawn(void) {}
 
 #endif
