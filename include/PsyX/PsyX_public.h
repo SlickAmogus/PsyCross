@@ -430,6 +430,7 @@ typedef struct
 } PsyXVolFogBody;
 #define PSYX_VOLFOG_MAX_BODIES 16
 extern int   g_PsyX_VolFog;         /* 1 = wanted (config vol_fog) */
+extern int   g_PsyX_VolFogSetting;  /* config vol_fog alone, whatever the place */
 extern float g_PsyX_VolFogDensity;  /* scale on the fog's thickness (config vol_fog_density) */
 extern int   g_PsyX_VolFogTakeover; /* 1 = the game asks the fog to stand in for its own distance fog */
 extern int   PsyX_VolFog_Supported(void);
