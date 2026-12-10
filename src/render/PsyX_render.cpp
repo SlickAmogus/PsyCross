@@ -2323,10 +2323,10 @@ GTEShader g_gte_shader_mix;
 
 /* PsyX_volfog.cpp */
 int  GR_VolFogActive(void);
+int  GR_VolFogTakeover(void);
 #if defined(RENDERER_OGL)
 void GR_VolFogLocations(GLuint program, GLint* loc);
 void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
-int  GR_VolFogTakeover(void);
 #endif
 
 /* The same five programs built with SH_LEAN: no filtered-sampling loop and no
