@@ -1889,6 +1889,16 @@ static int GR_SceneAlwaysOffscreen(void)
 	return g_grActiveBackend == PSYX_BACKEND_GL && !g_grIsGLES;
 }
 
+/* OpenGL ES draws the scene into the window unless something needs the
+ * target; the volumetric fog's pass reads the scene depth from it. */
+static int GR_VolFogWantsTarget(void)
+{
+	extern int g_PsyX_VolFogSetting;
+
+	return g_grIsGLES && g_PsyX_VolFogSetting && PsyX_VolFog_Supported();
+}
+static int s_vfTargetApplied = 0;
+
 extern "C" void GR_ApplyPresentSize(int realW, int realH)
 {
 	if (realW <= 0 || realH <= 0)
@@ -1918,7 +1928,7 @@ extern "C" void GR_ApplyPresentSize(int realW, int realH)
 
 	{
 		int   w = realW, h = realH;
-		int   wanted = GR_SceneAlwaysOffscreen() || GR_FgWantsTarget();
+		int   wanted = GR_SceneAlwaysOffscreen() || GR_FgWantsTarget() || GR_VolFogWantsTarget();
 		float s = g_cfg_renderScale;
 		/* Borderless keeps the screen-sized window and renders at the chosen
 		 * size. An Xbox app's window is the whole screen whatever the mode, so
@@ -1941,6 +1951,7 @@ extern "C" void GR_ApplyPresentSize(int realW, int realH)
 		if (!(s > 0.0f) || s > 1.0f)
 			s = 1.0f;
 		s_renderScaleApplied = g_cfg_renderScale;
+		s_vfTargetApplied    = GR_VolFogWantsTarget();
 		if (s < 0.999f)
 		{
 			/* Even sizes keep the halved PSX buffer maths and the 2:1 blits off
@@ -2218,7 +2229,8 @@ void GR_BeginScene()
 	GR_InvalidateViewScissorCache();
 	s_lutUnitBound = 0;
 	/* The options slider only writes the value; the target follows here. */
-	if ((g_cfg_renderScale != s_renderScaleApplied || GR_FgTargetChanged()) && g_presentWidth > 0 && g_presentHeight > 0)
+	if ((g_cfg_renderScale != s_renderScaleApplied || GR_FgTargetChanged() || GR_VolFogWantsTarget() != s_vfTargetApplied) &&
+	    g_presentWidth > 0 && g_presentHeight > 0)
 		GR_ApplyPresentSize(g_presentWidth, g_presentHeight);
 	GR_NativeTrack();
 
@@ -2334,10 +2346,10 @@ GTEShader g_gte_shader_mix;
 
 /* PsyX_volfog.cpp */
 int  GR_VolFogActive(void);
+int  GR_VolFogTakeover(void);
 #if defined(RENDERER_OGL)
 void GR_VolFogLocations(GLuint program, GLint* loc);
 void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
-int  GR_VolFogTakeover(void);
 #endif
 
 /* The same five programs built with SH_LEAN: no filtered-sampling loop and no

@@ -53,6 +53,7 @@ static const char* s_vfpMarchSrc =
 	"	gl_Position = vec4(p, 0.0, 1.0);\n"
 	"}\n"
 	"#else\n"
+	"precision highp sampler3D;\n"
 	"uniform sampler2D s_dep;\n"
 	"uniform sampler3D u_grid;\n"
 	"uniform sampler3D u_noise;\n"
@@ -218,7 +219,7 @@ static const char* s_vfpCompSrc =
 
 int GR_VolFogPostCapable(void)
 {
-	return !g_grIsGLES && !s_vfpFailed && g_PsxUsePgxp && g_cfg_pgxpZBuffer && !g_PcNativeRender;
+	return PsyX_VolFog_Supported() && !s_vfpFailed && g_PsxUsePgxp && g_cfg_pgxpZBuffer && !g_PcNativeRender;
 }
 
 static void GR_VfpDestroyTargets(void)
@@ -289,7 +290,11 @@ static int GR_VfpEnsure(void)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glBindFramebuffer(GL_FRAMEBUFFER, s_vfpDepthFBO);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, s_vfpDepthTex, 0);
-	glDrawBuffer(GL_NONE);
+	{
+		/* GLES has no glDrawBuffer. */
+		const GLenum none = GL_NONE;
+		glDrawBuffers(1, &none);
+	}
 	glReadBuffer(GL_NONE);
 	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
 		ok = 0;

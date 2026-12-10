@@ -21,7 +21,17 @@
 #include <TargetConditionals.h>
 #endif
 
-#if (defined(_WIN32) || defined(__APPLE__) || defined(__linux__)) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && !defined(__RPI__)     && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)     && !(defined(_WIN32) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP))
+/* WINAPI_FAMILY_PARTITION is a function-like macro only Windows defines, and
+ * the preprocessor parses all of an #if even where && would stop. */
+#define PSYX_RA_NOT_DESKTOP_WIN 0
+#if defined(_WIN32)
+#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#undef PSYX_RA_NOT_DESKTOP_WIN
+#define PSYX_RA_NOT_DESKTOP_WIN 1
+#endif
+#endif
+
+#if (defined(_WIN32) || defined(__APPLE__) || defined(__linux__)) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && !defined(__RPI__)     && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)     && !PSYX_RA_NOT_DESKTOP_WIN
 
 #include "PsyX/common/glad.h"
 
