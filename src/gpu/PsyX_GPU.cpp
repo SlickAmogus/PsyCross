@@ -4479,8 +4479,10 @@ void DrawAllSplits()
 
 	/* Both read or write the frame's vertices, so before they are uploaded. */
 	int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
-	/* A surface with a roughness map reflects by it, tagged or not. */
-	if (GR_RtReflectionsEnabled())
+	/* A surface with a roughness map reflects by it, tagged or not; not in
+	 * daylight outdoors, where it reflects only the fog (water and tagged
+	 * surfaces still do). */
+	if (GR_RtReflectionsEnabled() && !g_PsyX_RtDaylight)
 	{
 		for (int i = 1; i <= g_splitIndex; i++)
 		{
@@ -4527,12 +4529,16 @@ void DrawAllSplits()
 		const bool rtAo         = GR_RtAoActive() != 0;
 		const bool rtGi         = GR_RtGiActive() != 0;
 
+		GR_RtDropInactive(rtShadows, GR_RtReflectionsActive(), rtAo, rtGi);
 		if (shadows || rtReflections || rtAo || rtGi)
 			GR_GpuBucket(0);
 		/* The ray tracer runs for its shadows, for reflections on a frame
 		 * that has a reflective surface in it, or both in one pass. */
 		if (rtShadows || rtReflections || rtAo || rtGi)
+		{
 			DrawRt(rtShadows, rtReflections, rtAo, rtGi);
+			g_PsyX_RtTraced = 1;
+		}
 		/* The sprites the game gave belong to the world batch it drew them
 		 * in, traced or not. */
 		if (g_splitIndex > 8)
