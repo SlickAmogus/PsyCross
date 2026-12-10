@@ -1937,18 +1937,15 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
     {
         double cdL = m_highRateCdL;
         double cdR = m_highRateCdR;
-        if (m_renderer == RendererMode::Reference)
+        if (!m_cdQueueDouble.empty())
         {
-            if (!m_cdQueueDouble.empty())
-            {
-                const CdFrameDouble cd = m_cdQueueDouble.pop_front_val();
-                cdL = cd.l;
-                cdR = cd.r;
-            }
-            else
-            {
-                cdL = cdR = 0.0;
-            }
+            const CdFrameDouble cd = m_cdQueueDouble.pop_front_val();
+            cdL = cd.l;
+            cdR = cd.r;
+        }
+        else if (m_renderer == RendererMode::Reference)
+        {
+            cdL = cdR = 0.0;
         }
         cdL *= m_xaMasterGain * static_cast<double>(m_cdVolL) / 32768.0;
         cdR *= m_xaMasterGain * static_cast<double>(m_cdVolR) / 32768.0;
@@ -2137,18 +2134,15 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
             {
                 double cdL = m_highRateCdL;
                 double cdR = m_highRateCdR;
-                if (m_renderer == RendererMode::Reference)
+                if (!m_cdQueueDouble.empty())
                 {
-                    if (!m_cdQueueDouble.empty())
-                    {
-                        const CdFrameDouble cd = m_cdQueueDouble.pop_front_val();
-                        cdL = cd.l;
-                        cdR = cd.r;
-                    }
-                    else
-                    {
-                        cdL = cdR = 0.0;
-                    }
+                    const CdFrameDouble cd = m_cdQueueDouble.pop_front_val();
+                    cdL = cd.l;
+                    cdR = cd.r;
+                }
+                else if (m_renderer == RendererMode::Reference)
+                {
+                    cdL = cdR = 0.0;
                 }
                 cdL *= cdScaleL;
                 cdR *= cdScaleR;
