@@ -2325,7 +2325,7 @@ GTEShader g_gte_shader_mix;
 /* PsyX_volfog.cpp */
 int  GR_VolFogActive(void);
 int  GR_VolFogTakeover(void);
-#if defined(RENDERER_OGL)
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 void GR_VolFogLocations(GLuint program, GLint* loc);
 void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
 #endif
@@ -4499,7 +4499,7 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 			glUseProgram(prevProg);
 		}
 	}
-#if defined(RENDERER_OGL)
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 	GR_VolFogLocations(sh->shader, sh->volLoc);
 #else
 	for (int v = 0; v < (int)(sizeof(sh->volLoc) / sizeof(sh->volLoc[0])); v++)
@@ -5192,7 +5192,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 
 	if (u_fogStrengthLoc != -1)
 		UC_1f(u_fogStrengthLoc, GR_VolFogTakeover() ? 0.0f : g_PsyX_FogStrength);
-#if defined(RENDERER_OGL)
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 	GR_VolFogUniforms(shader->volLoc, &shader->volFrame);
 #endif
 

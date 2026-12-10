@@ -30,7 +30,9 @@ int   g_PsyX_VolFogTakeover = 0;
  * the fog pass reads, and that must not flip at every door. */
 int   g_PsyX_VolFogSetting = 0;
 
-#if defined(RENDERER_OGL)
+/* OpenGL ES 3.0 (WebGL 2, phones) has everything the fog uses; the half-float
+ * render target is checked at run time (GR_VolFogEsCapable). */
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 
 extern float g_PsyX_FogColor[3];
 extern int   g_PsyX_RtLampOn;
@@ -816,7 +818,7 @@ int GR_VolFogPostParams(PsyXVolFogPost* p)
 	return 1;
 }
 
-#else /* !RENDERER_OGL */
+#else /* no OpenGL 3 / ES 3 */
 
 int PsyX_VolFog_Supported(void) { return 0; }
 extern "C" void PsyX_VolFog_WarmUp(void) {}
