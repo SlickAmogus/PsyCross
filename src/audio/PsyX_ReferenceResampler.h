@@ -205,7 +205,10 @@ public:
     // Absolute index range currently retained in the history buffer
     // (diagnostics/tests only).
     int64_t GetHistoryStartIndex() const { return m_historyStart; }
-    int64_t GetHistoryEndIndex() const { return m_historyStart + static_cast<int64_t>(m_history.size()); }
+    int64_t GetHistoryEndIndex() const
+    {
+        return m_historyStart + static_cast<int64_t>(m_history.size() - m_historyHead);
+    }
 
     // Forces every bandlimit bucket's coefficient bank to be built right
     // now (rather than lazily, on first use). Coefficient generation is
@@ -221,6 +224,7 @@ public:
     // tests/diagnostics.
     static int    BucketForStep(uint64_t step);
     static double DesignCutoffForBucket(int bucket);
+    int GetCachedBucket() const { return m_cachedBucket; }
 
 private:
     struct Bank
@@ -236,7 +240,8 @@ private:
     void    TrimHistory();
 
     std::vector<int16_t> m_history;
-    int64_t               m_historyStart; // absolute sample index of m_history[0]
+    size_t                m_historyHead;  // offset of first live sample in m_history
+    int64_t               m_historyStart; // absolute sample index of m_history[m_historyHead]
     uint64_t              m_position;     // Q32.32 absolute read position
     uint64_t              m_cachedStep;
     int                   m_cachedBucket;

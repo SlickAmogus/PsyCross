@@ -218,8 +218,11 @@ void Reverb::Process(uint8_t* ram, uint32_t ramSizeBytes,
         {
             const int16_t* src = &m_downsampleBuffer[ch][(m_resamplePos - 38u) & 0x3Fu];
             int32_t acc = 0;
-            for (int i = 0; i < 20; i++)
-                acc += kFirCoeffs[i] * static_cast<int32_t>(src[2 * i]);
+            /* Symmetric FIR (kFirCoeffs[i] == kFirCoeffs[19 - i]): folding
+             * mirrored taps halves the multiplies with bit-identical math. */
+            for (int i = 0; i < 10; i++)
+                acc += kFirCoeffs[i] *
+                    (static_cast<int32_t>(src[2 * i]) + static_cast<int32_t>(src[2 * (19 - i)]));
             acc += kFirCenterTap * static_cast<int32_t>(src[19]);
             downsampled[ch] = Clamp16(acc >> 15);
         }
@@ -324,8 +327,9 @@ void Reverb::Process(uint8_t* ram, uint32_t ramSizeBytes,
         {
             const int16_t* src = &m_upsampleBuffer[ch][((m_resamplePos >> 1) - 19u) & 0x1Fu];
             int32_t acc = 0;
-            for (int i = 0; i < 20; i++)
-                acc += kFirCoeffs[i] * static_cast<int32_t>(src[i]);
+            for (int i = 0; i < 10; i++)
+                acc += kFirCoeffs[i] *
+                    (static_cast<int32_t>(src[i]) + static_cast<int32_t>(src[19 - i]));
             out[ch] = Clamp16(acc >> 14);
         }
     }

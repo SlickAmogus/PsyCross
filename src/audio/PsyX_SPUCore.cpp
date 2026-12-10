@@ -1540,39 +1540,26 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
         {
             SPUVoiceState& v = m_voices[vi];
 
-            // Hardware always keeps decoding/advancing every voice
-            // regardless of key state (ENDX/IRQ can still fire on a keyed-
-            // off voice) - see psx-spx: "even if the ADSR pattern has
-            // finished the Release period". We mirror that: the pitch
-            // counter and ADPCM decoder always run - even for Noise-mode
-            // voices, whose ADPCM/loop/ENDX bookkeeping is identical to a
-            // normal voice - only the ADSR envelope generator is gated by
-            // envPhase, which naturally zeroes the voice's audible
-            // contribution once Off/level==0.
-            int32_t interpolated = StepVoiceOneSample(v, vi, prevVoiceOutX);
+            // Hardware always keeps decoding/advancing every voice regardless
+            // of key state (ENDX can still fire on a keyed-off voice). When
+            // step == 0 (pitch 0 and no PMON), pitchCounter never advances so
+            // we skip the advance loop; when envLevel == 0 after StepAdsr, the
+            // voice's audible contribution is guaranteed 0 so we skip the
+            // 4-point Gaussian multiply and L/R volume multiplies.
+            const uint32_t step = ResolveVoiceStep(v, vi, prevVoiceOutX);
+            if (step != 0u)
+            {
+                v.pitchCounter += step;
+                while (v.pitchCounter >= kPitchUnity)
+                {
+                    ShiftInNextRawSample(v, vi);
+                    v.pitchCounter -= kPitchUnity;
+                }
+            }
             StepAdsr(v);
 
-            // Noise mode (NON): substitute the shared noise generator's
-            // current level for this tick's ADPCM/Gaussian sample. The
-            // ADPCM decode above still ran unconditionally (see comment).
-            int32_t rawSample = v.noiseMode ? static_cast<int16_t>(m_noiseLevel) : interpolated;
-
-            int32_t envScaled = (rawSample * v.envLevel) >> 15;
-
-            // VxOUTX: saturated post-ADSR, pre-L/R-volume sample, consumed
-            // by the NEXT voice's PMON pitch-modulation factor (see
-            // StepVoiceOneSample()) and exposed via GetVoiceLastOutputX().
-            int32_t outX = SaturateS16(envScaled);
-            v.lastOutX = outX;
-            prevVoiceOutX = outX;
-
             // Left/Right volume: Direct mode is a live mirror of the fixed
-            // register (matches hardware always reading the current
-            // register value); Sweep mode evolves the envelope by one tick
-            // via StepVolumeSweep() (see SPUVoiceState::curVolL/R doc).
-            // Fixed (direct) volume register stores volume/2 in
-            // -0x4000..0x3FFF, actual multiplier is regVal*2 in
-            // -0x8000..0x7FFE (see psx-spx "Voice Volume Left/Right").
+            // register; Sweep mode evolves the envelope by one tick.
             if (v.attr.volmode.left == SPU_VOICE_DIRECT16)
                 v.curVolL = static_cast<int32_t>(v.attr.volume.left) * 2;
             else
@@ -1587,6 +1574,27 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
             v.attr.volumex.right = SaturateS16(v.curVolR);
             v.attr.envx = static_cast<int16_t>(v.envLevel);
 
+            if (v.envLevel == 0)
+            {
+                v.lastOutX = 0;
+                prevVoiceOutX = 0;
+                if (split && split->voiceMono[vi])
+                    split->voiceMono[vi][f] = 0;
+                continue;
+            }
+
+            const int32_t rawSample = v.noiseMode
+                ? static_cast<int16_t>(m_noiseLevel)
+                : GaussInterpolate(v.interpTaps, static_cast<int>((v.pitchCounter >> 4) & 0xFF));
+
+            const int32_t envScaled = (rawSample * v.envLevel) >> 15;
+
+            // VxOUTX: saturated post-ADSR, pre-L/R-volume sample, consumed
+            // by the NEXT voice's PMON pitch-modulation factor.
+            const int32_t outX = SaturateS16(envScaled);
+            v.lastOutX = outX;
+            prevVoiceOutX = outX;
+
             /* Pre-pan mono tap for the spatialiser: the exact sample the mix
              * below is about to pan, so the two can never disagree. Honour
              * m_muted here as well so SpuSetMute(SPU_ON) silences dry voices
@@ -1595,8 +1603,8 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
                 split->voiceMono[vi][f] = m_muted ? static_cast<int16_t>(0)
                                                   : static_cast<int16_t>(outX);
 
-            int32_t voiceL = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolL) >> 15);
-            int32_t voiceR = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolR) >> 15);
+            const int32_t voiceL = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolL) >> 15);
+            const int32_t voiceR = static_cast<int32_t>((static_cast<int64_t>(envScaled) * v.curVolR) >> 15);
             if (v.masterExempt)
             {
                 exemptL += voiceL;
@@ -1792,9 +1800,17 @@ void SPUCore::BeginHighRateLogicalFrame()
         if (m_renderer == RendererMode::Reference)
         {
             boundaryRaw = StepVoiceOneSample(v, vi, prevVoiceOutX);
+            if (m_referenceVoices)
+            {
+                const uint64_t refStep = ReferenceResampler::PitchToStep(step);
+                m_referenceVoices[vi].lastBandlimitBucket =
+                    ReferenceResampler::BucketForStep(refStep);
+            }
         }
-        else
+        else if (vi + 1 < kNumVoices && m_voices[vi + 1].pitchModEnable)
         {
+            /* Only preview the logical-frame boundary sample when the next
+             * voice actually has PMON enabled and needs prevVoiceOutX. */
             SPUVoiceState preview = v;
             boundaryRaw = StepVoiceOneSample(preview, vi, prevVoiceOutX);
         }
@@ -1855,7 +1871,6 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
             ReferenceVoiceState& reference = m_referenceVoices[vi];
             const uint64_t step = ReferenceResampler::PitchToStep(
                 static_cast<uint32_t>(m_highRateVoiceSteps[vi]));
-            reference.lastBandlimitBucket = ReferenceResampler::BucketForStep(step);
             if (v.envLevel != 0)
             {
                 raw = reference.resampler.ProcessDouble(step);
@@ -1865,6 +1880,7 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
             else
             {
                 reference.resampler.Advance(step);
+                continue;
             }
         }
         else
@@ -1872,12 +1888,18 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
             const uint32_t step = static_cast<uint32_t>(m_highRateVoiceSteps[vi]);
             const uint32_t previous = (step * m_nativePhase) / oversample;
             const uint32_t current = (step * (m_nativePhase + 1u)) / oversample;
-            v.pitchCounter += current - previous;
-            while (v.pitchCounter >= kPitchUnity)
+            const uint32_t delta = current - previous;
+            if (delta != 0u)
             {
-                ShiftInNextRawSample(v, vi);
-                v.pitchCounter -= kPitchUnity;
+                v.pitchCounter += delta;
+                while (v.pitchCounter >= kPitchUnity)
+                {
+                    ShiftInNextRawSample(v, vi);
+                    v.pitchCounter -= kPitchUnity;
+                }
             }
+            if (v.envLevel == 0)
+                continue;
             raw = GaussInterpolateDouble(v.interpTaps, v.pitchCounter);
         }
 
@@ -1973,12 +1995,193 @@ void SPUCore::RenderFramesDouble(double* outInterleavedLR, int frameCount)
     }
 
     const uint32_t oversample = m_renderer == RendererMode::Reference ? 8u : 4u;
-    for (int f = 0; f < frameCount; ++f)
+    int f = 0;
+
+    /* Fast path: when aligned to a logical 44.1 kHz frame boundary and at least
+     * one full oversample block remains, render all `oversample` subframes of
+     * each voice consecutively so its resampler/taps/bank stay hot in L1 cache
+     * and per-logical-frame gains are computed once instead of 4x/8x. */
+    while (f < frameCount)
     {
-        if (m_nativePhase == 0)
-            BeginHighRateLogicalFrame();
-        RenderHighRateSubframe(&outInterleavedLR[f * 2], &outInterleavedLR[f * 2 + 1]);
-        m_nativePhase = (m_nativePhase + 1u) % oversample;
+        if (m_nativePhase != 0 || frameCount - f < static_cast<int>(oversample))
+        {
+            if (m_nativePhase == 0)
+                BeginHighRateLogicalFrame();
+            RenderHighRateSubframe(&outInterleavedLR[f * 2], &outInterleavedLR[f * 2 + 1]);
+            m_nativePhase = (m_nativePhase + 1u) % oversample;
+            ++f;
+            continue;
+        }
+
+        BeginHighRateLogicalFrame();
+
+        double mixL[8]{};
+        double mixR[8]{};
+        double exemptL[8]{};
+        double exemptR[8]{};
+        double reverbInL[8]{};
+        double reverbInR[8]{};
+        double voiceRaw[8];
+
+        for (int vi = 0; vi < kNumVoices; ++vi)
+        {
+            SPUVoiceState& v = m_voices[vi];
+            const uint32_t step32 = static_cast<uint32_t>(m_highRateVoiceSteps[vi]);
+
+            if (m_renderer == RendererMode::Reference)
+            {
+                ReferenceVoiceState& reference = m_referenceVoices[vi];
+                const uint64_t step = ReferenceResampler::PitchToStep(step32);
+                if (v.envLevel == 0)
+                {
+                    reference.resampler.Advance(step * oversample);
+                    continue;
+                }
+                if (v.noiseMode)
+                {
+                    reference.resampler.ProcessBlockDouble(step, oversample, voiceRaw);
+                    reference.processCount += oversample;
+                    m_referenceSincProcessCount += oversample;
+                    const double noiseSample = static_cast<double>(static_cast<int16_t>(m_noiseLevel));
+                    for (uint32_t s = 0; s < oversample; ++s)
+                        voiceRaw[s] = noiseSample;
+                }
+                else
+                {
+                    reference.resampler.ProcessBlockDouble(step, oversample, voiceRaw);
+                    reference.processCount += oversample;
+                    m_referenceSincProcessCount += oversample;
+                }
+            }
+            else
+            {
+                if (v.envLevel == 0)
+                {
+                    if (step32 != 0u)
+                    {
+                        v.pitchCounter += step32;
+                        while (v.pitchCounter >= kPitchUnity)
+                        {
+                            ShiftInNextRawSample(v, vi);
+                            v.pitchCounter -= kPitchUnity;
+                        }
+                    }
+                    continue;
+                }
+                const double noiseSample = static_cast<double>(static_cast<int16_t>(m_noiseLevel));
+                uint32_t prevSplit = 0;
+                for (uint32_t s = 0; s < oversample; ++s)
+                {
+                    const uint32_t curSplit = (step32 * (s + 1u)) / oversample;
+                    const uint32_t delta = curSplit - prevSplit;
+                    prevSplit = curSplit;
+                    if (delta != 0u)
+                    {
+                        v.pitchCounter += delta;
+                        while (v.pitchCounter >= kPitchUnity)
+                        {
+                            ShiftInNextRawSample(v, vi);
+                            v.pitchCounter -= kPitchUnity;
+                        }
+                    }
+                    voiceRaw[s] = v.noiseMode
+                        ? noiseSample
+                        : GaussInterpolateDouble(v.interpTaps, v.pitchCounter);
+                }
+            }
+
+            if (m_muted)
+                continue;
+
+            const double envGain = static_cast<double>(v.envLevel) * (1.0 / 32768.0);
+            const double gainL = envGain * (static_cast<double>(v.curVolL) * (1.0 / 32768.0));
+            const double gainR = envGain * (static_cast<double>(v.curVolR) * (1.0 / 32768.0));
+            double* dstL = v.masterExempt ? exemptL : mixL;
+            double* dstR = v.masterExempt ? exemptR : mixR;
+
+            if (v.reverbSend)
+            {
+                for (uint32_t s = 0; s < oversample; ++s)
+                {
+                    const double vL = voiceRaw[s] * gainL;
+                    const double vR = voiceRaw[s] * gainR;
+                    dstL[s] += vL;
+                    dstR[s] += vR;
+                    reverbInL[s] += vL;
+                    reverbInR[s] += vR;
+                }
+            }
+            else
+            {
+                for (uint32_t s = 0; s < oversample; ++s)
+                {
+                    dstL[s] += voiceRaw[s] * gainL;
+                    dstR[s] += voiceRaw[s] * gainR;
+                }
+            }
+        }
+
+        const double masterGainL = static_cast<double>(m_curMasterVolL) * (1.0 / 32768.0);
+        const double masterGainR = static_cast<double>(m_curMasterVolR) * (1.0 / 32768.0);
+        const double cdScaleL = m_xaMasterGain * static_cast<double>(m_cdVolL) * (1.0 / 32768.0);
+        const double cdScaleR = m_xaMasterGain * static_cast<double>(m_cdVolR) * (1.0 / 32768.0);
+
+        for (uint32_t s = 0; s < oversample; ++s)
+        {
+            double mL = mixL[s];
+            double mR = mixR[s];
+            double rL = reverbInL[s];
+            double rR = reverbInR[s];
+
+            if (m_cdEnable)
+            {
+                double cdL = m_highRateCdL;
+                double cdR = m_highRateCdR;
+                if (m_renderer == RendererMode::Reference)
+                {
+                    if (!m_cdQueueDouble.empty())
+                    {
+                        const CdFrameDouble cd = m_cdQueueDouble.pop_front_val();
+                        cdL = cd.l;
+                        cdR = cd.r;
+                    }
+                    else
+                    {
+                        cdL = cdR = 0.0;
+                    }
+                }
+                cdL *= cdScaleL;
+                cdR *= cdScaleR;
+                mL += cdL;
+                mR += cdR;
+                if (m_cdReverb)
+                {
+                    rL += cdL;
+                    rR += cdR;
+                }
+            }
+
+            double wetL = 0.0;
+            double wetR = 0.0;
+            if (m_renderer == RendererMode::Reference && m_referenceReverb)
+                m_referenceReverb->Process(rL, rR, &wetL, &wetR);
+            else if (m_idealReverb)
+                m_idealReverb->Process(rL, rR, &wetL, &wetR);
+            mL += wetL;
+            mR += wetR;
+
+            if (m_clipMode == ClipMode::Psx)
+            {
+                mL = ApplyClip(mL, m_clipMode);
+                mR = ApplyClip(mR, m_clipMode);
+            }
+            mL = mL * masterGainL + exemptL[s];
+            mR = mR * masterGainR + exemptR[s];
+            outInterleavedLR[(f + static_cast<int>(s)) * 2 + 0] = ApplyClip(mL, m_clipMode);
+            outInterleavedLR[(f + static_cast<int>(s)) * 2 + 1] = ApplyClip(mR, m_clipMode);
+        }
+
+        f += static_cast<int>(oversample);
     }
 }
 

@@ -81,7 +81,8 @@ namespace
 }
 
 ReferenceResampler::ReferenceResampler()
-    : m_historyStart(0)
+    : m_historyHead(0)
+    , m_historyStart(0)
     , m_position(0)
     , m_cachedStep(~uint64_t(0))
     , m_cachedBucket(0)
@@ -92,6 +93,7 @@ ReferenceResampler::ReferenceResampler()
 void ReferenceResampler::Reset()
 {
     m_history.clear();
+    m_historyHead  = 0;
     m_historyStart = 0;
     m_position     = 0;
     m_cachedStep   = ~uint64_t(0);
@@ -116,13 +118,21 @@ void ReferenceResampler::TrimHistory()
     const int64_t keepFrom = posInt - kHalfTaps - 4;
     if (keepFrom > m_historyStart)
     {
+        const int64_t liveSize = static_cast<int64_t>(m_history.size() - m_historyHead);
         int64_t drop = keepFrom - m_historyStart;
-        if (drop > static_cast<int64_t>(m_history.size()))
-            drop = static_cast<int64_t>(m_history.size());
-        if (drop >= 1024)
+        if (drop > liveSize)
+            drop = liveSize;
+        if (drop > 0)
         {
-            m_history.erase(m_history.begin(), m_history.begin() + static_cast<size_t>(drop));
+            m_historyHead += static_cast<size_t>(drop);
             m_historyStart += drop;
+            if (m_historyHead >= 2048u)
+            {
+                m_history.erase(
+                    m_history.begin(),
+                    m_history.begin() + static_cast<ptrdiff_t>(m_historyHead));
+                m_historyHead = 0;
+            }
         }
     }
 }
@@ -136,9 +146,10 @@ int16_t ReferenceResampler::SampleAt(int64_t absoluteIndex) const
     if (absoluteIndex < m_historyStart)
         return 0;
     const int64_t rel = absoluteIndex - m_historyStart;
-    if (rel >= static_cast<int64_t>(m_history.size()))
+    const int64_t liveSize = static_cast<int64_t>(m_history.size() - m_historyHead);
+    if (rel >= liveSize)
         return 0;
-    return m_history[static_cast<size_t>(rel)];
+    return m_history[m_historyHead + static_cast<size_t>(rel)];
 }
 
 int ReferenceResampler::BucketForStep(uint64_t step)
@@ -182,8 +193,17 @@ double ReferenceResampler::DesignCutoffForBucket(int bucket)
 
 void ReferenceResampler::BuildBank(Bank& bank, double normalizedCutoff)
 {
-    const double beta = KaiserBeta(kStopbandAttenDb);
-    const double nc   = normalizedCutoff;
+    /* The Kaiser window depends only on (tap, kTaps, beta) -- never on phase or
+     * cutoff. Precomputing it once across all 129 banks eliminates ~8.45M
+     * redundant BesselI0 + sqrt evaluations during WarmUpAllBanks(). */
+    static const std::array<double, kTaps> kWindow = [] {
+        std::array<double, kTaps> w{};
+        const double beta = KaiserBeta(kStopbandAttenDb);
+        for (int i = 0; i < kTaps; ++i)
+            w[static_cast<size_t>(i)] = KaiserWindow(i, kTaps, beta);
+        return w;
+    }();
+    const double nc = normalizedCutoff;
 
     for (int p = 0; p < kPhases; ++p)
     {
@@ -192,7 +212,8 @@ void ReferenceResampler::BuildBank(Bank& bank, double normalizedCutoff)
         for (int i = 0; i < kTaps; ++i)
         {
             const int    off    = i - (kHalfTaps - 1); // -31 .. +32 for kTaps==64
-            const double sample = nc * Sinc(nc * (static_cast<double>(off) - frac)) * KaiserWindow(i, kTaps, beta);
+            const double sample =
+                nc * Sinc(nc * (static_cast<double>(off) - frac)) * kWindow[static_cast<size_t>(i)];
             bank.coeffs[p][i]   = sample;
             sum += sample;
         }
@@ -244,18 +265,29 @@ double ReferenceResampler::RenderSample(uint64_t position, const Bank& bank) con
     const uint64_t fracBits = position & fracMask;
     const int      phase    = static_cast<int>(fracBits >> (kPosFracBits - kPhaseBits)) & (kPhases - 1);
     const int64_t first = n - (kHalfTaps - 1) - m_historyStart;
+    const int64_t liveSize = static_cast<int64_t>(m_history.size() - m_historyHead);
     const double* coefficients = bank.coeffs[phase];
 
-    double acc = 0.0;
-    if (first >= 0 &&
-        first + kTaps <= static_cast<int64_t>(m_history.size()))
+    if (first >= 0 && first + kTaps <= liveSize)
     {
-        const int16_t* samples = m_history.data() + first;
-        for (int i = 0; i < kTaps; ++i)
-            acc += coefficients[i] * static_cast<double>(samples[i]);
-        return acc;
+        const int16_t* samples = m_history.data() + m_historyHead + first;
+        /* Four independent accumulators break the serial FP-add dependency
+         * chain and let the compiler auto-vectorize the 64-tap dot product. */
+        double acc0 = 0.0;
+        double acc1 = 0.0;
+        double acc2 = 0.0;
+        double acc3 = 0.0;
+        for (int i = 0; i < kTaps; i += 4)
+        {
+            acc0 += coefficients[i + 0] * static_cast<double>(samples[i + 0]);
+            acc1 += coefficients[i + 1] * static_cast<double>(samples[i + 1]);
+            acc2 += coefficients[i + 2] * static_cast<double>(samples[i + 2]);
+            acc3 += coefficients[i + 3] * static_cast<double>(samples[i + 3]);
+        }
+        return (acc0 + acc1) + (acc2 + acc3);
     }
 
+    double acc = 0.0;
     for (int i = 0; i < kTaps; ++i)
     {
         const int     off    = i - (kHalfTaps - 1);
@@ -277,14 +309,16 @@ double ReferenceResampler::ProcessDouble(uint64_t step)
     const double sample = RenderSample(m_position, *m_cachedBank);
 
     m_position += step;
-    TrimHistory();
+    if (static_cast<int64_t>(m_position >> kPosFracBits) - m_historyStart >= 2048 + kHalfTaps)
+        TrimHistory();
     return sample;
 }
 
 void ReferenceResampler::Advance(uint64_t step)
 {
     m_position += step;
-    TrimHistory();
+    if (static_cast<int64_t>(m_position >> kPosFracBits) - m_historyStart >= 2048 + kHalfTaps)
+        TrimHistory();
 }
 
 int64_t ReferenceResampler::ProcessInt64(uint64_t step)
@@ -310,8 +344,24 @@ void ReferenceResampler::ProcessBlockInt64(const uint64_t* steps, size_t count, 
 
 void ReferenceResampler::ProcessBlockDouble(uint64_t constantStep, size_t count, double* outSamples)
 {
+    if (count == 0)
+        return;
+    if (constantStep != m_cachedStep)
+    {
+        m_cachedStep = constantStep;
+        m_cachedBucket = BucketForStep(constantStep);
+        m_cachedBank = &GetBank(m_cachedBucket);
+    }
+    const Bank& bank = *m_cachedBank;
+    uint64_t pos = m_position;
     for (size_t i = 0; i < count; ++i)
-        outSamples[i] = ProcessDouble(constantStep);
+    {
+        outSamples[i] = RenderSample(pos, bank);
+        pos += constantStep;
+    }
+    m_position = pos;
+    if (static_cast<int64_t>(m_position >> kPosFracBits) - m_historyStart >= 2048 + kHalfTaps)
+        TrimHistory();
 }
 
 void ReferenceResampler::ProcessBlockInt64(uint64_t constantStep, size_t count, int64_t* outSamples)

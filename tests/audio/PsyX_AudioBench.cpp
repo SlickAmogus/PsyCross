@@ -99,11 +99,38 @@ int main()
                     ElapsedMs(t0), static_cast<long long>(sink));
     }
 
-    /* 2. Exact 24-voice (16 idle + 8 active): typical gameplay */
+    /* 2. Exact 24-voice (8 active / 16 genuinely idle): typical gameplay */
     {
         auto spu = std::make_unique<SPUCore>();
         Setup24Voices(*spu);
-        spu->SetKey(KeyCmd_OffEnvOn, 0x00FFFF00u); /* silence 16 voices */
+        spu->Reset();
+        WriteLoopingAdpcm(spu->RamData(), 0x1000, 16);
+        spu->SetMasterVolume(0x3FFF, 0x3FFF);
+        SpuReverbAttr rev{};
+        rev.mask = SPU_REV_MODE | SPU_REV_DEPTHL | SPU_REV_DEPTHR;
+        rev.mode = 1;
+        rev.depth.left = 0x4000;
+        rev.depth.right = 0x4000;
+        spu->SetReverbModeParam(rev);
+        spu->SetReverbMasterEnable(true);
+        for (int v = 0; v < 8; ++v)
+        {
+            SpuVoiceAttr a{};
+            a.voice = SPU_VOICECH(v);
+            a.mask = 0xFFFFFFFFu;
+            a.addr = 0x1000;
+            a.loop_addr = 0x1000;
+            a.pitch = static_cast<unsigned short>(0x0C00 + v * 0x0080);
+            a.volume.left = 0x1800;
+            a.volume.right = 0x1800;
+            a.volmode.left = SPU_VOICE_DIRECT16;
+            a.volmode.right = SPU_VOICE_DIRECT16;
+            a.sl = 12;
+            a.sr = 0x7F;
+            spu->SetVoiceAttrIndexed(v, a);
+        }
+        spu->SetVoiceReverbSend(0x000000FFu, true);
+        spu->SetKey(KeyCmd_On, 0x000000FFu);
         std::vector<int16_t> out(1024 * 2);
         int64_t sink = 0;
         auto t0 = Clock::now();
