@@ -21,8 +21,10 @@ lower listed rate.
 `PsyX_SPUAL_ConfigureSpatial` enables an optional OpenAL spatial sink (stereo,
 quad, 5.1, 7.1, or HRTF) across all three software renderers (Authentic 44.1 kHz,
 High Precision 176.4 kHz decimated 4:1, and Modern 352.8 kHz decimated 8:1),
-with per-block linear pan/gain ramping, optional 80 Hz LFE bass management on
-5.1/7.1, and constant-power front/side reverb envelopment (`PsyX_SPUAL_ConfigureSpatialTuning`).
+with a 3D vertical HRTF dome (8 equator + 4 upper + 4 lower buses fed by
+`PsyX_SPUAL_SetNextKeyOnBearing` / `PsyX_SPUAL_SetVoiceBearing`), per-block
+linear pan/gain ramping, optional 80 Hz LFE bass management on 5.1/7.1, and
+constant-power front/side reverb envelopment (`PsyX_SPUAL_ConfigureSpatialTuning`).
 
 High Precision and Modern DSP state (reverb banks, 64-tap windowed-sinc
 resamplers, and Reference XA) are allocated lazily on first use of those modes,

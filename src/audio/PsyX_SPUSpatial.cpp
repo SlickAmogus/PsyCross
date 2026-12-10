@@ -37,7 +37,7 @@
 /* PsyX_SPUSoftware.cpp: the emitter bearing the game stashed for a voice.
  * extern "C" to match its definition inside that file export block -- the
  * mangled name would not link. */
-extern "C" int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12);
+extern "C" int PsyX_SPUSoftware_VoiceBearing(int voiceIdx, int* azQ12, int* elQ12);
 
 namespace
 {
@@ -50,13 +50,19 @@ const int kBlockFrames = 512;
 const int kQueueDepth  = 4;
 const int kRate        = 44100;
 
-/* Dry buses on a full 360-degree ring (8 evenly spaced directions). Voices
- * without an explicit emitter azimuth fall back to their PSX L/R volume
- * balance (which stays within [-90, +90] on the front arc), while voices that
- * carry a true 3D emitter bearing from the game (PsyX_SPUSoftware_VoiceAzimuth)
- * now localize all the way around -- including behind the listener on HRTF. */
-const float kDryAzimuthsDeg[] = { -135.0f, -90.0f, -45.0f, 0.0f, 45.0f, 90.0f, 135.0f, 180.0f };
-const int   kDryBuses = (int)(sizeof(kDryAzimuthsDeg) / sizeof(kDryAzimuthsDeg[0]));
+/* Dry buses on a 3-tier 3D sphere for HRTF / positioned output:
+ *   0..7   : 8-point 360-degree equator ring (el = 0 deg)
+ *   8..11  : 4-point upper dome ring (el = +50 deg)
+ *   12..15 : 4-point lower dome ring (el = -50 deg)
+ * Voices without an explicit 3D bearing fall back to their PSX L/R volume
+ * balance on the equator, while voices carrying true 3D camera-relative
+ * (azimuth, elevation) localize all the way around AND above/below on HRTF. */
+const float kEqAzimuthsDeg[]   = { -135.0f, -90.0f, -45.0f, 0.0f, 45.0f, 90.0f, 135.0f, 180.0f };
+const float kTierAzimuthsDeg[] = { -135.0f, -45.0f, 45.0f, 135.0f };
+const int   kEqBuses           = (int)(sizeof(kEqAzimuthsDeg) / sizeof(kEqAzimuthsDeg[0]));
+const int   kTierBuses         = (int)(sizeof(kTierAzimuthsDeg) / sizeof(kTierAzimuthsDeg[0]));
+const float kTierElevDeg       = 50.0f;
+const int   kDryBuses          = kEqBuses + 2 * kTierBuses;
 
 /* The reverb return goes BEHIND the listener. It is the one genuinely ambient
  * part of the mix, and it is what makes a surround layout worth having here. */
@@ -221,11 +227,13 @@ void ResetMixHistory()
     g_lfeFilter.Init();
 }
 
-void PlaceSource(ALuint src, float azimuthDeg)
+void PlaceSource(ALuint src, float azimuthDeg, float elevationDeg)
 {
-    const float az = azimuthDeg * 3.14159265358979f / 180.0f;
+    const float az = azimuthDeg * (3.14159265358979f / 180.0f);
+    const float el = elevationDeg * (3.14159265358979f / 180.0f);
+    const float cEl = cosf(el);
     alSourcei(src, AL_SOURCE_RELATIVE, AL_TRUE);
-    alSource3f(src, AL_POSITION, sinf(az), 0.0f, -cosf(az));
+    alSource3f(src, AL_POSITION, sinf(az) * cEl, sinf(el), -cosf(az) * cEl);
     alSourcef(src, AL_ROLLOFF_FACTOR, 0.0f); /* placement only, no distance law */
     alSourcef(src, AL_GAIN, 1.0f);
 }
@@ -255,34 +263,32 @@ void VoiceAzimuthGain(int32_t volL, int32_t volR, float* azDeg, float* gain)
         *gain = 1.0f;
 }
 
-/* Compute constant-power weights on the 8-bus 360-degree dry ring, wrapping
- * cleanly across the rear (-180 / +180 boundary). */
-void ComputeDryBusGains(float azDeg, float gain, float outGains[kDryBuses])
+void DistributeRing(float azDeg, float ringGain, const float* ringAz, int ringCount,
+                    int baseIdx, float* outGains)
 {
-    memset(outGains, 0, sizeof(float) * (size_t)kDryBuses);
-    if (gain <= 0.0f)
+    if (ringGain <= 0.0f || ringCount <= 0)
         return;
 
     while (azDeg < -180.0f) azDeg += 360.0f;
     while (azDeg >  180.0f) azDeg -= 360.0f;
 
-    int   lo = kDryBuses - 1;
+    int   lo = ringCount - 1;
     int   hi = 0;
-    float loAz = kDryAzimuthsDeg[lo] - 360.0f;
-    float hiAz = kDryAzimuthsDeg[hi];
-    for (int i = 0; i < kDryBuses - 1; ++i)
+    float loAz = ringAz[lo] - 360.0f;
+    float hiAz = ringAz[hi];
+    for (int i = 0; i < ringCount - 1; ++i)
     {
-        if (azDeg >= kDryAzimuthsDeg[i] && azDeg <= kDryAzimuthsDeg[i + 1])
+        if (azDeg >= ringAz[i] && azDeg <= ringAz[i + 1])
         {
             lo = i; hi = i + 1;
-            loAz = kDryAzimuthsDeg[lo]; hiAz = kDryAzimuthsDeg[hi];
+            loAz = ringAz[lo]; hiAz = ringAz[hi];
             break;
         }
     }
-    if (azDeg > kDryAzimuthsDeg[kDryBuses - 1])
+    if (azDeg > ringAz[ringCount - 1])
     {
-        lo = kDryBuses - 1; hi = 0;
-        loAz = kDryAzimuthsDeg[lo]; hiAz = kDryAzimuthsDeg[hi] + 360.0f;
+        lo = ringCount - 1; hi = 0;
+        loAz = ringAz[lo]; hiAz = ringAz[hi] + 360.0f;
     }
 
     const float span = hiAz - loAz;
@@ -292,14 +298,57 @@ void ComputeDryBusGains(float azDeg, float gain, float outGains[kDryBuses])
 
     /* Constant-power crossfade: a linear one dips about 3dB as a voice passes
      * between two buses, which is audible on a slow pan. */
-    outGains[lo] = cosf(t * 1.57079632679f) * gain;
-    outGains[hi] = sinf(t * 1.57079632679f) * gain;
+    outGains[baseIdx + lo] = cosf(t * 1.57079632679f) * ringGain;
+    outGains[baseIdx + hi] = sinf(t * 1.57079632679f) * ringGain;
 }
 
-void AccumulateVoiceRamped(int voiceIdx, const float* mono, int frames, float azDeg, float gain)
+/* Compute constant-power weights on the 3-tier 3D dry dome (8 equator +
+ * 4 upper + 4 lower), wrapping cleanly across -180/+180 and smoothly
+ * converging to symmetric 4-bus overhead/underfoot power at +-90 deg. */
+void ComputeDryBusGains(float azDeg, float elDeg, float gain, float outGains[kDryBuses])
+{
+    memset(outGains, 0, sizeof(float) * (size_t)kDryBuses);
+    if (gain <= 0.0f)
+        return;
+
+    if (elDeg < -90.0f) elDeg = -90.0f;
+    if (elDeg >  90.0f) elDeg =  90.0f;
+    const float absEl = fabsf(elDeg);
+
+    if (absEl <= 0.01f)
+    {
+        DistributeRing(azDeg, gain, kEqAzimuthsDeg, kEqBuses, 0, outGains);
+        return;
+    }
+
+    const int tierBase = (elDeg > 0.0f) ? kEqBuses : (kEqBuses + kTierBuses);
+    if (absEl < kTierElevDeg)
+    {
+        const float v = absEl / kTierElevDeg;
+        const float gEq   = cosf(v * 1.57079632679f) * gain;
+        const float gTier = sinf(v * 1.57079632679f) * gain;
+        DistributeRing(azDeg, gEq,   kEqAzimuthsDeg,   kEqBuses,   0,        outGains);
+        DistributeRing(azDeg, gTier, kTierAzimuthsDeg, kTierBuses, tierBase, outGains);
+    }
+    else
+    {
+        const float u = (absEl - kTierElevDeg) / (90.0f - kTierElevDeg);
+        const float gDir  = cosf(u * 1.57079632679f) * gain;
+        const float gOmni = sinf(u * 1.57079632679f) * 0.5f * gain;
+        DistributeRing(azDeg, gDir, kTierAzimuthsDeg, kTierBuses, tierBase, outGains);
+        for (int i = 0; i < kTierBuses; ++i)
+        {
+            const float d = outGains[tierBase + i];
+            outGains[tierBase + i] = sqrtf(d * d + gOmni * gOmni);
+        }
+    }
+}
+
+void AccumulateVoiceRamped(int voiceIdx, const float* mono, int frames,
+                           float azDeg, float elDeg, float gain)
 {
     float target[kDryBuses];
-    ComputeDryBusGains(azDeg, gain, target);
+    ComputeDryBusGains(azDeg, elDeg, gain, target);
     const float invFrames = 1.0f / (float)frames;
     float* prev = g_prevVoiceBusGain[voiceIdx];
 
@@ -503,10 +552,10 @@ void RenderBlock(void)
         for (int v = 0; v < PsyX::kNumVoices; ++v)
         {
             float az, gain;
-            int   azQ12 = 0;
+            int   azQ12 = 0, elQ12 = 0;
 
             VoiceAzimuthGain(split.panL[v], split.panR[v], &az, &gain);
-            if (PsyX_SPUSoftware_VoiceAzimuth(v, &azQ12))
+            if (PsyX_SPUSoftware_VoiceBearing(v, &azQ12, &elQ12))
                 az = (float)azQ12 * (360.0f / 4096.0f);
             if (!(split.masterExempt & (1u << v)))
                 gain *= master;
@@ -583,15 +632,18 @@ void RenderBlock(void)
 
         for (int v = 0; v < PsyX::kNumVoices; ++v)
         {
-            float az, gain;
-            int   azQ12 = 0;
+            float az, gain, el = 0.0f;
+            int   azQ12 = 0, elQ12 = 0;
 
             VoiceAzimuthGain(split.panL[v], split.panR[v], &az, &gain);
-            if (PsyX_SPUSoftware_VoiceAzimuth(v, &azQ12))
+            if (PsyX_SPUSoftware_VoiceBearing(v, &azQ12, &elQ12))
+            {
                 az = (float)azQ12 * (360.0f / 4096.0f);
+                el = (float)elQ12 * (360.0f / 4096.0f);
+            }
             if (!(split.masterExempt & (1u << v)))
                 gain *= master;
-            AccumulateVoiceRamped(v, g_voiceBuf[v].data(), kBlockFrames, az, gain);
+            AccumulateVoiceRamped(v, g_voiceBuf[v].data(), kBlockFrames, az, el, gain);
         }
 
         AccumulateStereoBedRamped(g_wetBuf.data(), kBlockFrames, kDryBuses, kDryBuses + 1,
@@ -850,14 +902,31 @@ bool PsyX_SPUSpatial_Start(PsyX::SPUCore* core, SDL_mutex* coreMutex, int speake
         g_bus[b].scratch.assign(kBlockFrames, 0);
         g_busAccum[b].assign(kBlockFrames, 0.0f);
 
-        float az;
-        if (b < kDryBuses)
-            az = kDryAzimuthsDeg[b];
+        float az = 0.0f;
+        float el = 0.0f;
+        if (b < kEqBuses)
+        {
+            az = kEqAzimuthsDeg[b];
+        }
+        else if (b < kEqBuses + kTierBuses)
+        {
+            az = kTierAzimuthsDeg[b - kEqBuses];
+            el = kTierElevDeg;
+        }
+        else if (b < kDryBuses)
+        {
+            az = kTierAzimuthsDeg[b - kEqBuses - kTierBuses];
+            el = -kTierElevDeg;
+        }
         else if (b < kDryBuses + kWetBuses)
+        {
             az = kWetAzimuthsDeg[b - kDryBuses];
+        }
         else
+        {
             az = kCdAzimuthsDeg[b - kDryBuses - kWetBuses];
-        PlaceSource(g_bus[b].source, az);
+        }
+        PlaceSource(g_bus[b].source, az, el);
     }
 
     g_core = core;
@@ -872,7 +941,7 @@ bool PsyX_SPUSpatial_Start(PsyX::SPUCore* core, SDL_mutex* coreMutex, int speake
     }
 
     g_active.store(1, std::memory_order_release);
-    eprintf("[SPATIAL] software SPU through OpenAL: %d dry buses (360-deg ring), %d reverb (rear), %d CD\n",
+    eprintf("[SPATIAL] software SPU through OpenAL: %d dry buses (3D dome), %d reverb (rear), %d CD\n",
             kDryBuses, kWetBuses, kCdBuses);
     return true;
 }

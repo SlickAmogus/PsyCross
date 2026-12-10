@@ -26,8 +26,10 @@ int prefix##_ApplyOutputMode(int); \
 int prefix##_GetOutputMode(); \
 int prefix##_GetSurroundActive(); \
 void prefix##_SetNextKeyOnAzimuth(int); \
+void prefix##_SetNextKeyOnBearing(int, int); \
 void prefix##_ClearNextKeyOnAzimuth(); \
 void prefix##_SetVoiceAzimuth(int, int); \
+void prefix##_SetVoiceBearing(int, int, int); \
 int prefix##_GetKeyStatus(u_int); \
 void prefix##_GetAllKeysStatus(char*); \
 int prefix##_SetMute(int); \
@@ -204,8 +206,10 @@ int PsyX_SPUAL_ApplyOutputMode(int mode) { DISPATCH_RETURN(ApplyOutputMode, (mod
 int PsyX_SPUAL_GetOutputMode() { DISPATCH_RETURN(GetOutputMode, ()); }
 int PsyX_SPUAL_GetSurroundActive() { DISPATCH_RETURN(GetSurroundActive, ()); }
 void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuth) { DISPATCH_VOID(SetNextKeyOnAzimuth, (azimuth)); }
+void PsyX_SPUAL_SetNextKeyOnBearing(int azimuth, int elevation) { DISPATCH_VOID(SetNextKeyOnBearing, (azimuth, elevation)); }
 void PsyX_SPUAL_ClearNextKeyOnAzimuth() { DISPATCH_VOID(ClearNextKeyOnAzimuth, ()); }
 void PsyX_SPUAL_SetVoiceAzimuth(int voice, int azimuth) { DISPATCH_VOID(SetVoiceAzimuth, (voice, azimuth)); }
+void PsyX_SPUAL_SetVoiceBearing(int voice, int azimuth, int elevation) { DISPATCH_VOID(SetVoiceBearing, (voice, azimuth, elevation)); }
 void PsyX_SPUAL_SetKeyOnMasterExempt(int on)
 {
 	if (UseSoftware()) PsyX_SPUSoftware_SetKeyOnMasterExempt(on);

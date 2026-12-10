@@ -182,8 +182,10 @@ std::mutex g_sideStateMutex;
 #define AZIMUTH_STASH_TTL_MS 100
 
 int    g_voiceAzQ12[PsyX::kNumVoices];
+int    g_voiceElQ12[PsyX::kNumVoices];
 int    g_voiceAzValid[PsyX::kNumVoices];
 int    s_nextAzQ12    = 0;
+int    s_nextElQ12    = 0;
 int    s_nextAzValid  = 0;
 Uint32 s_nextAzThread = 0;
 Uint32 s_nextAzMs     = 0;
@@ -583,8 +585,10 @@ int PsyX_SPUAL_InitSound()
     {
         std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
         std::memset(g_voiceAzQ12, 0, sizeof(g_voiceAzQ12));
+        std::memset(g_voiceElQ12, 0, sizeof(g_voiceElQ12));
         std::memset(g_voiceAzValid, 0, sizeof(g_voiceAzValid));
         s_nextAzQ12 = 0;
+        s_nextElQ12 = 0;
         s_nextAzValid = 0;
         s_nextAzThread = 0;
         s_nextAzMs = 0;
@@ -753,7 +757,14 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* attr)
                 continue;
             g_voiceAzValid[v] = claim ? 1 : 0;
             if (claim)
+            {
                 g_voiceAzQ12[v] = s_nextAzQ12;
+                g_voiceElQ12[v] = s_nextElQ12;
+            }
+            else
+            {
+                g_voiceElQ12[v] = 0;
+            }
         }
         if (claim)
             s_nextAzValid = 0;
@@ -926,15 +937,21 @@ PSX_API_EXPORT int PsyX_SPUAL_GetSurroundActive(void)
     return PsyX_SPUSpatial_Active() ? PsyX_SPUSpatial_SurroundActive() : 0;
 }
 
-PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
+PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnBearing(int azimuthQ12, int elevationQ12)
 {
     const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
     const Uint32 now = SDL_GetTicks();
     std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     s_nextAzQ12    = azimuthQ12;
+    s_nextElQ12    = elevationQ12;
     s_nextAzValid  = 1;
     s_nextAzThread = tid;
     s_nextAzMs     = now;
+}
+
+PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
+{
+    PsyX_SPUAL_SetNextKeyOnBearing(azimuthQ12, 0);
 }
 
 PSX_API_EXPORT void PsyX_SPUAL_ClearNextKeyOnAzimuth(void)
@@ -951,17 +968,23 @@ PSX_API_EXPORT void PsyX_SPUAL_SetKeyOnMasterExempt(int on)
     s_keyOnExempt       = on ? 1 : 0;
 }
 
-PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
+PSX_API_EXPORT void PsyX_SPUAL_SetVoiceBearing(int voiceIdx, int azimuthQ12, int elevationQ12)
 {
     if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
         return;
     std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     g_voiceAzQ12[voiceIdx]   = azimuthQ12;
+    g_voiceElQ12[voiceIdx]   = elevationQ12;
     g_voiceAzValid[voiceIdx] = 1;
 }
 
+PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
+{
+    PsyX_SPUAL_SetVoiceBearing(voiceIdx, azimuthQ12, 0);
+}
+
 /* Read by the spatial sink when it places a voice. */
-int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
+int PsyX_SPUSoftware_VoiceBearing(int voiceIdx, int* azQ12, int* elQ12)
 {
     if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
         return 0;
@@ -970,7 +993,14 @@ int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
         return 0;
     if (azQ12)
         *azQ12 = g_voiceAzQ12[voiceIdx];
+    if (elQ12)
+        *elQ12 = g_voiceElQ12[voiceIdx];
     return 1;
+}
+
+int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
+{
+    return PsyX_SPUSoftware_VoiceBearing(voiceIdx, azQ12, nullptr);
 }
 
 int PsyX_SPUAL_SetMute(int onOff)
