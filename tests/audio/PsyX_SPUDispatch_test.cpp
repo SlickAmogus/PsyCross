@@ -1,6 +1,5 @@
 #include "audio/PsyX_SPUAL_ext.h"
-
-#include <cassert>
+#include "PsyX_AudioTestCheck.h"
 
 static int g_legacyInit;
 static int g_softwareInit;
@@ -66,6 +65,7 @@ void PsyX_SPUSoftware_GetCommonAttr(SpuCommonAttr*) {}
 void PsyX_SPUSoftware_GetReverbModeParam(SpuReverbAttr*) {}
 int PsyX_SPUSoftware_ClearReverbWorkArea() { return 0; }
 void PsyX_SPUSoftware_ConfigureOutput(int, int, int, int) {}
+void PsyX_SPUSoftware_ConfigureSpatial(int, int) {}
 void PsyX_SPUSoftware_SetKeyOnMasterExempt(int) {}
 int PsyX_SPUSoftware_ConfigureRenderer(int renderer, int, int, int)
 {
@@ -84,28 +84,28 @@ u_int PsyX_SPUSoftware_GetQueuedXaFrames() { return 23; }
 
 int main()
 {
-	assert(PsyX_SPUAL_InitSound() == 1);
-	assert(g_legacyInit == 1 && g_softwareInit == 0);
-	assert(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_InitSound() == 1);
+	PSYX_TEST_CHECK(g_legacyInit == 1 && g_softwareInit == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 0);
 	PsyX_SPUAL_ShutdownSound();
 
-	assert(PsyX_SPUAL_ConfigureRenderer(4, 0, 0, 0) == 0);
-	assert(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 1);
-	assert(g_softwareRenderer == 0);
-	assert(PsyX_SPUAL_InitSound() == 1);
-	assert(g_softwareInit == 1);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(4, 0, 0, 0) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 1);
+	PSYX_TEST_CHECK(g_softwareRenderer == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_InitSound() == 1);
+	PSYX_TEST_CHECK(g_softwareInit == 1);
 	PsyX_SPUAL_ShutdownSound();
 
-	assert(PsyX_SPUAL_ConfigureRenderer(0, 0, 0, 0) == 1);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(0, 0, 0, 0) == 1);
 	PsyX_SPUAL_SetAdsrEnabled(7);
-	assert(g_legacyAdsr == 7);
+	PSYX_TEST_CHECK(g_legacyAdsr == 7);
 	short sample = 0;
-	assert(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 0);
-	assert(PsyX_SPUAL_IsXaDrained() == 1);
+	PSYX_TEST_CHECK(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_IsXaDrained() == 1);
 
-	assert(PsyX_SPUAL_ConfigureRenderer(3, 0, 0, 0) == 1);
-	assert(g_softwareRenderer == 2);
-	assert(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 17);
-	assert(PsyX_SPUAL_GetQueuedXaFrames() == 23);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(3, 0, 0, 0) == 1);
+	PSYX_TEST_CHECK(g_softwareRenderer == 2);
+	PSYX_TEST_CHECK(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 17);
+	PSYX_TEST_CHECK(PsyX_SPUAL_GetQueuedXaFrames() == 23);
 	return 0;
 }

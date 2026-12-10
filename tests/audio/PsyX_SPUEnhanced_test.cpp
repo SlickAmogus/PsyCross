@@ -1,7 +1,7 @@
 #include "PsyX_SPUCore.h"
 #include "PsyX_audio_convert.h"
 
-#include <cassert>
+#include "PsyX_AudioTestCheck.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -44,7 +44,7 @@ static void CheckStateParity(RendererMode renderer, int oversample)
     auto enhanced = std::make_unique<SPUCore>();
     ConfigureVoice(*exact, 0x1235);
     ConfigureVoice(*enhanced, 0x1235);
-    assert(enhanced->SetRenderer(renderer, ClipMode::None));
+    PSYX_TEST_CHECK(enhanced->SetRenderer(renderer, ClipMode::None));
 
     int16_t exactOut[32]{};
     std::vector<double> enhancedOut(static_cast<size_t>(16 * oversample) * 2u);
@@ -53,13 +53,13 @@ static void CheckStateParity(RendererMode renderer, int oversample)
 
     const SPUVoiceState& a = exact->GetVoiceState(0);
     const SPUVoiceState& b = enhanced->GetVoiceState(0);
-    assert(a.curAddr == b.curAddr);
-    assert(a.repeatAddr == b.repeatAddr);
-    assert(a.blockSamplePos == b.blockSamplePos);
-    assert(a.pitchCounter == b.pitchCounter);
-    assert(a.envPhase == b.envPhase);
-    assert(a.envLevel == b.envLevel);
-    assert(a.envCounter == b.envCounter);
+    PSYX_TEST_CHECK(a.curAddr == b.curAddr);
+    PSYX_TEST_CHECK(a.repeatAddr == b.repeatAddr);
+    PSYX_TEST_CHECK(a.blockSamplePos == b.blockSamplePos);
+    PSYX_TEST_CHECK(a.pitchCounter == b.pitchCounter);
+    PSYX_TEST_CHECK(a.envPhase == b.envPhase);
+    PSYX_TEST_CHECK(a.envLevel == b.envLevel);
+    PSYX_TEST_CHECK(a.envCounter == b.envCounter);
 }
 
 static void CheckIntegratedReverb(RendererMode renderer, int oversample)
@@ -84,24 +84,24 @@ static void CheckIntegratedReverb(RendererMode renderer, int oversample)
     std::vector<double> wetOut(static_cast<size_t>(frames) * 2u);
     dry->RenderFramesDouble(dryOut.data(), frames);
     wet->RenderFramesDouble(wetOut.data(), frames);
-    assert(wet->GetEnhancedReverbEnergy() > dry->GetEnhancedReverbEnergy());
+    PSYX_TEST_CHECK(wet->GetEnhancedReverbEnergy() > dry->GetEnhancedReverbEnergy());
 
     SpuReverbAttr before{};
     wet->GetReverbModeParam(before);
     wet->ClearReverbWorkArea();
     SpuReverbAttr after{};
     wet->GetReverbModeParam(after);
-    assert(after.mode == before.mode);
-    assert(after.depth.left == before.depth.left);
-    assert(after.depth.right == before.depth.right);
-    assert(wet->GetReverbMasterEnable());
-    assert(wet->GetEnhancedReverbEnergy() == 0.0);
+    PSYX_TEST_CHECK(after.mode == before.mode);
+    PSYX_TEST_CHECK(after.depth.left == before.depth.left);
+    PSYX_TEST_CHECK(after.depth.right == before.depth.right);
+    PSYX_TEST_CHECK(wet->GetReverbMasterEnable());
+    PSYX_TEST_CHECK(wet->GetEnhancedReverbEnergy() == 0.0);
 }
 
 static void CheckLiveXaGain(RendererMode renderer)
 {
     auto spu = std::make_unique<SPUCore>();
-    assert(spu->SetRenderer(renderer, ClipMode::None));
+    PSYX_TEST_CHECK(spu->SetRenderer(renderer, ClipMode::None));
     spu->SetCdAudioEnable(true);
     spu->SetCdVolume(0x4000, 0x4000);
     spu->SetMasterVolume(0x3FFF, 0x3FFF);
@@ -115,8 +115,8 @@ static void CheckLiveXaGain(RendererMode renderer)
         spu->RenderFramesDouble(first, 1);
         spu->SetXaMasterGain(0.25);
         spu->RenderFramesDouble(second, 1);
-        assert(std::fabs(second[0] / first[0] - 0.25) < 1.0e-9);
-        assert(std::fabs(second[1] / first[1] - 0.25) < 1.0e-9);
+        PSYX_TEST_CHECK(std::fabs(second[0] / first[0] - 0.25) < 1.0e-9);
+        PSYX_TEST_CHECK(std::fabs(second[1] / first[1] - 0.25) < 1.0e-9);
     }
     else
     {
@@ -127,14 +127,14 @@ static void CheckLiveXaGain(RendererMode renderer)
         spu->RenderFrames(first, 1);
         spu->SetXaMasterGain(0.25);
         spu->RenderFrames(second, 1);
-        assert(std::abs(second[0] * 4 - first[0]) <= 4);
-        assert(std::abs(second[1] * 4 - first[1]) <= 4);
+        PSYX_TEST_CHECK(std::abs(second[0] * 4 - first[0]) <= 4);
+        PSYX_TEST_CHECK(std::abs(second[1] * 4 - first[1]) <= 4);
     }
 
     int16_t cdLeft = 0;
     int16_t cdRight = 0;
     spu->GetCdVolume(&cdLeft, &cdRight);
-    assert(cdLeft == 0x4000 && cdRight == 0x4000);
+    PSYX_TEST_CHECK(cdLeft == 0x4000 && cdRight == 0x4000);
 }
 
 int main()
@@ -149,7 +149,7 @@ int main()
              static_cast<double>(g[0x1FF - i]) * taps[2] +
              static_cast<double>(g[0x100 + i]) * taps[1] +
              static_cast<double>(g[0x000 + i]) * taps[0]) / 32768.0;
-        assert(SPUCore::EvaluateIdealGaussian(taps, counter) == direct);
+        PSYX_TEST_CHECK(SPUCore::EvaluateIdealGaussian(taps, counter) == direct);
     }
 
     {
@@ -171,13 +171,13 @@ int main()
         SpuVoiceAttr actual{};
         actual.voice = SPU_VOICECH(0);
         spu.GetVoiceAttr(actual);
-        assert(actual.adsr1 == 0x9234);
-        assert(actual.adsr2 == 0x5678);
-        assert(actual.ar == 0x12);
-        assert(actual.dr == 0x3);
-        assert(actual.sl == 0x4);
-        assert(actual.sr == 0x59);
-        assert(actual.rr == 0x18);
+        PSYX_TEST_CHECK(actual.adsr1 == 0x9234);
+        PSYX_TEST_CHECK(actual.adsr2 == 0x5678);
+        PSYX_TEST_CHECK(actual.ar == 0x12);
+        PSYX_TEST_CHECK(actual.dr == 0x3);
+        PSYX_TEST_CHECK(actual.sl == 0x4);
+        PSYX_TEST_CHECK(actual.sr == 0x59);
+        PSYX_TEST_CHECK(actual.rr == 0x18);
     }
 
     {
@@ -185,12 +185,12 @@ int main()
         auto b = std::make_unique<SPUCore>();
         ConfigureVoice(*a, 0x1000);
         ConfigureVoice(*b, 0x1000);
-        assert(b->SetRenderer(RendererMode::Exact, ClipMode::Psx));
+        PSYX_TEST_CHECK(b->SetRenderer(RendererMode::Exact, ClipMode::Psx));
         int16_t outA[128]{};
         int16_t outB[128]{};
         a->RenderFrames(outA, 64);
         b->RenderFrames(outB, 64);
-        assert(std::memcmp(outA, outB, sizeof(outA)) == 0);
+        PSYX_TEST_CHECK(std::memcmp(outA, outB, sizeof(outA)) == 0);
     }
 
     CheckStateParity(RendererMode::Ideal, 4);
@@ -209,8 +209,8 @@ int main()
         bool fractional = false;
         for (double sample : out)
             fractional |= std::fabs(sample - std::round(sample)) > 1e-9;
-        assert(fractional);
-        assert(ideal->GetReferenceSincProcessCount() == 0);
+        PSYX_TEST_CHECK(fractional);
+        PSYX_TEST_CHECK(ideal->GetReferenceSincProcessCount() == 0);
     }
 
     {
@@ -219,8 +219,8 @@ int main()
         reference->SetRenderer(RendererMode::Reference, ClipMode::None);
         double out[16]{};
         reference->RenderFramesDouble(out, 8);
-        assert(reference->GetReferenceSincProcessCount() == 8u);
-        assert(reference->GetReferenceLastBandlimitBucket(0) > 0);
+        PSYX_TEST_CHECK(reference->GetReferenceSincProcessCount() == 8u);
+        PSYX_TEST_CHECK(reference->GetReferenceLastBandlimitBucket(0) > 0);
     }
 
     {
@@ -232,7 +232,7 @@ int main()
         reference->PushCdStereoFrameDouble(1234.5, -2345.25);
         double out[2]{};
         reference->RenderFramesDouble(out, 1);
-        assert(out[0] != 0.0 && out[1] != 0.0);
+        PSYX_TEST_CHECK(out[0] != 0.0 && out[1] != 0.0);
     }
 
     {
@@ -250,12 +250,12 @@ int main()
         exact.ClearReverbWorkArea();
         for (uint32_t i = kSpuRamSize - preset.workAreaBytes;
              i < kSpuRamSize; ++i)
-            assert(exact.RamData()[i] == 0);
+            PSYX_TEST_CHECK(exact.RamData()[i] == 0);
         SpuReverbAttr preserved{};
         exact.GetReverbModeParam(preserved);
-        assert(preserved.mode == attr.mode);
-        assert(preserved.depth.left == attr.depth.left);
-        assert(preserved.depth.right == attr.depth.right);
+        PSYX_TEST_CHECK(preserved.mode == attr.mode);
+        PSYX_TEST_CHECK(preserved.depth.left == attr.depth.left);
+        PSYX_TEST_CHECK(preserved.depth.right == attr.depth.right);
     }
 
     {
@@ -267,9 +267,9 @@ int main()
         uint64_t stateB = 12345;
         packFrame(a, PackedFormat::S32, frame, true, &stateA);
         packFrame(b, PackedFormat::S32, frame, true, &stateB);
-        assert(std::memcmp(a, b, sizeof(a)) == 0);
-        assert(ReferenceOutputDecimator::StagesForOutputRate(44100) == 3);
-        assert(ReferenceOutputDecimator::StagesForOutputRate(48000) == -1);
+        PSYX_TEST_CHECK(std::memcmp(a, b, sizeof(a)) == 0);
+        PSYX_TEST_CHECK(ReferenceOutputDecimator::StagesForOutputRate(44100) == 3);
+        PSYX_TEST_CHECK(ReferenceOutputDecimator::StagesForOutputRate(48000) == -1);
     }
 
     std::puts("All enhanced SPU integration tests passed.");

@@ -4,6 +4,13 @@
 
 #include "PsyX/PsyX_public.h" /* g_PsyX_SfxOverride */
 
+/* Optional per-sound sample replacement hook, installed by the host port.
+ * Owned here so both the legacy OpenAL backend, the software SPU, PSYX_NO_OPENAL
+ * builds, and standalone DSP unit tests resolve the same default-visibility symbol. */
+extern "C" {
+PsyX_SfxOverrideFn g_PsyX_SfxOverride = nullptr;
+}
+
 #include <string.h>
 #include <algorithm>
 #include <cmath>

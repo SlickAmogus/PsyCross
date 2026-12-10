@@ -1,6 +1,6 @@
 #include "../../src/audio/PsyX_ReferenceReverb.h"
 
-#include <cassert>
+#include "PsyX_AudioTestCheck.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -28,10 +28,10 @@ static void TestSilence()
         double left = 1.0;
         double right = 1.0;
         reverb.Process(0.0, 0.0, &left, &right);
-        assert(left == 0.0);
-        assert(right == 0.0);
+        PSYX_TEST_CHECK(left == 0.0);
+        PSYX_TEST_CHECK(right == 0.0);
     }
-    assert(reverb.InternalEnergy() == 0.0);
+    PSYX_TEST_CHECK(reverb.InternalEnergy() == 0.0);
     std::printf("[OK] silence\n");
 }
 
@@ -57,10 +57,10 @@ static void TestImpulseDecay()
             finalEnergy += energy;
     }
 
-    assert(earlyEnergy > 1.0e-6);
-    assert(lateEnergy > 0.0);
-    assert(lateEnergy < earlyEnergy * 0.01);
-    assert(finalEnergy < lateEnergy * 0.01);
+    PSYX_TEST_CHECK(earlyEnergy > 1.0e-6);
+    PSYX_TEST_CHECK(lateEnergy > 0.0);
+    PSYX_TEST_CHECK(lateEnergy < earlyEnergy * 0.01);
+    PSYX_TEST_CHECK(finalEnergy < lateEnergy * 0.01);
     std::printf("[OK] impulse decay\n");
 }
 
@@ -87,15 +87,15 @@ static void TestStability()
         double left;
         double right;
         reverb.Process(input, -input * 0.75, &left, &right);
-        assert(std::isfinite(left));
-        assert(std::isfinite(right));
+        PSYX_TEST_CHECK(std::isfinite(left));
+        PSYX_TEST_CHECK(std::isfinite(right));
         if ((i & 4095) == 0)
-            assert(std::isfinite(reverb.InternalEnergy()));
+            PSYX_TEST_CHECK(std::isfinite(reverb.InternalEnergy()));
         peak = std::max(peak, std::max(std::abs(left), std::abs(right)));
     }
 
-    assert(peak < 4.0);
-    assert(reverb.InternalEnergy() < 2.0);
+    PSYX_TEST_CHECK(peak < 4.0);
+    PSYX_TEST_CHECK(reverb.InternalEnergy() < 2.0);
     std::printf("[OK] stability\n");
 }
 
@@ -124,10 +124,10 @@ static void TestStereoDecorrelation()
     }
 
     const double correlation = sumCross / std::sqrt(sumLeftSquared * sumRightSquared);
-    assert(sumLeftSquared > 0.0);
-    assert(sumRightSquared > 0.0);
-    assert(std::abs(correlation) < 0.8);
-    assert(differenceEnergy > (sumLeftSquared + sumRightSquared) * 0.1);
+    PSYX_TEST_CHECK(sumLeftSquared > 0.0);
+    PSYX_TEST_CHECK(sumRightSquared > 0.0);
+    PSYX_TEST_CHECK(std::abs(correlation) < 0.8);
+    PSYX_TEST_CHECK(differenceEnergy > (sumLeftSquared + sumRightSquared) * 0.1);
     std::printf("[OK] stereo decorrelation\n");
 }
 
@@ -146,8 +146,8 @@ static void TestDeterministicOutput()
         double secondRight;
         first.Process(inputLeft, inputRight, &firstLeft, &firstRight);
         second.Process(inputLeft, inputRight, &secondLeft, &secondRight);
-        assert(std::memcmp(&firstLeft, &secondLeft, sizeof(double)) == 0);
-        assert(std::memcmp(&firstRight, &secondRight, sizeof(double)) == 0);
+        PSYX_TEST_CHECK(std::memcmp(&firstLeft, &secondLeft, sizeof(double)) == 0);
+        PSYX_TEST_CHECK(std::memcmp(&firstRight, &secondRight, sizeof(double)) == 0);
     }
     std::printf("[OK] deterministic output\n");
 }
@@ -169,9 +169,9 @@ static void TestBoundedEnergy()
             peakInternalEnergy = std::max(peakInternalEnergy, reverb.InternalEnergy());
     }
 
-    assert(outputEnergy < 256.0);
-    assert(peakInternalEnergy < 2.0);
-    assert(reverb.InternalEnergy() < 1.0e-8);
+    PSYX_TEST_CHECK(outputEnergy < 256.0);
+    PSYX_TEST_CHECK(peakInternalEnergy < 2.0);
+    PSYX_TEST_CHECK(reverb.InternalEnergy() < 1.0e-8);
     std::printf("[OK] bounded energy\n");
 }
 
@@ -182,15 +182,15 @@ static void TestPsyQMappingAndVoiceSends()
     roomParameters.depthLeft = 0x4000;
     roomParameters.depthRight = 0x2000;
     const RoomParameters room = Reverb::MapPsyQParameters(roomParameters);
-    assert(room.decaySeconds > 1.5 && room.decaySeconds < 2.2);
-    assert(room.preDelaySeconds > 0.01 && room.preDelaySeconds < 0.03);
-    assert(room.wetLeft > room.wetRight);
+    PSYX_TEST_CHECK(room.decaySeconds > 1.5 && room.decaySeconds < 2.2);
+    PSYX_TEST_CHECK(room.preDelaySeconds > 0.01 && room.preDelaySeconds < 0.03);
+    PSYX_TEST_CHECK(room.wetLeft > room.wetRight);
 
     Reverb reverb;
     reverb.SetVoiceSend(3, true, 0.5);
-    assert(reverb.GetVoiceSendTarget(3) == 0.25);
+    PSYX_TEST_CHECK(reverb.GetVoiceSendTarget(3) == 0.25);
     reverb.SetVoiceSend(3, false);
-    assert(reverb.GetVoiceSendTarget(3) == 0.0);
+    PSYX_TEST_CHECK(reverb.GetVoiceSendTarget(3) == 0.0);
     std::printf("[OK] PsyQ mapping / per-voice sends\n");
 }
 

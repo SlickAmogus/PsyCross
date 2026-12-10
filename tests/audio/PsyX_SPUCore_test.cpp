@@ -9,7 +9,7 @@
 
 #include "PsyX_SPUCore.h"
 
-#include <cassert>
+#include "PsyX_AudioTestCheck.h"
 #include <cstdio>
 #include <cstring>
 
@@ -47,25 +47,25 @@ static SpuVoiceAttr MakeAttr(int voiceIndex)
 static void Test_GaussTableShape()
 {
     const int16_t* g = SPUCore::GaussTable();
-    assert(g[0] == -0x0001);
-    assert(g[16] == 0x0000);
-    assert(g[511] == 0x59B3);
+    PSYX_TEST_CHECK(g[0] == -0x0001);
+    PSYX_TEST_CHECK(g[16] == 0x0000);
+    PSYX_TEST_CHECK(g[511] == 0x59B3);
     // Each 4-tap group should sum close to (but never exceeding) 0x8000, per
     // the documented PSX "doesn't overflow" quirk.
     for (int i = 0; i < 256; i += 32)
     {
         int32_t sum = g[0x0FF - i >= 0 ? 0x0FF - i : 0] + g[0x1FF - i] + g[0x100 + i] + g[0x000 + i];
-        assert(sum <= 0x8000);
+        PSYX_TEST_CHECK(sum <= 0x8000);
     }
     printf("[OK] Gauss table shape/values\n");
 }
 
 static void Test_RamSizeAndVoiceCount()
 {
-    assert(SPUCore::RamSize() == 512u * 1024u);
-    assert(kNumVoices == 24);
+    PSYX_TEST_CHECK(SPUCore::RamSize() == 512u * 1024u);
+    PSYX_TEST_CHECK(kNumVoices == 24);
     SPUCore spu;
-    assert(spu.RamData() != nullptr);
+    PSYX_TEST_CHECK(spu.RamData() != nullptr);
     printf("[OK] 512KiB RAM / 24 voices\n");
 }
 
@@ -96,10 +96,10 @@ static void Test_AdpcmDecodeSilenceAndLoop()
     // curAddr always points at the NEXT block to fetch: it was already
     // advanced past the just-decoded block at DECODE time (not at
     // consumption time), and that decode happened on the very first tick.
-    assert(v.curAddr == addr + kAdpcmBlockBytes);
-    assert(v.blockSamplePos == kAdpcmBlockSamples); // exactly one block's worth consumed so far
-    assert(v.repeatAddr == addr); // Loop-Start on the same block latches immediately at decode
-    assert(v.reachedLoopEnd == true); // ENDX latches at decode time of the Loop-End block, not at consumption
+    PSYX_TEST_CHECK(v.curAddr == addr + kAdpcmBlockBytes);
+    PSYX_TEST_CHECK(v.blockSamplePos == kAdpcmBlockSamples); // exactly one block's worth consumed so far
+    PSYX_TEST_CHECK(v.repeatAddr == addr); // Loop-Start on the same block latches immediately at decode
+    PSYX_TEST_CHECK(v.reachedLoopEnd == true); // ENDX latches at decode time of the Loop-End block, not at consumption
 
     printf("[OK] ADPCM block-on-demand decode + loop-start/loop-end handling\n");
 }
@@ -132,8 +132,8 @@ static void Test_AdpcmMultiBlockLoop()
         spu.RenderFrames(frames, 1);
     {
         const SPUVoiceState& v = spu.GetVoiceState(vi);
-        assert(v.curAddr == addrB);
-        assert(v.blockSamplePos == kAdpcmBlockSamples);
+        PSYX_TEST_CHECK(v.curAddr == addrB);
+        PSYX_TEST_CHECK(v.blockSamplePos == kAdpcmBlockSamples);
     }
 
     // Consume all 28 samples of block B. Block B is decoded on-demand at the
@@ -144,9 +144,9 @@ static void Test_AdpcmMultiBlockLoop()
         spu.RenderFrames(frames, 1);
     {
         const SPUVoiceState& v = spu.GetVoiceState(vi);
-        assert(v.repeatAddr == addrB); // NOT addrA: multi-block loop start latched on B
-        assert(v.curAddr == addrC);
-        assert(v.reachedLoopEnd == false); // block C (Loop-End) not decoded yet
+        PSYX_TEST_CHECK(v.repeatAddr == addrB); // NOT addrA: multi-block loop start latched on B
+        PSYX_TEST_CHECK(v.curAddr == addrC);
+        PSYX_TEST_CHECK(v.reachedLoopEnd == false); // block C (Loop-End) not decoded yet
     }
 
     // Consume all 28 samples of block C. Block C decodes on-demand at the
@@ -159,9 +159,9 @@ static void Test_AdpcmMultiBlockLoop()
         spu.RenderFrames(frames, 1);
     {
         const SPUVoiceState& v = spu.GetVoiceState(vi);
-        assert(v.repeatAddr == addrB); // untouched by C's decode (no Loop-Start there)
-        assert(v.curAddr == addrC + kAdpcmBlockBytes);
-        assert(v.reachedLoopEnd == true); // C's Loop-End bit latched ENDX at decode time
+        PSYX_TEST_CHECK(v.repeatAddr == addrB); // untouched by C's decode (no Loop-Start there)
+        PSYX_TEST_CHECK(v.curAddr == addrC + kAdpcmBlockBytes);
+        PSYX_TEST_CHECK(v.reachedLoopEnd == true); // C's Loop-End bit latched ENDX at decode time
     }
 
     // Consume block B a SECOND time: proves the jump-back-on-exhaustion
@@ -173,8 +173,8 @@ static void Test_AdpcmMultiBlockLoop()
         spu.RenderFrames(frames, 1);
     {
         const SPUVoiceState& v = spu.GetVoiceState(vi);
-        assert(v.repeatAddr == addrB);
-        assert(v.curAddr == addrC); // matches the state observed after the FIRST play of block B
+        PSYX_TEST_CHECK(v.repeatAddr == addrB);
+        PSYX_TEST_CHECK(v.curAddr == addrC); // matches the state observed after the FIRST play of block B
     }
 
     printf("[OK] ADPCM multi-block loop (repeat spans 2 distinct blocks B,C)\n");
@@ -202,9 +202,9 @@ static void Test_AdpcmEndMuteForcesRelease()
         spu.RenderFrames(frames, 1);
 
     const SPUVoiceState& v = spu.GetVoiceState(vi);
-    assert(v.envPhase == EnvPhase::Release);
-    assert(v.envLevel == 0);
-    assert(v.reachedLoopEnd == true);
+    PSYX_TEST_CHECK(v.envPhase == EnvPhase::Release);
+    PSYX_TEST_CHECK(v.envLevel == 0);
+    PSYX_TEST_CHECK(v.reachedLoopEnd == true);
     printf("[OK] ADPCM End+Mute (code 1) forces Release with envLevel=0\n");
 }
 
@@ -226,8 +226,8 @@ static void Test_PitchClipping()
     spu.RenderFrames(frames, 1);
 
     const SPUVoiceState& v = spu.GetVoiceState(vi);
-    assert(v.curAddr == addr + kAdpcmBlockBytes); // still inside block 1 (only 4 of 28 consumed)
-    assert(v.blockSamplePos == 4);
+    PSYX_TEST_CHECK(v.curAddr == addr + kAdpcmBlockBytes); // still inside block 1 (only 4 of 28 consumed)
+    PSYX_TEST_CHECK(v.blockSamplePos == 4);
     printf("[OK] Pitch counter clipping (0xFFFF -> 4 raw samples/tick)\n");
 }
 
@@ -242,20 +242,20 @@ static void Test_KeyOnOffFourStateStatus()
     a.ar = (0 << 2) | 3; // fast attack
     spu.SetVoiceAttrIndexed(vi, a);
 
-    assert(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_Off); // never keyed on
+    PSYX_TEST_CHECK(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_Off); // never keyed on
 
     // On, forced straight to a nonzero Sustain (never-keyed voice + OnEnvOff).
     spu.SetKey(KeyCmd_OnEnvOff, SPU_VOICECH(vi));
-    assert(spu.GetVoiceState(vi).envPhase == EnvPhase::Sustain);
-    assert(spu.GetVoiceState(vi).envLevel == 0x7FFF);
-    assert(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_On);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envPhase == EnvPhase::Sustain);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envLevel == 0x7FFF);
+    PSYX_TEST_CHECK(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_On);
 
     // OnEnvOff: Sustain phase, but envelope forced to zero (OffEnvOn command
     // silences the voice while leaving envPhase/envCounter alone).
     spu.SetKey(KeyCmd_OffEnvOn, SPU_VOICECH(vi));
-    assert(spu.GetVoiceState(vi).envPhase == EnvPhase::Sustain);
-    assert(spu.GetVoiceState(vi).envLevel == 0);
-    assert(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_OnEnvOff);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envPhase == EnvPhase::Sustain);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envLevel == 0);
+    PSYX_TEST_CHECK(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_OnEnvOff);
 
     // OffEnvOn: Release phase, but envelope has not yet decayed to zero. Key
     // back On (resets to Attack@0), step one tick so envLevel becomes
@@ -263,17 +263,17 @@ static void Test_KeyOnOffFourStateStatus()
     spu.SetKey(KeyCmd_On, SPU_VOICECH(vi));
     int16_t frames[2];
     spu.RenderFrames(frames, 1);
-    assert(spu.GetVoiceState(vi).envLevel > 0);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envLevel > 0);
     spu.SetKey(KeyCmd_Off, SPU_VOICECH(vi));
-    assert(spu.GetVoiceState(vi).envPhase == EnvPhase::Release);
-    assert(spu.GetVoiceState(vi).envLevel > 0);
-    assert(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_OffEnvOn);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envPhase == EnvPhase::Release);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envLevel > 0);
+    PSYX_TEST_CHECK(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_OffEnvOn);
 
     // Finally: Off once Release has fully decayed the envelope to zero.
     for (int i = 0; i < 64 && spu.GetVoiceState(vi).envLevel > 0; ++i)
         spu.RenderFrames(frames, 1);
-    assert(spu.GetVoiceState(vi).envLevel == 0);
-    assert(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_Off);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).envLevel == 0);
+    PSYX_TEST_CHECK(spu.GetKeyStatus(SPU_VOICECH(vi)) == KeyStatus_Off);
 
     printf("[OK] Key on/off + four-state key status\n");
 }
@@ -303,13 +303,13 @@ static void Test_AdsrEnvelopeStepsAndSaturates()
     {
         spu.RenderFrames(frames, 1);
         const SPUVoiceState& v = spu.GetVoiceState(vi);
-        assert(v.envLevel >= 0 && v.envLevel <= 0x7FFF); // never over/under-flows int16 range
+        PSYX_TEST_CHECK(v.envLevel >= 0 && v.envLevel <= 0x7FFF); // never over/under-flows int16 range
         if (prevLevel >= 0 && v.envLevel > prevLevel) sawIncrease = true;
         if (v.envPhase == EnvPhase::Decay || v.envPhase == EnvPhase::Sustain) reachedDecay = true;
         prevLevel = v.envLevel;
     }
-    assert(sawIncrease);
-    assert(reachedDecay);
+    PSYX_TEST_CHECK(sawIncrease);
+    PSYX_TEST_CHECK(reachedDecay);
     printf("[OK] ADSR attack stepping + phase transition + range safety\n");
 }
 
@@ -337,7 +337,7 @@ static void Test_SaturationAtOutput()
     bool sawClamped = false;
     for (int f = 0; f < 16; ++f)
     {
-        assert(frames[f * 2 + 0] >= -32768 && frames[f * 2 + 0] <= 32767);
+        PSYX_TEST_CHECK(frames[f * 2 + 0] >= -32768 && frames[f * 2 + 0] <= 32767);
         // Without saturation, 8 near-full-scale-negative voices would sum to
         // roughly -261000 (~8x out of int16 range); the internal mix clamp
         // pulls that back to exactly -32768 BEFORE the master-volume
@@ -350,7 +350,7 @@ static void Test_SaturationAtOutput()
         if (frames[f * 2 + 0] <= -32760)
             sawClamped = true;
     }
-    assert(sawClamped);
+    PSYX_TEST_CHECK(sawClamped);
     printf("[OK] Multi-voice sum saturates to int16 range at final output\n");
 }
 
@@ -375,7 +375,7 @@ static void Test_Determinism()
     int16_t bufB[64 * 2];
     run(bufA, 64);
     run(bufB, 64);
-    assert(memcmp(bufA, bufB, sizeof(bufA)) == 0);
+    PSYX_TEST_CHECK(memcmp(bufA, bufB, sizeof(bufA)) == 0);
     printf("[OK] RenderFrames determinism (bit-exact across independent runs)\n");
 }
 
@@ -387,42 +387,42 @@ static void Test_TransferAndAllocator()
     spu.SetTransferMode(TransferMode::ManualWrite);
     uint8_t src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
     u_int written = spu.Write(src, sizeof(src));
-    assert(written == 8);
-    assert(spu.GetCurrentTransferAddr() == 0x4008);
+    PSYX_TEST_CHECK(written == 8);
+    PSYX_TEST_CHECK(spu.GetCurrentTransferAddr() == 0x4008);
 
     spu.SetTransferStartAddr(0x4000);
     uint8_t dst[8] = { 0 };
     u_int readBytes = spu.Read(dst, sizeof(dst));
-    assert(readBytes == 8);
-    assert(memcmp(src, dst, 8) == 0);
+    PSYX_TEST_CHECK(readBytes == 8);
+    PSYX_TEST_CHECK(memcmp(src, dst, 8) == 0);
 
     spu.InitMalloc(16, 0x5000);
     uint32_t p1 = spu.Malloc(0x100);
-    assert(p1 == 0x5000);
+    PSYX_TEST_CHECK(p1 == 0x5000);
     uint32_t p2 = spu.Malloc(0x200);
-    assert(p2 == 0x5000 + 0x100);
+    PSYX_TEST_CHECK(p2 == 0x5000 + 0x100);
     spu.Free(p1);
     uint32_t p3 = spu.MallocWithStartAddr(0x5000, 0x80);
-    assert(p3 == 0x5000);
+    PSYX_TEST_CHECK(p3 == 0x5000);
 
     printf("[OK] Transfer port write/read + SPU RAM allocator\n");
 }
 
 static void Test_HardwareHooksAreImplemented()
 {
-    assert(SPUCore::IsReverbDspImplemented() == true);
-    assert(SPUCore::IsNoiseGeneratorImplemented() == true);
-    assert(SPUCore::IsPitchModulationImplemented() == true);
+    PSYX_TEST_CHECK(SPUCore::IsReverbDspImplemented() == true);
+    PSYX_TEST_CHECK(SPUCore::IsNoiseGeneratorImplemented() == true);
+    PSYX_TEST_CHECK(SPUCore::IsPitchModulationImplemented() == true);
 
     SPUCore spu;
     spu.SetVoiceReverbSend(SPU_VOICECH(7), true);
-    assert((spu.GetVoiceReverbSendMask() & SPU_VOICECH(7)) != 0);
+    PSYX_TEST_CHECK((spu.GetVoiceReverbSendMask() & SPU_VOICECH(7)) != 0);
 
     spu.SetVoiceNoiseMode(SPU_VOICECH(7), true);
-    assert((spu.GetVoiceNoiseModeMask() & SPU_VOICECH(7)) != 0);
+    PSYX_TEST_CHECK((spu.GetVoiceNoiseModeMask() & SPU_VOICECH(7)) != 0);
 
     spu.SetVoicePitchModEnable(SPU_VOICECH(7), true);
-    assert((spu.GetVoicePitchModEnableMask() & SPU_VOICECH(7)) != 0);
+    PSYX_TEST_CHECK((spu.GetVoicePitchModEnableMask() & SPU_VOICECH(7)) != 0);
 
     printf("[OK] Reverb, PMON, and noise hooks are active\n");
 }
@@ -448,12 +448,12 @@ static void Test_DeferredWdsaUntilKeyOn()
     a.pitch = static_cast<unsigned short>(kPitchUnity);
     spu.SetVoiceAttrIndexed(vi, a);
     spu.SetKey(KeyCmd_On, SPU_VOICECH(vi));
-    assert(spu.GetVoiceState(vi).curAddr == addrInitial);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).curAddr == addrInitial);
 
     // Writing a new WDSA (start address) WITHOUT a Key On must NOT move the
     // already-playing voice's current address.
     spu.SetVoiceStartAddr(vi, addrLater);
-    assert(spu.GetVoiceState(vi).curAddr == addrInitial); // unaffected - deferred
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).curAddr == addrInitial); // unaffected - deferred
 
     int16_t frames[2];
     spu.RenderFrames(frames, 1);
@@ -461,11 +461,11 @@ static void Test_DeferredWdsaUntilKeyOn()
     // Test_AdpcmDecodeSilenceAndLoop) - that is unrelated to WDSA. The point
     // here is that it advances from addrInitial, NOT from the pending
     // addrLater: the deferred WDSA write still has not taken effect.
-    assert(spu.GetVoiceState(vi).curAddr == addrInitial + kAdpcmBlockBytes);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).curAddr == addrInitial + kAdpcmBlockBytes);
 
     // Only a fresh Key On actually applies the pending WDSA value.
     spu.SetKey(KeyCmd_On, SPU_VOICECH(vi));
-    assert(spu.GetVoiceState(vi).curAddr == addrLater);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).curAddr == addrLater);
 
     printf("[OK] WDSA write is deferred until the next Key On\n");
 }
@@ -501,12 +501,12 @@ static void Test_PitchModulation()
         spu.RenderFrames(frames, 1); // warm up voice 0's interpolator + envelope
 
     int32_t outX0 = spu.GetVoiceLastOutputX(0);
-    assert(outX0 < -30000); // should have settled near full-scale-negative
+    PSYX_TEST_CHECK(outX0 < -30000); // should have settled near full-scale-negative
 
     // Arm PMON on voice 1 right before the single measurement tick.
     spu.SetVoicePitchModEnable(SPU_VOICECH(1), true);
     spu.SetVoicePitch(1, static_cast<uint16_t>(kPitchUnity));
-    assert(spu.GetVoiceState(1).pitchCounter == 0);
+    PSYX_TEST_CHECK(spu.GetVoiceState(1).pitchCounter == 0);
 
     // Exact documented PMON formula (see psx-spx "Pitch Counter"):
     int32_t factor = outX0 + 0x8000;
@@ -515,16 +515,16 @@ static void Test_PitchModulation()
     int32_t shifted = static_cast<int32_t>(product >> 15);
     uint32_t expectedStep = static_cast<uint32_t>(shifted) & 0xFFFFu;
     if (expectedStep > kPitchStepClip) expectedStep = kPitchClippedStep;
-    assert(expectedStep < kPitchUnity); // keep the test simple: no raw-sample wraparound
+    PSYX_TEST_CHECK(expectedStep < kPitchUnity); // keep the test simple: no raw-sample wraparound
 
     spu.RenderFrames(frames, 1);
-    assert(spu.GetVoiceState(1).pitchCounter == expectedStep);
+    PSYX_TEST_CHECK(spu.GetVoiceState(1).pitchCounter == expectedStep);
 
     // Sanity: with PMON disabled, the SAME voice1.pitch would step by the
     // full unmodulated kPitchUnity value instead - confirming the
     // modulation genuinely altered the step (voice0's near -0x8000 output
     // drives the factor near 0, heavily slowing voice1 down).
-    assert(expectedStep < kPitchUnity / 4);
+    PSYX_TEST_CHECK(expectedStep < kPitchUnity / 4);
 
     printf("[OK] PMON: voice N pitch modulated by voice N-1's VxOUTX (exact formula)\n");
 }
@@ -543,8 +543,8 @@ static void Test_SharedNoiseGenerator()
         spuA.RenderFrames(frames, 1);
         spuB.RenderFrames(frames, 1);
     }
-    assert(spuA.GetCurrentNoiseLevel() == spuB.GetCurrentNoiseLevel());
-    assert(spuA.GetCurrentNoiseLevel() != 0); // the LFSR actually iterated
+    PSYX_TEST_CHECK(spuA.GetCurrentNoiseLevel() == spuB.GetCurrentNoiseLevel());
+    PSYX_TEST_CHECK(spuA.GetCurrentNoiseLevel() != 0); // the LFSR actually iterated
 
     // A Noise-mode voice keeps decoding ADPCM/loop flags exactly as if NON
     // were off (ENDX must still latch on a Loop-End block).
@@ -562,8 +562,8 @@ static void Test_SharedNoiseGenerator()
 
     for (int i = 0; i < kAdpcmBlockSamples; ++i)
         spu.RenderFrames(frames, 1);
-    assert(spu.GetVoiceState(vi).reachedLoopEnd == true);
-    assert((spu.GetEndxFlags() & SPU_VOICECH(vi)) != 0);
+    PSYX_TEST_CHECK(spu.GetVoiceState(vi).reachedLoopEnd == true);
+    PSYX_TEST_CHECK((spu.GetEndxFlags() & SPU_VOICECH(vi)) != 0);
 
     printf("[OK] Shared noise generator is deterministic; Noise-mode voices still track ADPCM/ENDX\n");
 }
@@ -594,11 +594,11 @@ static void Test_PerVoiceVolumeSweep()
         if (prevVol >= 0 && volL > prevVol) sawIncrease = true;
         prevVol = volL;
     }
-    assert(sawIncrease);
+    PSYX_TEST_CHECK(sawIncrease);
     {
         int16_t volL = 0, volR = 0;
         spu.GetVoiceVolumeX(vi, &volL, &volR);
-        assert(volL == 0x7FFF); // clamped, never overshoots
+        PSYX_TEST_CHECK(volL == 0x7FFF); // clamped, never overshoots
     }
 
     // Reverse phase (signed phase inversion): Linear Increase + Reverse
@@ -618,7 +618,7 @@ static void Test_PerVoiceVolumeSweep()
     {
         int16_t volL = 0, volR = 0;
         spu.GetVoiceVolumeX(vi, &volL, &volR);
-        assert(volL == -0x8000); // phase-inverted increase clamps at max negative
+        PSYX_TEST_CHECK(volL == -0x8000); // phase-inverted increase clamps at max negative
     }
 
     printf("[OK] Per-voice volume Sweep (Linear Increase + Reverse-phase inversion)\n");
@@ -633,7 +633,7 @@ static void Test_MasterVolumeDirectAndSweep()
     spu.RenderFrames(frames0, 1); // one tick needed for the live current-volume mirror to update
     int16_t l = 0, r = 0;
     spu.GetCurrentMasterVolume(&l, &r);
-    assert(l == 0x2000 && r == 0x2000); // Direct mode: live mirror, register*2
+    PSYX_TEST_CHECK(l == 0x2000 && r == 0x2000); // Direct mode: live mirror, register*2
 
     SpuCommonAttr common;
     memset(&common, 0, sizeof(common));
@@ -651,13 +651,13 @@ static void Test_MasterVolumeDirectAndSweep()
 
     int16_t after = 0;
     spu.GetCurrentMasterVolume(&after, nullptr);
-    assert(after > before); // master volume swept upward on its own
+    PSYX_TEST_CHECK(after > before); // master volume swept upward on its own
 
     // The raw register (GetMasterVolume) must stay the static rate field,
     // distinct from the live, evolving GetCurrentMasterVolume() readback.
     int16_t rawL = 0, rawR = 0;
     spu.GetMasterVolume(&rawL, &rawR);
-    assert(rawL == static_cast<int16_t>((0 << 2) | 3));
+    PSYX_TEST_CHECK(rawL == static_cast<int16_t>((0 << 2) | 3));
 
     printf("[OK] Master volume: Direct live-mirror + Sweep envelope + raw/current distinction\n");
 }
@@ -680,21 +680,21 @@ static void Test_MasterExemptVoice()
 
     int16_t frames[16 * 2];
     spu.RenderFrames(frames, 16);
-    assert(frames[15 * 2 + 0] == 0 && frames[15 * 2 + 1] == 0); // master 0 silences it
+    PSYX_TEST_CHECK(frames[15 * 2 + 0] == 0 && frames[15 * 2 + 1] == 0); // master 0 silences it
 
     spu.SetVoiceMasterExempt(SPU_VOICECH(0), true);
-    assert(spu.GetVoiceMasterExemptMask() == static_cast<uint32_t>(SPU_VOICECH(0)));
+    PSYX_TEST_CHECK(spu.GetVoiceMasterExemptMask() == static_cast<uint32_t>(SPU_VOICECH(0)));
     spu.RenderFrames(frames, 16);
-    assert(frames[15 * 2 + 0] > 0 && frames[15 * 2 + 1] > 0);
+    PSYX_TEST_CHECK(frames[15 * 2 + 0] > 0 && frames[15 * 2 + 1] > 0);
 
     SPUCore::SplitOutput split;
     memset(&split, 0, sizeof(split));
     spu.RenderFrames(nullptr, 1, &split);
-    assert(split.masterExempt == static_cast<uint32_t>(SPU_VOICECH(0)));
+    PSYX_TEST_CHECK(split.masterExempt == static_cast<uint32_t>(SPU_VOICECH(0)));
 
     spu.SetVoiceMasterExempt(SPU_VOICECH(0), false);
     spu.RenderFrames(frames, 16);
-    assert(frames[15 * 2 + 0] == 0 && frames[15 * 2 + 1] == 0);
+    PSYX_TEST_CHECK(frames[15 * 2 + 0] == 0 && frames[15 * 2 + 1] == 0);
 
     printf("[OK] Master-exempt voice is mixed after master volume\n");
 }
@@ -708,18 +708,18 @@ static void Test_CdSilenceOnUnderflow()
 
     spu.PushCdStereoFrame(4000, -4000);
     spu.PushCdStereoFrame(4000, -4000);
-    assert(spu.GetPendingCdFrameCount() == 2);
+    PSYX_TEST_CHECK(spu.GetPendingCdFrameCount() == 2);
 
     int16_t frames[3 * 2];
     spu.RenderFrames(frames, 3); // consumes both queued frames, then underflows on the 3rd
 
-    assert(frames[0 * 2 + 0] != 0); // frame 0: real CD data audible
-    assert(frames[1 * 2 + 0] != 0); // frame 1: real CD data audible
+    PSYX_TEST_CHECK(frames[0 * 2 + 0] != 0); // frame 0: real CD data audible
+    PSYX_TEST_CHECK(frames[1 * 2 + 0] != 0); // frame 1: real CD data audible
     // frame 2: queue is empty -> CD input must be silence, NOT a repeat of
     // the last pushed frame (this core never holds/interpolates CD audio).
-    assert(frames[2 * 2 + 0] == 0);
-    assert(frames[2 * 2 + 1] == 0);
-    assert(spu.GetPendingCdFrameCount() == 0);
+    PSYX_TEST_CHECK(frames[2 * 2 + 0] == 0);
+    PSYX_TEST_CHECK(frames[2 * 2 + 1] == 0);
+    PSYX_TEST_CHECK(spu.GetPendingCdFrameCount() == 0);
 
     printf("[OK] CD Audio input is silence (not held) once the ingress queue underflows\n");
 }
