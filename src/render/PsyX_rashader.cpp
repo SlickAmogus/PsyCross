@@ -17,11 +17,16 @@
 
 #if defined(_WIN32)
 #include <winapifamily.h>
+/* Nested: on other systems WINAPI_FAMILY_PARTITION is no macro, and a
+ * function-like use of it in one #if line does not parse there. */
+#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#define PSYX_RA_WIN_NONDESKTOP 1
+#endif
 #elif defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
 
-#if (defined(_WIN32) || defined(__APPLE__) || defined(__linux__)) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && !defined(__RPI__)     && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)     && !(defined(_WIN32) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP))
+#if (defined(_WIN32) || defined(__APPLE__) || defined(__linux__)) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && !defined(__RPI__)     && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)     && !defined(PSYX_RA_WIN_NONDESKTOP)
 
 #include "PsyX/common/glad.h"
 
