@@ -94,9 +94,13 @@ public:
 			return PSYX_AUDIO_ERROR_UNSUPPORTED_FORMAT;
 		}
 
+		const uint32_t sourceMultiplier =
+			renderCallbackFloat64_ ? (sourceRate_ / outputRate_) : 1u;
+		const uint32_t bufferSourceFrames =
+			static_cast<uint32_t>(obtained.samples) * sourceMultiplier;
 		const uint32_t effectiveRingFrames = std::max<uint32_t>(
 			params.config.ring_capacity_frames,
-			static_cast<uint32_t>(obtained.samples) * 2u + 1u);
+			bufferSourceFrames * 2u + 1u);
 		pump_ = std::make_unique<RenderPump>(
 			effectiveRingFrames,
 			renderCallback_,
@@ -106,8 +110,10 @@ public:
 			*shared_);
 		packer_ = std::make_unique<OutputPacker>(
 			*pump_, PackedFormat::S16, outputRate_, dither_);
+		const uint32_t maxLeadOutputFrames =
+			(effectiveRingFrames / 2u) / sourceMultiplier;
 		targetLeadFrames_ = std::min<uint32_t>(
-			effectiveRingFrames / 2,
+			maxLeadOutputFrames,
 			std::max<uint32_t>(obtained.samples, 256u));
 		stopping_.store(false, std::memory_order_release);
 
@@ -124,7 +130,7 @@ public:
 			deviceName ? deviceName : "",
 			deviceName ? deviceName : "SDL default output");
 		shared_->setState(PSYX_AUDIO_STATE_PRIMING);
-		pump_->fillTo(targetLeadFrames_);
+		pump_->fillTo(packer_->sourceFramesNeeded(targetLeadFrames_));
 		shared_->setState(PSYX_AUDIO_STATE_RUNNING);
 		SDL_PauseAudioDevice(device_, 0);
 		return PSYX_AUDIO_OK;

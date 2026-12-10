@@ -164,6 +164,7 @@ struct SPUVoiceState
     uint32_t ovrCount;         // samples available in ovrPcm
     uint64_t ovrPos;           // 16.16 cursor into ovrPcm
     uint32_t ovrStep;          // 16.16 source samples per emitted sample (rate latch)
+    bool     ovrLoop;          // true if the underlying ADPCM stream had Loop End+Repeat
 
     // 4-tap history window consumed by the Gaussian interpolator, in the
     // order the documented formula expects: [0]=new,[1]=old,[2]=older,[3]=oldest.

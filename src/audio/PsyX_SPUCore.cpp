@@ -623,6 +623,7 @@ void SPUCore::KeyOnVoice(SPUVoiceState& v, int voiceIndex)
     v.ovrCount = 0;
     v.ovrPos = 0;
     v.ovrStep = 0x10000u;
+    v.ovrLoop = false;
     {
         const short* modPcm = nullptr;
         int modCount = 0;
@@ -632,25 +633,6 @@ void SPUCore::KeyOnVoice(SPUVoiceState& v, int voiceIndex)
             g_PsyX_SfxOverride(static_cast<int>(v.attr.addr), &modPcm, &modCount, &modRate) &&
             modCount > 0 && modPcm != nullptr)
         {
-            // A replacement whose rate is KNOWN plays at the rate it was AUTHORED
-            // at. A voice consumes decoded samples at (pitch/4096) per 44.1kHz
-            // tick, so advancing the source by rate*4096/(44100*pitch) per emitted
-            // sample lands it at its own rate for this Key On. Pitch the game
-            // applies later still scales relative to that latch, so a modulated
-            // sound keeps its modulation -- the same contract the OpenAL path
-            // documents.
-            //
-            // An UNKNOWN rate (modRate 0) falls back to native semantics instead:
-            // one source sample per (pitch/4096) tick, exactly what the original
-            // ADPCM at this address would have done. That is every sample lifted
-            // out of a whole-bank SND/<BANK>.VAB replacement -- ADPCM carries no
-            // rate, so the registry reports 0 and the game's own pitch is the only
-            // thing that knows how fast the sound should run. Latching a 44100
-            // baseline there played such a bank at a flat 44.1kHz however low the
-            // game keyed it, which is what broke the replaced weapon sounds:
-            // PISTOL and SHOTGUN are whole-bank mods. The OpenAL path draws the
-            // same line -- overridePitchBase stays 0 unless modRate > 0, leaving
-            // plain pitch/4096 semantics in place.
             uint64_t step = 0x10000ull;
 
             if (modRate > 0 && v.attr.pitch > 0)
@@ -664,9 +646,24 @@ void SPUCore::KeyOnVoice(SPUVoiceState& v, int voiceIndex)
             if (step == 0) step = 1;
             if (step > 0xFFFFFFFFull) step = 0xFFFFFFFFull;
 
+            /* Inspect the original ADPCM stream's terminating block flags so
+             * replacing a looping ambient sound keeps looping rather than
+             * stopping dead at the end of modPcm. */
+            bool origLoops = false;
+            for (uint32_t scan = v.curAddr; scan + kAdpcmBlockBytes <= kSpuRamSize; scan += kAdpcmBlockBytes)
+            {
+                const uint8_t flags = m_ram[scan + 1];
+                if (flags & 0x1u)
+                {
+                    origLoops = (flags & 0x2u) != 0;
+                    break;
+                }
+            }
+
             v.ovrPcm = reinterpret_cast<const int16_t*>(modPcm);
             v.ovrCount = static_cast<uint32_t>(modCount);
             v.ovrStep = static_cast<uint32_t>(step);
+            v.ovrLoop = origLoops;
         }
     }
     if (voiceIndex >= 0 && voiceIndex < kNumVoices)
@@ -799,7 +796,8 @@ void SPUCore::SetReverbMasterEnable(bool enable)
 {
     m_reverbMasterEnable = enable;
     m_reverb.SetMasterEnable(enable);
-    m_idealReverb.SetMasterEnable(enable);
+    const int mode = m_reverbAttr.mode & 0xFF;
+    m_idealReverb.SetMasterEnable(enable && mode != static_cast<int>(PsyX_IdealReverb::PresetId::Off));
     PsyX_ReferenceReverb::PsyQParameters reference{};
     reference.mode = m_reverbAttr.mode;
     reference.depthLeft = m_reverbAttr.depth.left;
@@ -820,8 +818,13 @@ void SPUCore::SetReverbModeParam(const SpuReverbAttr& attr)
         {
             PsyX_SPUReverb::PresetId presetId = static_cast<PsyX_SPUReverb::PresetId>(mode);
             const PsyX_SPUReverb::Preset& preset = PsyX_SPUReverb::GetPreset(presetId);
+            const uint16_t mBaseRaw = static_cast<uint16_t>((kSpuRamSize - preset.workAreaBytes) / 8u);
             m_reverb.LoadPreset(presetId);
-            m_reverb.SetBaseAddress(static_cast<uint16_t>((kSpuRamSize - preset.workAreaBytes) / 8u));
+            m_reverb.SetBaseAddress(mBaseRaw);
+            m_idealReverb.LoadPreset(static_cast<PsyX_IdealReverb::PresetId>(mode));
+            m_idealReverb.SetBaseAddress(mBaseRaw);
+            m_idealReverb.SetMasterEnable(
+                m_reverbMasterEnable && mode != static_cast<int>(PsyX_IdealReverb::PresetId::Off));
             // The reverb writes [kSpuRamSize - workAreaBytes, kSpuRamSize) every
             // tick, so the allocator must stop below it or a sample allocated up
             // there is overwritten with reverb state. PsyQ does this via
@@ -835,19 +838,18 @@ void SPUCore::SetReverbModeParam(const SpuReverbAttr& attr)
     if (attr.mask & SPU_REV_DEPTHR)
         m_reverbAttr.depth.right = attr.depth.right;
     if (attr.mask & (SPU_REV_DEPTHL | SPU_REV_DEPTHR))
+    {
         m_reverb.SetOutputVolume(m_reverbAttr.depth.left, m_reverbAttr.depth.right);
+        /* Only update IdealReverb depth here; do NOT call SetPsyQParameters()
+         * on depth-only ramps because SetPsyQParameters() re-writes mBASE and
+         * resets m_currentAddress every tick during BGM reverb fades. */
+        m_idealReverb.SetOutputDepth(m_reverbAttr.depth.left, m_reverbAttr.depth.right);
+    }
     if (attr.mask & SPU_REV_DELAYTIME)
         m_reverbAttr.delay = attr.delay;
     if (attr.mask & SPU_REV_FEEDBACK)
         m_reverbAttr.feedback = attr.feedback;
     m_reverbAttr.mask |= attr.mask;
-
-    PsyX_IdealReverb::PsyQParameters ideal{};
-    ideal.mode = m_reverbAttr.mode;
-    ideal.depthLeft = m_reverbAttr.depth.left;
-    ideal.depthRight = m_reverbAttr.depth.right;
-    ideal.enabled = m_reverbMasterEnable;
-    m_idealReverb.SetPsyQParameters(ideal);
 
     PsyX_ReferenceReverb::PsyQParameters reference{};
     reference.mode = m_reverbAttr.mode;
@@ -1041,30 +1043,43 @@ void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex)
     if (v.ovrPcm != nullptr)
     {
         // Replaced sample: fill the block from PC-owned PCM rather than decoding
-        // the ADPCM at curAddr. Nothing downstream changes.
+        // the ADPCM at curAddr. Linearly interpolate across ovrPos so high-rate
+        // WAV replacements over low-pitch samples don't suffer nearest-neighbor
+        // aliasing, and wrap cleanly if the original ADPCM stream looped.
         bool ended = false;
+        const uint64_t countQ16 = static_cast<uint64_t>(v.ovrCount) << 16;
 
         for (int i = 0; i < kAdpcmBlockSamples; ++i)
         {
-            const uint32_t idx = static_cast<uint32_t>(v.ovrPos >> 16);
+            if (v.ovrLoop && countQ16 > 0 && v.ovrPos >= countQ16)
+            {
+                v.ovrPos %= countQ16;
+                v.reachedLoopEnd = true;
+            }
 
+            const uint32_t idx = static_cast<uint32_t>(v.ovrPos >> 16);
             if (idx >= v.ovrCount)
             {
                 v.blockSamples[i] = 0;
                 ended = true;
                 continue;
             }
-            v.blockSamples[i] = v.ovrPcm[idx];
+            const uint32_t frac = static_cast<uint32_t>(v.ovrPos & 0xFFFFu);
+            const int32_t s0 = v.ovrPcm[idx];
+            uint32_t nextIdx = idx + 1u;
+            if (nextIdx >= v.ovrCount)
+                nextIdx = v.ovrLoop ? 0u : idx;
+            const int32_t s1 = v.ovrPcm[nextIdx];
+            v.blockSamples[i] = static_cast<int16_t>(s0 + (((s1 - s0) * static_cast<int32_t>(frac)) >> 16));
             v.ovrPos += v.ovrStep;
         }
 
         v.blockSamplePos = 0;
         v.blockValid = true;
 
-        // Running out ends the voice the way a final block carrying End+Mute
-        // does, so it releases instead of falling back into the original ADPCM
-        // at the repeat address. Clearing the pointer means the block decoded
-        // after the release is the real (silent, enveloped-off) data again.
+        // Running out on a one-shot ends the voice the way a final block
+        // carrying End+Mute does, so it releases instead of falling back into
+        // the original ADPCM at the repeat address.
         v.blockLoopEnd = ended;
         v.forceReleaseOnBlockEnd = ended;
         if (ended)
@@ -1072,6 +1087,8 @@ void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex)
             v.reachedLoopEnd = true;
             v.ovrPcm = nullptr;
         }
+        if (m_renderer == RendererMode::Reference && voiceIndex >= 0 && voiceIndex < kNumVoices)
+            m_referenceVoices[voiceIndex].resampler.PushSamples(v.blockSamples, kAdpcmBlockSamples);
         return;
     }
 

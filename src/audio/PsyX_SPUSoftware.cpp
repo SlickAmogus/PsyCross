@@ -39,6 +39,8 @@ SDL_mutex* g_spuMutex = nullptr;
 bool g_initialized = false;
 PsyXAudioConfig g_audioConfig{};
 bool g_audioConfigured = false;
+int  g_requestedRate = 0;
+bool g_requestedBitPerfect = false;
 bool g_xaPaused = false;
 PsyX::RendererMode g_renderer = PsyX::RendererMode::Exact;
 PsyX::ClipMode g_clipMode = PsyX::ClipMode::None;
@@ -171,6 +173,74 @@ PsyX::TransferMode ToTransferMode(int mode)
 {
     return mode == SPU_TRANSFER_BY_IO ? PsyX::TransferMode::ManualWrite : PsyX::TransferMode::DmaWrite;
 }
+
+bool ApplyOutputAndRendererConfig()
+{
+    EnsureConfig();
+    if (g_renderer != PsyX::RendererMode::Exact && g_requestedBitPerfect)
+    {
+        g_rendererConfigValid = false;
+        return false;
+    }
+    if (g_renderer != PsyX::RendererMode::Reference && g_requestedRate == 352800)
+    {
+        g_rendererConfigValid = false;
+        return false;
+    }
+
+    if (g_requestedRate == 0)
+    {
+        if (g_renderer == PsyX::RendererMode::Exact)
+        {
+            g_audioConfig.allowed_rate_mask = PSYX_AUDIO_RATE_44100;
+            g_audioConfig.flags = 0u;
+        }
+        else if (g_renderer == PsyX::RendererMode::Ideal)
+        {
+            g_audioConfig.allowed_rate_mask =
+                PSYX_AUDIO_RATE_44100 | PSYX_AUDIO_RATE_88200 | PSYX_AUDIO_RATE_176400;
+            g_audioConfig.flags = PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION;
+        }
+        else
+        {
+            g_audioConfig.allowed_rate_mask =
+                PSYX_AUDIO_RATE_44100 | PSYX_AUDIO_RATE_88200 |
+                PSYX_AUDIO_RATE_176400 | PSYX_AUDIO_RATE_352800;
+            g_audioConfig.flags = PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION;
+        }
+    }
+    else
+    {
+        g_audioConfig.allowed_rate_mask =
+            g_requestedRate == 88200 ? PSYX_AUDIO_RATE_88200 :
+            g_requestedRate == 352800 ? PSYX_AUDIO_RATE_352800 :
+            g_requestedRate == 176400 ? PSYX_AUDIO_RATE_176400 : PSYX_AUDIO_RATE_44100;
+        g_audioConfig.flags = g_requestedRate == 44100 ? 0u :
+            static_cast<uint32_t>(PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION);
+    }
+
+    if (g_requestedBitPerfect)
+        g_audioConfig.flags |= PSYX_AUDIO_FLAG_REQUIRE_BIT_PERFECT;
+
+    if (g_renderer != PsyX::RendererMode::Exact)
+    {
+        g_audioConfig.flags |= PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION |
+            PSYX_AUDIO_FLAG_ALLOW_SHARED_FLOAT;
+        g_audioConfig.allowed_container_mask =
+            PSYX_AUDIO_CONTAINER_S16 | PSYX_AUDIO_CONTAINER_S24 |
+            PSYX_AUDIO_CONTAINER_S24_IN_32 | PSYX_AUDIO_CONTAINER_S32 |
+            PSYX_AUDIO_CONTAINER_F32;
+    }
+    else
+    {
+        g_audioConfig.allowed_container_mask =
+            PSYX_AUDIO_CONTAINER_S16 | PSYX_AUDIO_CONTAINER_S24 |
+            PSYX_AUDIO_CONTAINER_S24_IN_32 | PSYX_AUDIO_CONTAINER_S32;
+    }
+
+    g_rendererConfigValid = true;
+    return true;
+}
 }
 
 extern "C"
@@ -181,14 +251,10 @@ PSX_API_EXPORT void PsyX_SPUAL_ConfigureOutput(int backend, int mode, int rate, 
     EnsureConfig();
     g_audioConfig.backend = static_cast<PsyXAudioBackend>(backend);
     g_audioConfig.mode = static_cast<PsyXAudioMode>(mode);
-    g_audioConfig.allowed_rate_mask =
-        rate == 88200 ? PSYX_AUDIO_RATE_88200 :
-        rate == 352800 ? PSYX_AUDIO_RATE_352800 :
-        rate == 176400 ? PSYX_AUDIO_RATE_176400 : PSYX_AUDIO_RATE_44100;
-    g_audioConfig.flags = rate == 44100 ? 0u :
-        static_cast<uint32_t>(PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION);
-    if (bitPerfect)
-        g_audioConfig.flags |= PSYX_AUDIO_FLAG_REQUIRE_BIT_PERFECT;
+    g_requestedRate =
+        (rate == 44100 || rate == 88200 || rate == 176400 || rate == 352800) ? rate : 0;
+    g_requestedBitPerfect = bitPerfect != 0;
+    ApplyOutputAndRendererConfig();
 }
 
 /* Spatial output opt-in, set before SpuInit. speakers mirrors
@@ -210,39 +276,17 @@ PSX_API_EXPORT int PsyX_SPUAL_ConfigureRenderer(
         g_rendererConfigValid = false;
         return 0;
     }
-    EnsureConfig();
-    if (renderer != 0 && (g_audioConfig.flags & PSYX_AUDIO_FLAG_REQUIRE_BIT_PERFECT) != 0)
-    {
-        g_rendererConfigValid = false;
-        return 0;
-    }
-    if (renderer == 0 &&
-        (g_audioConfig.allowed_rate_mask & PSYX_AUDIO_RATE_352800) != 0)
-    {
-        g_rendererConfigValid = false;
-        return 0;
-    }
-    if (renderer == 1 &&
-        (g_audioConfig.allowed_rate_mask & PSYX_AUDIO_RATE_352800) != 0)
-    {
-        g_rendererConfigValid = false;
-        return 0;
-    }
+    const PsyX::RendererMode previousRenderer = g_renderer;
     g_renderer = static_cast<PsyX::RendererMode>(renderer);
+    if (!ApplyOutputAndRendererConfig())
+    {
+        g_renderer = previousRenderer;
+        return 0;
+    }
     g_clipMode = static_cast<PsyX::ClipMode>(
         renderer == 1 ? idealClip : renderer == 2 ? referenceClip : 1);
     g_dither = referenceDither ? PSYX_AUDIO_DITHER_TPDF : PSYX_AUDIO_DITHER_NONE;
     g_spu().SetRenderer(g_renderer, g_clipMode);
-    if (g_renderer != PsyX::RendererMode::Exact)
-    {
-        g_audioConfig.flags |= PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION |
-            PSYX_AUDIO_FLAG_ALLOW_SHARED_FLOAT;
-        g_audioConfig.allowed_container_mask =
-            PSYX_AUDIO_CONTAINER_S16 | PSYX_AUDIO_CONTAINER_S24 |
-            PSYX_AUDIO_CONTAINER_S24_IN_32 | PSYX_AUDIO_CONTAINER_S32 |
-            PSYX_AUDIO_CONTAINER_F32;
-    }
-    g_rendererConfigValid = true;
     return 1;
 }
 

@@ -405,17 +405,12 @@ void HalfBandDecimator::BuildCoefficients(Coefficients& coefficients)
 
 const HalfBandDecimator::Coefficients& HalfBandDecimator::GetCoefficients()
 {
-    // Process-wide, lazily-built, shared cache - same function-local
-    // static "exactly-once construction" idiom as
-    // ReferenceResampler::GetBank() (coefficients are a pure function of
-    // the fixed nc==0.5 design, with no per-instance state).
-    static Coefficients coefficients;
-    static bool built = false;
-    if (!built)
-    {
-        BuildCoefficients(coefficients);
-        built = true;
-    }
+    // Process-wide, lazily-built, thread-safe shared cache (C++11 magic static).
+    static const Coefficients coefficients = [] {
+        Coefficients built{};
+        BuildCoefficients(built);
+        return built;
+    }();
     return coefficients;
 }
 
