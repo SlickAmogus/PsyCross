@@ -40,7 +40,6 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include <deque>
 #include <memory>
 #include <vector>
 
@@ -492,9 +491,61 @@ private:
     uint32_t m_xaMasterGainQ16;
     double m_xaMasterGain;
     struct CdFrame { int16_t l, r; };
-    std::deque<CdFrame> m_cdQueue;
     struct CdFrameDouble { double l, r; };
-    std::deque<CdFrameDouble> m_cdQueueDouble;
+
+    /* Bounded power-of-two circular queue for CD/XA ingress frames: avoids
+     * std::deque heap chunk allocations on the audio thread and bounds memory
+     * if frames are pushed while m_cdEnable is false. */
+    template <typename T, size_t InitialCap, size_t MaxCap>
+    struct CdRing
+    {
+        std::vector<T> buf;
+        size_t head = 0;
+        size_t count = 0;
+
+        bool empty() const { return count == 0; }
+        size_t size() const { return count; }
+        void clear() { head = 0; count = 0; }
+
+        void push_back(const T& item)
+        {
+            if (buf.empty())
+                buf.resize(InitialCap);
+            if (count == buf.size())
+            {
+                if (buf.size() < MaxCap)
+                {
+                    const size_t newCap = buf.size() << 1u;
+                    std::vector<T> next(newCap);
+                    const size_t mask = buf.size() - 1u;
+                    for (size_t i = 0; i < count; ++i)
+                        next[i] = buf[(head + i) & mask];
+                    buf.swap(next);
+                    head = 0;
+                }
+                else
+                {
+                    /* Drop oldest frame once capped to prevent unbounded growth. */
+                    head = (head + 1u) & (buf.size() - 1u);
+                    --count;
+                }
+            }
+            const size_t mask = buf.size() - 1u;
+            buf[(head + count) & mask] = item;
+            ++count;
+        }
+
+        T pop_front_val()
+        {
+            const T item = buf[head];
+            head = (head + 1u) & (buf.size() - 1u);
+            --count;
+            return item;
+        }
+    };
+
+    CdRing<CdFrame, 4096u, 65536u> m_cdQueue;
+    CdRing<CdFrameDouble, 4096u, 262144u> m_cdQueueDouble;
 
     struct ReferenceVoiceState
     {

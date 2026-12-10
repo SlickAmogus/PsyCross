@@ -327,47 +327,13 @@ void ReferenceResampler::ProcessBlockInt64(uint64_t constantStep, size_t count, 
 
 HalfBandDecimator::HalfBandDecimator()
 {
+    Reset();
 }
 
 void HalfBandDecimator::Reset()
 {
-    m_history.clear();
-    m_historyStart = 0;
+    std::fill(std::begin(m_ring), std::end(m_ring), 0.0);
     m_inputCount = 0;
-}
-
-double HalfBandDecimator::SampleAt(int64_t absoluteIndex) const
-{
-    // Same deterministic zero-padding convention as
-    // ReferenceResampler::SampleAt() - before the start of the stream or
-    // beyond what has been pushed so far reads as silence.
-    if (absoluteIndex < m_historyStart)
-        return 0.0;
-    const int64_t rel = absoluteIndex - m_historyStart;
-    if (rel >= static_cast<int64_t>(m_history.size()))
-        return 0.0;
-    return m_history[static_cast<size_t>(rel)];
-}
-
-void HalfBandDecimator::TrimHistory()
-{
-    // The oldest index this or any future call could still read is
-    // (newest - 2*kMaxOffset): Process() centers its filter window
-    // kMaxOffset behind the newest pushed sample, and reaches another
-    // kMaxOffset further back from that center.
-    const int64_t newest = m_inputCount - 1;
-    const int64_t keepFrom = newest - 2 * kMaxOffset;
-    if (keepFrom > m_historyStart)
-    {
-        int64_t drop = keepFrom - m_historyStart;
-        if (drop > static_cast<int64_t>(m_history.size()))
-            drop = static_cast<int64_t>(m_history.size());
-        if (drop > 0)
-        {
-            m_history.erase(m_history.begin(), m_history.begin() + static_cast<size_t>(drop));
-            m_historyStart += drop;
-        }
-    }
 }
 
 void HalfBandDecimator::BuildCoefficients(Coefficients& coefficients)
@@ -416,22 +382,38 @@ const HalfBandDecimator::Coefficients& HalfBandDecimator::GetCoefficients()
 
 double HalfBandDecimator::Process(double in0, double in1)
 {
-    m_history.push_back(in0);
-    m_history.push_back(in1);
+    m_ring[static_cast<size_t>(m_inputCount) & kRingMask] = in0;
+    m_ring[static_cast<size_t>(m_inputCount + 1) & kRingMask] = in1;
     m_inputCount += 2;
 
     const int64_t newest = m_inputCount - 1; // absolute index of in1
     const int64_t center = newest - kMaxOffset;
-
     const Coefficients& c = GetCoefficients();
-    double acc = c.center * SampleAt(center);
+
+    if (center >= kMaxOffset)
+    {
+        const size_t cIdx = static_cast<size_t>(center);
+        double acc = c.center * m_ring[cIdx & kRingMask];
+        for (int k = 0; k < kSideTaps; ++k)
+        {
+            const size_t offset = static_cast<size_t>(2 * k + 1);
+            acc += c.side[k] *
+                (m_ring[(cIdx - offset) & kRingMask] + m_ring[(cIdx + offset) & kRingMask]);
+        }
+        return acc;
+    }
+
+    auto safeAt = [this](int64_t idx) -> double {
+        if (idx < 0 || idx >= m_inputCount)
+            return 0.0;
+        return m_ring[static_cast<size_t>(idx) & kRingMask];
+    };
+    double acc = c.center * safeAt(center);
     for (int k = 0; k < kSideTaps; ++k)
     {
         const int64_t offset = 2 * k + 1;
-        acc += c.side[k] * (SampleAt(center - offset) + SampleAt(center + offset));
+        acc += c.side[k] * (safeAt(center - offset) + safeAt(center + offset));
     }
-
-    TrimHistory();
     return acc;
 }
 

@@ -1630,10 +1630,7 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
         {
             CdFrame cd = { 0, 0 };
             if (!m_cdQueue.empty())
-            {
-                cd = m_cdQueue.front();
-                m_cdQueue.pop_front();
-            }
+                cd = m_cdQueue.pop_front_val();
             const int32_t xaL = static_cast<int32_t>(
                 (static_cast<int64_t>(cd.l) * m_xaMasterGainQ16) >> 16);
             const int32_t xaR = static_cast<int32_t>(
@@ -1833,8 +1830,7 @@ void SPUCore::BeginHighRateLogicalFrame()
     m_highRateCdL = m_highRateCdR = 0.0;
     if (m_renderer == RendererMode::Ideal && m_cdEnable && !m_cdQueue.empty())
     {
-        const CdFrame cd = m_cdQueue.front();
-        m_cdQueue.pop_front();
+        const CdFrame cd = m_cdQueue.pop_front_val();
         m_highRateCdL = cd.l;
         m_highRateCdR = cd.r;
     }
@@ -1923,8 +1919,7 @@ void SPUCore::RenderHighRateSubframe(double* left, double* right)
         {
             if (!m_cdQueueDouble.empty())
             {
-                const CdFrameDouble cd = m_cdQueueDouble.front();
-                m_cdQueueDouble.pop_front();
+                const CdFrameDouble cd = m_cdQueueDouble.pop_front_val();
                 cdL = cd.l;
                 cdR = cd.r;
             }

@@ -280,6 +280,9 @@ public:
     double Process(double in0, double in1);
 
 private:
+    static const int kRingSize = 64; // > 2*kMaxOffset+1 (63), power-of-two
+    static const int kRingMask = kRingSize - 1;
+
     struct Coefficients
     {
         double center;
@@ -288,12 +291,8 @@ private:
     static const Coefficients& GetCoefficients();
     static void                BuildCoefficients(Coefficients& coefficients);
 
-    double SampleAt(int64_t absoluteIndex) const;
-    void   TrimHistory();
-
-    std::vector<double> m_history;
-    int64_t m_historyStart = 0; // absolute sample index of m_history[0]
-    int64_t m_inputCount   = 0; // total samples ever pushed via Process()
+    double m_ring[kRingSize]{};
+    int64_t m_inputCount = 0; // total samples ever pushed via Process()
 };
 
 // Cascades 0-3 HalfBandDecimator stereo stages to step the Reference
