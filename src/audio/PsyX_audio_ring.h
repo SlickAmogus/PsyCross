@@ -19,7 +19,8 @@ class CanonicalRing
 {
 public:
 	explicit CanonicalRing(size_t capacity)
-		: frames_(std::max<size_t>(capacity, 2)),
+		: frames_(nextPowerOfTwo(std::max<size_t>(capacity, 2))),
+		  mask_(frames_.size() - 1),
 		  read_(0),
 		  write_(0),
 		  size_(0)
@@ -36,7 +37,7 @@ public:
 		for (size_t i = 0; i < accepted; ++i)
 		{
 			frames_[write_] = source[i];
-			write_ = (write_ + 1) % frames_.size();
+			write_ = (write_ + 1) & mask_;
 		}
 		size_ += accepted;
 		return accepted;
@@ -50,7 +51,7 @@ public:
 			frames_[write_] = StereoFrame{
 				static_cast<double>(source[i * 2]),
 				static_cast<double>(source[i * 2 + 1])};
-			write_ = (write_ + 1) % frames_.size();
+			write_ = (write_ + 1) & mask_;
 		}
 		size_ += accepted;
 		return accepted;
@@ -62,7 +63,7 @@ public:
 		for (size_t i = 0; i < accepted; ++i)
 		{
 			frames_[write_] = StereoFrame{source[i * 2], source[i * 2 + 1]};
-			write_ = (write_ + 1) % frames_.size();
+			write_ = (write_ + 1) & mask_;
 		}
 		size_ += accepted;
 		return accepted;
@@ -73,7 +74,7 @@ public:
 		if (size_ == 0)
 			return false;
 		frame = frames_[read_];
-		read_ = (read_ + 1) % frames_.size();
+		read_ = (read_ + 1) & mask_;
 		--size_;
 		return true;
 	}
@@ -86,7 +87,16 @@ public:
 	}
 
 private:
+	static size_t nextPowerOfTwo(size_t value)
+	{
+		size_t p = 2;
+		while (p < value && (p << 1) != 0)
+			p <<= 1;
+		return p;
+	}
+
 	std::vector<StereoFrame> frames_;
+	size_t mask_;
 	size_t read_;
 	size_t write_;
 	size_t size_;

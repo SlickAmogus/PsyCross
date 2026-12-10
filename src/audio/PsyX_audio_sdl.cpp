@@ -94,27 +94,34 @@ public:
 			return PSYX_AUDIO_ERROR_UNSUPPORTED_FORMAT;
 		}
 
-		const uint32_t sourceMultiplier =
-			renderCallbackFloat64_ ? (sourceRate_ / outputRate_) : 1u;
-		const uint32_t bufferSourceFrames =
-			static_cast<uint32_t>(obtained.samples) * sourceMultiplier;
-		const uint32_t effectiveRingFrames = std::max<uint32_t>(
-			params.config.ring_capacity_frames,
-			bufferSourceFrames * 2u + 1u);
-		pump_ = std::make_unique<RenderPump>(
-			effectiveRingFrames,
-			renderCallback_,
-			renderCallbackFloat64_,
-			renderUser_,
-			sourceRate_,
-			*shared_);
-		packer_ = std::make_unique<OutputPacker>(
-			*pump_, PackedFormat::S16, outputRate_, dither_);
-		const uint32_t maxLeadOutputFrames =
-			(effectiveRingFrames / 2u) / sourceMultiplier;
-		targetLeadFrames_ = std::min<uint32_t>(
-			maxLeadOutputFrames,
-			std::max<uint32_t>(obtained.samples, 256u));
+		directS16_ = (!renderCallbackFloat64_ &&
+			renderCallback_ != nullptr &&
+			outputRate_ == sourceRate_ &&
+			dither_ == PSYX_AUDIO_DITHER_NONE);
+		if (!directS16_)
+		{
+			const uint32_t sourceMultiplier =
+				renderCallbackFloat64_ ? (sourceRate_ / outputRate_) : 1u;
+			const uint32_t bufferSourceFrames =
+				static_cast<uint32_t>(obtained.samples) * sourceMultiplier;
+			const uint32_t effectiveRingFrames = std::max<uint32_t>(
+				params.config.ring_capacity_frames,
+				bufferSourceFrames * 2u + 1u);
+			pump_ = std::make_unique<RenderPump>(
+				effectiveRingFrames,
+				renderCallback_,
+				renderCallbackFloat64_,
+				renderUser_,
+				sourceRate_,
+				*shared_);
+			packer_ = std::make_unique<OutputPacker>(
+				*pump_, PackedFormat::S16, outputRate_, dither_);
+			const uint32_t maxLeadOutputFrames =
+				(effectiveRingFrames / 2u) / sourceMultiplier;
+			targetLeadFrames_ = std::min<uint32_t>(
+				maxLeadOutputFrames,
+				std::max<uint32_t>(obtained.samples, 256u));
+		}
 		stopping_.store(false, std::memory_order_release);
 
 		shared_->setOpened(
@@ -130,7 +137,8 @@ public:
 			deviceName ? deviceName : "",
 			deviceName ? deviceName : "SDL default output");
 		shared_->setState(PSYX_AUDIO_STATE_PRIMING);
-		pump_->fillTo(packer_->sourceFramesNeeded(targetLeadFrames_));
+		if (!directS16_)
+			pump_->fillTo(packer_->sourceFramesNeeded(targetLeadFrames_));
 		shared_->setState(PSYX_AUDIO_STATE_RUNNING);
 		SDL_PauseAudioDevice(device_, 0);
 		return PSYX_AUDIO_OK;
@@ -170,18 +178,44 @@ private:
 
 	void render(Uint8* stream, int length)
 	{
-		if (stopping_.load(std::memory_order_acquire) || !pump_ || !packer_)
+		if (stopping_.load(std::memory_order_acquire) || length <= 0)
 		{
 			std::memset(stream, 0, static_cast<size_t>(std::max(length, 0)));
 			return;
 		}
 
 		const uint32_t frames = static_cast<uint32_t>(length) / 4u;
-		const uint64_t target =
-			pump_->consumedFrames() +
-			packer_->sourceFramesNeeded(frames + targetLeadFrames_);
-		pump_->fillTo(target);
-		packer_->pack(stream, frames);
+		if (directS16_)
+		{
+			/* Direct 1:1 44.1 kHz S16 fast path: render straight into SDL's
+			 * callback buffer without double conversion, ring copies, or extra
+			 * lead-buffer latency. */
+			uint32_t rendered = renderCallback_(
+				renderUser_, reinterpret_cast<int16_t*>(stream), frames);
+			rendered = std::min(rendered, frames);
+			if (rendered < frames)
+			{
+				std::memset(
+					stream + static_cast<size_t>(rendered) * 4u,
+					0,
+					static_cast<size_t>(frames - rendered) * 4u);
+				shared_->underrunFrames.fetch_add(frames - rendered, std::memory_order_relaxed);
+			}
+			shared_->canonicalFramesRendered.fetch_add(rendered, std::memory_order_relaxed);
+		}
+		else
+		{
+			if (!pump_ || !packer_)
+			{
+				std::memset(stream, 0, static_cast<size_t>(length));
+				return;
+			}
+			const uint64_t target =
+				pump_->consumedFrames() +
+				packer_->sourceFramesNeeded(frames + targetLeadFrames_);
+			pump_->fillTo(target);
+			packer_->pack(stream, frames);
+		}
 		const size_t writtenBytes = static_cast<size_t>(frames) * 4u;
 		if (writtenBytes < static_cast<size_t>(length))
 			std::memset(stream + writtenBytes, 0, static_cast<size_t>(length) - writtenBytes);
@@ -208,6 +242,7 @@ private:
 	uint32_t outputRate_ = 44100;
 	PsyXAudioDither dither_ = PSYX_AUDIO_DITHER_NONE;
 	uint32_t targetLeadFrames_ = 0;
+	bool directS16_ = false;
 	std::unique_ptr<RenderPump> pump_;
 	std::unique_ptr<OutputPacker> packer_;
 };

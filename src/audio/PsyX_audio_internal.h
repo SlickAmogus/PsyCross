@@ -244,6 +244,25 @@ public:
 
 	void pack(uint8_t* output, uint32_t outputFrames)
 	{
+		/* Fast path for exact int16_t source -> S16 output without dither:
+		 * skips per-sample std::isfinite + std::llround round-trip. */
+		if (!pump_.isFloat64() && !dither_ && format_ == PackedFormat::S16)
+		{
+			int16_t* out16 = reinterpret_cast<int16_t*>(output);
+			for (uint32_t i = 0; i < outputFrames; ++i)
+			{
+				if (repeatsLeft_ == 0)
+				{
+					current_ = pump_.consume();
+					repeatsLeft_ = multiplier_;
+				}
+				out16[i * 2 + 0] = static_cast<int16_t>(current_.left);
+				out16[i * 2 + 1] = static_cast<int16_t>(current_.right);
+				--repeatsLeft_;
+			}
+			return;
+		}
+
 		const uint32_t stride = bytesPerFrame(format_);
 		for (uint32_t i = 0; i < outputFrames; ++i)
 		{

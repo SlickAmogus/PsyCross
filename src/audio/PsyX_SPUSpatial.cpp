@@ -465,7 +465,7 @@ int SDLCALL PumpThread(void*)
 
             if (g_directFreeCount == 0)
             {
-                SDL_Delay(2);
+                SDL_Delay(5);
                 continue;
             }
 
@@ -506,7 +506,7 @@ int SDLCALL PumpThread(void*)
 
         if (freeMin == 0)
         {
-            SDL_Delay(2);
+            SDL_Delay(5);
             continue;
         }
 
