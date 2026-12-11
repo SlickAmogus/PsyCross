@@ -7044,6 +7044,8 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 /* PC port: post-process the composed backbuffer in place. Resolves the (possibly
  * multisample) default framebuffer into a single-sample texture, then redraws it
  * full-screen through the selected look. No-op when g_cfg_postProcess <= 0. */
+#include "PsyX_postport.inc"
+
 extern "C" int GR_RaWanted(void);
 extern "C" GLuint GR_RaRun(GLuint srcTex, GLuint srcFbo, int w, int h);
 
@@ -7054,7 +7056,7 @@ void GR_PostProcess(void)
 	const int bcsActive = GR_ImageAdjustActive() &&
 	                      ((g_cfg_brightness != 1.0f) || (g_cfg_contrast != 1.0f) ||
 	                       (g_cfg_saturation != 1.0f) || (g_cfg_calibBar != 0));
-	const int raWanted = GR_RaWanted();
+	const int raWanted = GR_RaWanted() || GR_PortWanted();
 
 	if (g_cfg_postProcess <= 0 && g_cfg_tonemap <= 0 && !bcsActive && !raWanted)
 		return;
@@ -7086,7 +7088,8 @@ void GR_PostProcess(void)
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_postFBO);
 			glBlitFramebuffer(0, 0, g_windowWidth, g_windowHeight, 0, 0, g_postW, g_postH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		}
-		raOut = GR_RaRun(g_postTex, g_postFBO, g_postW, g_postH);
+		raOut = GR_RaWanted() ? GR_RaRun(g_postTex, g_postFBO, g_postW, g_postH)
+		                      : GR_PortRun(g_postTex, g_postFBO, g_postW, g_postH);
 		/* The chain sets the viewport and binds its own textures on the
 		 * units the renderer only re-binds when these say it must. */
 		GR_InvalidateViewScissorCache();
@@ -7110,6 +7113,8 @@ void GR_PostProcess(void)
 #else  /* !PSYX_HAS_POSTPROCESS */
 void GR_InitPostProcess(void) {}
 void GR_PostProcess(void) {}
+extern "C" void GR_PortSetLook(int, int) {}
+extern "C" void GR_PortParamSet(int, float) {}
 #endif
 
 /* ------------------------------------------------------------------------
