@@ -252,6 +252,21 @@ extern void PsyX_PpLitPrim(const void* prim, int kind, const float* n);
  * the light and a 0..1 strength. 0 strength leaves the lighting untouched. */
 extern float						g_PsyX_HeroLight[4];
 
+/* Extra lights for the frame, in view space (the units of the GTE view-space
+ * capture). A lamp lights what stands within its reach. A sun adds no light:
+ * pos is the unit direction toward it, reach its strength (0..1), and it only
+ * shows the relief and highlight of surfaces that carry PBR maps. The list is
+ * kept until the next call; count 0 turns them off. */
+#define PSYX_XLIGHT_MAX 8
+typedef struct PsyX_XLight
+{
+	float	pos[3];
+	float	reach;
+	float	color[3];
+	int		sun;
+} PsyX_XLight;
+extern void PsyX_SetExtraLights(const PsyX_XLight* lights, int count);
+
 /* Optional per-sound sample replacement. A voice plays from an SPU address; the
  * host may answer that address with its own PCM (any length or rate) instead of
  * the ADPCM resident there, which is how loose-file sound mods bypass both the
