@@ -1,0 +1,66 @@
+#version 460
+
+/* One direction of the filter over the flashlight's bounce light. A bounce
+ * is a few rays a pixel even after blending, so it is spread wide, along the
+ * surface it lands on only (taps are weighted by how close their view depth
+ * is to the centre's) and never across a reflective surface or a character,
+ * which take no bounce. Narrower where a pixel holds many blended frames. */
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_gbuf;
+layout(set = 0, binding = 1) uniform sampler2D u_in;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_out;
+layout(set = 0, binding = 3) uniform sampler2D u_frames;
+
+layout(push_constant) uniform Params
+{
+	ivec2 size;
+	ivec2 dir;
+	int   radius;
+	int   useFrames;
+} pc;
+
+bool TakesBounce(float a)
+{
+	return (a > 0.9 && a < 1.004) || a >= 8.0;
+}
+
+void main()
+{
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (px.x >= pc.size.x || px.y >= pc.size.y)
+		return;
+
+	vec4 g = texelFetch(u_gbuf, px, 0);
+	vec3 centre = texelFetch(u_in, px, 0).rgb;
+
+	if (!TakesBounce(g.a) || g.z <= 0.0)
+	{
+		imageStore(u_out, px, vec4(0.0));
+		return;
+	}
+
+	float keep = 1.0;
+	if (pc.useFrames != 0)
+		keep = mix(1.0, 0.5, clamp((texelFetch(u_frames, px, 0).r - 1.0) / 8.0, 0.0, 1.0));
+	int reach = max(int(float(pc.radius) * keep + 0.5), 1);
+	float sigma = max(float(reach) * 0.5, 0.5);
+	float zTol = 1.0 / (0.02 * g.z + 1.0);
+	vec3 sum = centre;
+	float wsum = 1.0;
+
+	for (int i = -reach; i <= reach; i++)
+	{
+		if (i == 0)
+			continue;
+		ivec2 q = clamp(px + pc.dir * i, ivec2(0), pc.size - 1);
+		vec4 gq = texelFetch(u_gbuf, q, 0);
+		if (!TakesBounce(gq.a))
+			continue;
+		float w = exp(-float(i * i) / (2.0 * sigma * sigma)) * exp(-abs(gq.z - g.z) * zTol);
+		sum += texelFetch(u_in, q, 0).rgb * w;
+		wsum += w;
+	}
+	imageStore(u_out, px, vec4(sum / wsum, 1.0));
+}
