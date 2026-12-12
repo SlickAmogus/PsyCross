@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <limits>
 #include <vector>
 
@@ -43,6 +42,55 @@ double Sinc(double x)
     return std::sin(angle) / angle;
 }
 
+std::vector<double> BuildCoefficientTable(uint32_t numerator)
+{
+    std::vector<double> coefficients(static_cast<size_t>(numerator) * kTaps);
+    const double windowDenominator = BesselI0(kKaiserBeta);
+
+    for (uint32_t phase = 0; phase < numerator; ++phase)
+    {
+        const double fraction =
+            static_cast<double>(phase) / static_cast<double>(numerator);
+        double sum = 0.0;
+        for (int tap = 0; tap < kTaps; ++tap)
+        {
+            const double offset = static_cast<double>(kFirstTap + tap);
+            const double distance = fraction - offset;
+            const double normalized = distance / 64.0;
+            double coefficient = 0.0;
+            if (std::abs(normalized) < 1.0)
+            {
+                const double window = BesselI0(
+                    kKaiserBeta * std::sqrt(1.0 - normalized * normalized)) /
+                    windowDenominator;
+                coefficient = 2.0 * kCutoff *
+                              Sinc(2.0 * kCutoff * distance) * window;
+            }
+            coefficients[static_cast<size_t>(phase) * kTaps + tap] = coefficient;
+            sum += coefficient;
+        }
+
+        const double invSum = 1.0 / sum;
+        for (int tap = 0; tap < kTaps; ++tap)
+            coefficients[static_cast<size_t>(phase) * kTaps + tap] *= invSum;
+    }
+    return coefficients;
+}
+
+/* Process-wide immutable coefficient tables (37800 Hz -> 28 phases, 18900 Hz ->
+ * 56 phases). Caching these statically avoids recomputing up to 7,168 BesselI0
+ * evaluations on every PsyX_ReferenceXA_Reset() between voice lines. */
+const double* CachedCoefficients(uint32_t numerator)
+{
+    if (numerator == 28u)
+    {
+        static const std::vector<double> kTable28 = BuildCoefficientTable(28u);
+        return kTable28.data();
+    }
+    static const std::vector<double> kTable56 = BuildCoefficientTable(56u);
+    return kTable56.data();
+}
+
 } // namespace
 
 struct PsyX_ReferenceXA
@@ -56,9 +104,14 @@ struct PsyX_ReferenceXA
     uint64_t pulledFrames = 0;
     uint64_t inputBase = 0;
     bool finished = false;
-    std::deque<StereoFrame> input;
-    std::deque<StereoFrame> output;
-    std::vector<double> coefficients;
+    const double* coefficients = nullptr;
+
+    /* Power-of-two circular input buffer (replaces std::deque so 128-tap
+     * convolution reads contiguous memory with zero per-sample heap churn). */
+    std::vector<StereoFrame> ring;
+    size_t ringMask = 0;
+    size_t ringHead = 0;
+    size_t ringCount = 0;
 };
 
 namespace {
@@ -80,38 +133,22 @@ uint64_t ExpectedFrames(const PsyX_ReferenceXA* src)
                src->denominator;
 }
 
-void BuildCoefficients(PsyX_ReferenceXA* src)
+void EnsureRingCapacity(PsyX_ReferenceXA* src, size_t needed)
 {
-    src->coefficients.resize(static_cast<size_t>(src->numerator) * kTaps);
-    const double windowDenominator = BesselI0(kKaiserBeta);
+    if (needed <= src->ring.size())
+        return;
 
-    for (uint32_t phase = 0; phase < src->numerator; ++phase)
-    {
-        const double fraction =
-            static_cast<double>(phase) / static_cast<double>(src->numerator);
-        double sum = 0.0;
-        for (int tap = 0; tap < kTaps; ++tap)
-        {
-            const double offset = static_cast<double>(kFirstTap + tap);
-            const double distance = fraction - offset;
-            const double normalized = distance / 64.0;
-            double coefficient = 0.0;
-            if (std::abs(normalized) < 1.0)
-            {
-                const double window = BesselI0(
-                    kKaiserBeta * std::sqrt(1.0 - normalized * normalized)) /
-                    windowDenominator;
-                coefficient = 2.0 * kCutoff *
-                              Sinc(2.0 * kCutoff * distance) * window;
-            }
-            src->coefficients[static_cast<size_t>(phase) * kTaps + tap] =
-                coefficient;
-            sum += coefficient;
-        }
+    size_t newCap = src->ring.empty() ? 4096u : src->ring.size();
+    while (newCap < needed)
+        newCap <<= 1u;
 
-        for (int tap = 0; tap < kTaps; ++tap)
-            src->coefficients[static_cast<size_t>(phase) * kTaps + tap] /= sum;
-    }
+    std::vector<StereoFrame> next(newCap);
+    for (size_t i = 0; i < src->ringCount; ++i)
+        next[i] = src->ring[(src->ringHead + i) & src->ringMask];
+
+    src->ring.swap(next);
+    src->ringMask = newCap - 1u;
+    src->ringHead = 0;
 }
 
 bool Configure(PsyX_ReferenceXA* src, uint32_t sourceRateHz, uint32_t channels)
@@ -124,16 +161,22 @@ bool Configure(PsyX_ReferenceXA* src, uint32_t sourceRateHz, uint32_t channels)
     src->sourceRateHz = sourceRateHz;
     src->channels = channels;
     src->numerator = sourceRateHz == 37800 ? 28u : 56u;
-    BuildCoefficients(src);
+    src->coefficients = CachedCoefficients(src->numerator);
     return true;
 }
 
-StereoFrame InputAt(const PsyX_ReferenceXA* src, int64_t index)
+inline StereoFrame InputAt(const PsyX_ReferenceXA* src, int64_t index)
 {
-    if (index < 0 || static_cast<uint64_t>(index) >= src->inputFrames)
+    if (index < 0 ||
+        static_cast<uint64_t>(index) < src->inputBase ||
+        static_cast<uint64_t>(index) >= src->inputFrames)
+    {
         return { 0.0, 0.0 };
+    }
     const uint64_t relative = static_cast<uint64_t>(index) - src->inputBase;
-    return src->input[static_cast<size_t>(relative)];
+    if (relative >= src->ringCount)
+        return { 0.0, 0.0 };
+    return src->ring[(src->ringHead + static_cast<size_t>(relative)) & src->ringMask];
 }
 
 void DiscardOldInput(PsyX_ReferenceXA* src)
@@ -145,10 +188,14 @@ void DiscardOldInput(PsyX_ReferenceXA* src)
         static_cast<int64_t>(center) + static_cast<int64_t>(kFirstTap);
     const uint64_t discardBefore =
         firstNeeded > 0 ? static_cast<uint64_t>(firstNeeded) : 0;
-    while (src->inputBase < discardBefore && !src->input.empty())
+    if (discardBefore > src->inputBase && src->ringCount > 0)
     {
-        src->input.pop_front();
-        ++src->inputBase;
+        const uint64_t wantDrop = discardBefore - src->inputBase;
+        const size_t drop = static_cast<size_t>(
+            std::min<uint64_t>(wantDrop, static_cast<uint64_t>(src->ringCount)));
+        src->ringHead = (src->ringHead + drop) & src->ringMask;
+        src->ringCount -= drop;
+        src->inputBase += drop;
     }
 }
 
@@ -167,46 +214,6 @@ uint64_t AvailableFrameLimit(const PsyX_ReferenceXA* src)
            src->denominator;
 }
 
-void GenerateAvailable(PsyX_ReferenceXA* src, size_t targetQueuedFrames)
-{
-    if (src->numerator == 0)
-        return;
-
-    const uint64_t limit = AvailableFrameLimit(src);
-    while (src->generatedFrames < limit &&
-           src->output.size() < targetQueuedFrames)
-    {
-        const uint64_t positionNumerator =
-            src->generatedFrames * src->denominator;
-        const uint64_t center = positionNumerator / src->numerator;
-        const uint32_t phase =
-            static_cast<uint32_t>(positionNumerator % src->numerator);
-        const int64_t lastNeeded =
-            static_cast<int64_t>(center) + kFirstTap + kTaps - 1;
-        if (!src->finished &&
-            lastNeeded >= static_cast<int64_t>(src->inputFrames))
-        {
-            break;
-        }
-
-        StereoFrame result = { 0.0, 0.0 };
-        const size_t coefficientBase = static_cast<size_t>(phase) * kTaps;
-        for (int tap = 0; tap < kTaps; ++tap)
-        {
-            const int64_t inputIndex =
-                static_cast<int64_t>(center) + kFirstTap + tap;
-            const StereoFrame sample = InputAt(src, inputIndex);
-            const double coefficient =
-                src->coefficients[coefficientBase + static_cast<size_t>(tap)];
-            result.left += sample.left * coefficient;
-            result.right += sample.right * coefficient;
-        }
-        src->output.push_back(result);
-        ++src->generatedFrames;
-        DiscardOldInput(src);
-    }
-}
-
 } // namespace
 
 PsyX_ReferenceXA* PsyX_ReferenceXA_Create(void)
@@ -223,7 +230,19 @@ void PsyX_ReferenceXA_Reset(PsyX_ReferenceXA* src)
 {
     if (!src)
         return;
-    *src = PsyX_ReferenceXA();
+    /* Retain ring storage capacity across voice lines to avoid reallocations. */
+    src->sourceRateHz = 0;
+    src->channels = 0;
+    src->numerator = 0;
+    src->denominator = 3;
+    src->inputFrames = 0;
+    src->generatedFrames = 0;
+    src->pulledFrames = 0;
+    src->inputBase = 0;
+    src->finished = false;
+    src->coefficients = nullptr;
+    src->ringHead = 0;
+    src->ringCount = 0;
 }
 
 int PsyX_ReferenceXA_Push(PsyX_ReferenceXA* src,
@@ -240,14 +259,32 @@ int PsyX_ReferenceXA_Push(PsyX_ReferenceXA* src,
     if (frames > std::numeric_limits<uint64_t>::max() - src->inputFrames)
         return 0;
 
-    for (size_t frame = 0; frame < frames; ++frame)
+    EnsureRingCapacity(src, src->ringCount + frames);
+    const size_t mask = src->ringMask;
+    size_t writePos = (src->ringHead + src->ringCount) & mask;
+    StereoFrame* ring = src->ring.data();
+
+    if (channels == 2)
     {
-        const double left = static_cast<double>(interleaved[frame * channels]);
-        const double right = channels == 2
-            ? static_cast<double>(interleaved[frame * channels + 1])
-            : left;
-        src->input.push_back({ left, right });
+        for (size_t frame = 0; frame < frames; ++frame)
+        {
+            ring[writePos] = {
+                static_cast<double>(interleaved[frame * 2]),
+                static_cast<double>(interleaved[frame * 2 + 1])
+            };
+            writePos = (writePos + 1u) & mask;
+        }
     }
+    else
+    {
+        for (size_t frame = 0; frame < frames; ++frame)
+        {
+            const double sample = static_cast<double>(interleaved[frame]);
+            ring[writePos] = { sample, sample };
+            writePos = (writePos + 1u) & mask;
+        }
+    }
+    src->ringCount += frames;
     src->inputFrames += static_cast<uint64_t>(frames);
     return 1;
 }
@@ -263,18 +300,103 @@ size_t PsyX_ReferenceXA_PullStereo(PsyX_ReferenceXA* src,
                                    double* interleavedStereo,
                                    size_t maxFrames)
 {
-    if (!src || !interleavedStereo || maxFrames == 0)
+    if (!src || !interleavedStereo || maxFrames == 0 || src->numerator == 0)
         return 0;
-    GenerateAvailable(src, maxFrames);
-    const size_t count = std::min(maxFrames, src->output.size());
-    for (size_t frame = 0; frame < count; ++frame)
+
+    const uint64_t limit = AvailableFrameLimit(src);
+    const size_t ringCap = src->ring.size();
+    const size_t ringMask = src->ringMask;
+    const StereoFrame* ring = src->ring.data();
+    size_t produced = 0;
+
+    while (produced < maxFrames && src->generatedFrames < limit)
     {
-        interleavedStereo[frame * 2] = src->output.front().left;
-        interleavedStereo[frame * 2 + 1] = src->output.front().right;
-        src->output.pop_front();
+        const uint64_t positionNumerator =
+            src->generatedFrames * src->denominator;
+        const uint64_t center = positionNumerator / src->numerator;
+        const uint32_t phase =
+            static_cast<uint32_t>(positionNumerator % src->numerator);
+        const int64_t firstIndex = static_cast<int64_t>(center) + kFirstTap;
+        const int64_t lastNeeded = firstIndex + kTaps - 1;
+        if (!src->finished &&
+            lastNeeded >= static_cast<int64_t>(src->inputFrames))
+        {
+            break;
+        }
+
+        const double* coeffs = src->coefficients + static_cast<size_t>(phase) * kTaps;
+        double accL = 0.0;
+        double accR = 0.0;
+
+        if (firstIndex >= static_cast<int64_t>(src->inputBase) &&
+            lastNeeded < static_cast<int64_t>(src->inputFrames))
+        {
+            const size_t rel = static_cast<size_t>(
+                static_cast<uint64_t>(firstIndex) - src->inputBase);
+            if (rel + kTaps <= src->ringCount)
+            {
+                const size_t start = (src->ringHead + rel) & ringMask;
+                if (start + kTaps <= ringCap)
+                {
+                    /* Contiguous fast path: single flat pointer loop. */
+                    const StereoFrame* p = ring + start;
+                    for (int tap = 0; tap < kTaps; ++tap)
+                    {
+                        const double c = coeffs[tap];
+                        accL += p[tap].left * c;
+                        accR += p[tap].right * c;
+                    }
+                }
+                else
+                {
+                    const size_t firstPart = ringCap - start;
+                    const StereoFrame* p0 = ring + start;
+                    for (size_t tap = 0; tap < firstPart; ++tap)
+                    {
+                        const double c = coeffs[tap];
+                        accL += p0[tap].left * c;
+                        accR += p0[tap].right * c;
+                    }
+                    const StereoFrame* p1 = ring;
+                    for (size_t tap = firstPart; tap < static_cast<size_t>(kTaps); ++tap)
+                    {
+                        const double c = coeffs[tap];
+                        accL += p1[tap - firstPart].left * c;
+                        accR += p1[tap - firstPart].right * c;
+                    }
+                }
+            }
+            else
+            {
+                for (int tap = 0; tap < kTaps; ++tap)
+                {
+                    const StereoFrame s = InputAt(src, firstIndex + tap);
+                    const double c = coeffs[tap];
+                    accL += s.left * c;
+                    accR += s.right * c;
+                }
+            }
+        }
+        else
+        {
+            for (int tap = 0; tap < kTaps; ++tap)
+            {
+                const StereoFrame s = InputAt(src, firstIndex + tap);
+                const double c = coeffs[tap];
+                accL += s.left * c;
+                accR += s.right * c;
+            }
+        }
+
+        interleavedStereo[produced * 2] = accL;
+        interleavedStereo[produced * 2 + 1] = accR;
+        ++produced;
+        ++src->generatedFrames;
+        ++src->pulledFrames;
     }
-    src->pulledFrames += static_cast<uint64_t>(count);
-    return count;
+
+    DiscardOldInput(src);
+    return produced;
 }
 
 size_t PsyX_ReferenceXA_QueuedFrames(const PsyX_ReferenceXA* src)
@@ -310,6 +432,6 @@ int PsyX_ReferenceXA_IsFinished(const PsyX_ReferenceXA* src)
 
 int PsyX_ReferenceXA_IsDrained(const PsyX_ReferenceXA* src)
 {
-    return src && src->finished && src->output.empty() &&
+    return src && src->finished &&
            src->pulledFrames == ExpectedFrames(src) ? 1 : 0;
 }

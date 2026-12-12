@@ -23,8 +23,12 @@ struct PsyX_XAStream
     uint32_t sixStep;
     uint32_t ringPos;
     XAFrame  ring[32];
+    /* Power-of-two circular output buffer (avoids vector::erase compaction on
+     * every Pop44100Stereo call). */
     std::vector<XAFrame> output;
-    size_t outputRead;
+    size_t outputMask;
+    size_t outputHead;
+    size_t outputCount;
 };
 
 // Problemkaputt PSX-SPX "25-point Zigzag Interpolation" coefficient table.
@@ -90,6 +94,24 @@ static XAFrame Interpolate(const PsyX_XAStream* stream, uint32_t phase)
     return result;
 }
 
+static void EnsureOutputCapacity(PsyX_XAStream* stream, size_t needed)
+{
+    if (needed <= stream->output.size())
+        return;
+
+    size_t newCap = stream->output.empty() ? 8192u : stream->output.size();
+    while (newCap < needed)
+        newCap <<= 1u;
+
+    std::vector<XAFrame> next(newCap);
+    for (size_t i = 0; i < stream->outputCount; ++i)
+        next[i] = stream->output[(stream->outputHead + i) & stream->outputMask];
+
+    stream->output.swap(next);
+    stream->outputMask = newCap - 1u;
+    stream->outputHead = 0;
+}
+
 static void Push37800Frame(PsyX_XAStream* stream, const XAFrame& frame)
 {
     stream->ring[stream->ringPos] = frame;
@@ -99,25 +121,21 @@ static void Push37800Frame(PsyX_XAStream* stream, const XAFrame& frame)
         return;
 
     stream->sixStep = 6;
+    EnsureOutputCapacity(stream, stream->outputCount + 7u);
+    size_t writePos = (stream->outputHead + stream->outputCount) & stream->outputMask;
     for (uint32_t phase = 0; phase < 7; ++phase)
-        stream->output.push_back(Interpolate(stream, phase));
-}
-
-static void CompactOutput(PsyX_XAStream* stream)
-{
-    if (stream->outputRead == 0)
-        return;
-    if (stream->outputRead < 4096 && stream->outputRead * 2 < stream->output.size())
-        return;
-
-    stream->output.erase(stream->output.begin(), stream->output.begin() + stream->outputRead);
-    stream->outputRead = 0;
+    {
+        stream->output[writePos] = Interpolate(stream, phase);
+        writePos = (writePos + 1u) & stream->outputMask;
+    }
+    stream->outputCount += 7u;
 }
 
 PsyX_XAStream* PsyX_XAStream_Create(void)
 {
     PsyX_XAStream* stream = new PsyX_XAStream();
     stream->sixStep = 6;
+    EnsureOutputCapacity(stream, 8192u);
     return stream;
 }
 
@@ -139,8 +157,8 @@ void PsyX_XAStream_Reset(PsyX_XAStream* stream)
     stream->sixStep = 6;
     stream->ringPos = 0;
     memset(stream->ring, 0, sizeof(stream->ring));
-    stream->output.clear();
-    stream->outputRead = 0;
+    stream->outputHead = 0;
+    stream->outputCount = 0;
     ++stream->resetCount;
 }
 
@@ -166,7 +184,10 @@ int PsyX_XAStream_Push(PsyX_XAStream* stream, const int16_t* interleaved,
 
     stream->sourceHz = sourceHz;
     stream->channels = channels;
-    size_t outputBefore = stream->output.size();
+    const uint64_t expectedNew =
+        ((static_cast<uint64_t>(frames) * (sourceHz == 18900 ? 2u : 1u)) / 6u + 1u) * 7u;
+    EnsureOutputCapacity(stream, stream->outputCount + static_cast<size_t>(expectedNew));
+    const size_t outputBefore = stream->outputCount;
 
     for (uint32_t i = 0; i < frames; ++i)
     {
@@ -179,7 +200,7 @@ int PsyX_XAStream_Push(PsyX_XAStream* stream, const int16_t* interleaved,
     }
 
     stream->consumedInputFrames += frames;
-    stream->producedOutputFrames += static_cast<uint32_t>(stream->output.size() - outputBefore);
+    stream->producedOutputFrames += static_cast<uint32_t>(stream->outputCount - outputBefore);
     return 1;
 }
 
@@ -190,16 +211,19 @@ uint32_t PsyX_XAStream_Pop44100Stereo(PsyX_XAStream* stream,
     if (!stream || !outInterleavedStereo || maxFrames == 0)
         return 0;
 
-    size_t available = stream->output.size() - stream->outputRead;
-    uint32_t count = static_cast<uint32_t>(std::min<size_t>(available, maxFrames));
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(stream->outputCount, maxFrames));
+    const size_t mask = stream->outputMask;
+    size_t readPos = stream->outputHead;
+    const XAFrame* buf = stream->output.data();
     for (uint32_t i = 0; i < count; ++i)
     {
-        const XAFrame& frame = stream->output[stream->outputRead + i];
+        const XAFrame& frame = buf[readPos];
         outInterleavedStereo[i * 2] = frame.l;
         outInterleavedStereo[i * 2 + 1] = frame.r;
+        readPos = (readPos + 1u) & mask;
     }
-    stream->outputRead += count;
-    CompactOutput(stream);
+    stream->outputHead = readPos;
+    stream->outputCount -= count;
     return count;
 }
 
@@ -207,7 +231,7 @@ uint32_t PsyX_XAStream_PeekQueuedOutputFrames(const PsyX_XAStream* stream)
 {
     if (!stream)
         return 0;
-    return static_cast<uint32_t>(stream->output.size() - stream->outputRead);
+    return static_cast<uint32_t>(stream->outputCount);
 }
 
 void PsyX_XAStream_GetStats(const PsyX_XAStream* stream, PsyX_XAStreamStats* out)
