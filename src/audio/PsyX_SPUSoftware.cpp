@@ -11,6 +11,9 @@
 
 #include <SDL.h>
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 #if defined(__GNUC__) && !defined(_WIN32)
@@ -22,10 +25,8 @@
 namespace
 {
 /* Constructed on first use, not at static init: SPUCore embeds 512 KiB of SPU
- * RAM plus the Ideal (2 MiB) and Reference (~4.6 MiB) reverb delay lines, all
- * zero-filled by its ctor. As a namespace-scope object that cost was paid by
- * every launch, including the default legacy OpenAL backend which never
- * touches this TU. */
+ * RAM (with Ideal/Reference reverb and sinc resamplers allocated lazily only
+ * when those renderers are chosen). */
 PsyX::SPUCore& g_spu()
 {
 	static PsyX::SPUCore instance;
@@ -33,10 +34,119 @@ PsyX::SPUCore& g_spu()
 }
 PsyX_XAStream* g_xa = nullptr;
 PsyX_ReferenceXA* g_referenceXa = nullptr;
+std::vector<int16_t> g_xaScratchS16;
+std::vector<double> g_xaScratchF64;
 SDL_mutex* g_spuMutex = nullptr;
-bool g_initialized = false;
+std::atomic<bool> g_initialized{false};
+
+/* Lightweight command queue decoupling hot fire-and-forget SPU register writes
+ * (SetVoiceAttr, SetCommonAttr, SetKey, SetReverbDepthMasked) from g_spuMutex
+ * while the audio callback renders a block.
+ *
+ * Lock ordering invariant: ALWAYS acquire g_spuMutex BEFORE g_cmdMutex, never
+ * the reverse. Synchronous reads/allocs/writes and audio render callbacks call
+ * FlushPendingCommandsLocked() immediately after acquiring g_spuMutex to
+ * preserve strict FIFO ordering. */
+struct SpuWriteCmd
+{
+    enum class Type : uint8_t
+    {
+        SetVoiceAttr,
+        SetCommonAttr,
+        SetKey,
+        SetReverbModeParam
+    };
+    Type type;
+    int onOff;
+    u_int voiceBits;
+    bool exempt;
+    union
+    {
+        SpuVoiceAttr voiceAttr;
+        SpuCommonAttr commonAttr;
+        SpuReverbAttr reverbAttr;
+    };
+};
+
+std::mutex g_cmdMutex;
+std::vector<SpuWriteCmd> g_cmdQueue;
+std::vector<SpuWriteCmd> g_cmdDrain;
+constexpr size_t kCmdQueueReserve = 256u;
+constexpr size_t kCmdQueueFlushWatermark = 4096u;
+
+void ApplyWriteCmdLocked(const SpuWriteCmd& cmd)
+{
+    switch (cmd.type)
+    {
+    case SpuWriteCmd::Type::SetVoiceAttr:
+        g_spu().SetVoiceAttr(cmd.voiceAttr);
+        break;
+    case SpuWriteCmd::Type::SetCommonAttr:
+        g_spu().SetCommonAttr(cmd.commonAttr);
+        break;
+    case SpuWriteCmd::Type::SetKey:
+        if (cmd.onOff == SPU_ON)
+            g_spu().SetVoiceMasterExempt(cmd.voiceBits, cmd.exempt);
+        g_spu().SetKey(cmd.onOff, cmd.voiceBits);
+        break;
+    case SpuWriteCmd::Type::SetReverbModeParam:
+        g_spu().SetReverbModeParam(cmd.reverbAttr);
+        break;
+    }
+}
+
+void FlushPendingCommandsLocked()
+{
+    {
+        std::lock_guard<std::mutex> cmdLock(g_cmdMutex);
+        if (g_cmdQueue.empty())
+            return;
+        g_cmdDrain.swap(g_cmdQueue);
+    }
+    for (const SpuWriteCmd& cmd : g_cmdDrain)
+        ApplyWriteCmdLocked(cmd);
+    g_cmdDrain.clear();
+}
+
+void ClearPendingCommandsLocked()
+{
+    {
+        std::lock_guard<std::mutex> cmdLock(g_cmdMutex);
+        g_cmdQueue.clear();
+    }
+    g_cmdDrain.clear();
+}
+
+void EnqueueWriteCmd(const SpuWriteCmd& cmd)
+{
+    if (!g_initialized.load(std::memory_order_acquire))
+    {
+        if (g_spuMutex)
+            SDL_LockMutex(g_spuMutex);
+        FlushPendingCommandsLocked();
+        ApplyWriteCmdLocked(cmd);
+        if (g_spuMutex)
+            SDL_UnlockMutex(g_spuMutex);
+        return;
+    }
+
+    bool shouldFlush = false;
+    {
+        std::lock_guard<std::mutex> cmdLock(g_cmdMutex);
+        g_cmdQueue.push_back(cmd);
+        shouldFlush = g_cmdQueue.size() >= kCmdQueueFlushWatermark;
+    }
+    if (shouldFlush && g_spuMutex)
+    {
+        SDL_LockMutex(g_spuMutex);
+        FlushPendingCommandsLocked();
+        SDL_UnlockMutex(g_spuMutex);
+    }
+}
 PsyXAudioConfig g_audioConfig{};
 bool g_audioConfigured = false;
+int  g_requestedRate = 0;
+bool g_requestedBitPerfect = false;
 bool g_xaPaused = false;
 PsyX::RendererMode g_renderer = PsyX::RendererMode::Exact;
 PsyX::ClipMode g_clipMode = PsyX::ClipMode::None;
@@ -47,6 +157,13 @@ bool g_rendererConfigValid = true;
  * by OpenAL instead of being downmixed here. Opt-in via audio_spatial. */
 bool g_spatialRequested = false;
 int  g_spatialSpeakers = 0;
+bool g_spatialActive = false;
+
+/* Protects the azimuth and master-exempt side channels shared across the main
+ * thread, psyX_intr timer thread, and the spatial pump thread. Separate from
+ * g_spuMutex so side-channel updates never stall on DSP rendering and work
+ * safely even before InitSound() creates g_spuMutex. */
+std::mutex g_sideStateMutex;
 
 /* Emitter azimuth side-channel (PSX Q12 angle: 0 = dead ahead, positive =
  * right, 4096 = full circle). The game recovers each emitter true bearing
@@ -77,6 +194,14 @@ int    s_keyOnExempt       = 0;
 Uint32 s_keyOnExemptThread = 0;
 uint32_t g_idealNativePhase = 0;
 
+/* Spatial mode always renders via SPUCore::RenderFrames (44.1 kHz Exact path)
+ * and consumes XA from g_xa, so route XA ingress/status to g_xa whenever
+ * spatial output is active even if the user selected the Modern renderer. */
+bool UseReferenceXa()
+{
+    return g_renderer == PsyX::RendererMode::Reference && !g_spatialActive;
+}
+
 void EnsureConfig()
 {
     if (!g_audioConfigured)
@@ -91,26 +216,30 @@ void EnsureConfig()
  * its own, so it calls this first and the core mixes CD exactly as before. */
 void SpatialXaPump(void*, int frames)
 {
-    static std::vector<int16_t> xa;
-    xa.resize(static_cast<size_t>(frames) * 2u);
+    const size_t needed = static_cast<size_t>(frames) * 2u;
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
+    if (g_xaScratchS16.size() < needed)
+        g_xaScratchS16.resize(needed);
     uint32_t xaFrames = g_xa && !g_xaPaused ?
-        PsyX_XAStream_Pop44100Stereo(g_xa, xa.data(), frames) : 0;
+        PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), frames) : 0;
     for (uint32_t i = 0; i < xaFrames; ++i)
-        g_spu().PushCdStereoFrame(xa[i * 2], xa[i * 2 + 1]);
+        g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
     SDL_UnlockMutex(g_spuMutex);
 }
 
 uint32_t RenderAudio(void*, int16_t* output, uint32_t frames)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
 
-    static std::vector<int16_t> xa;
-    xa.resize(static_cast<size_t>(frames) * 2u);
+    const size_t needed = static_cast<size_t>(frames) * 2u;
+    if (g_xaScratchS16.size() < needed)
+        g_xaScratchS16.resize(needed);
     uint32_t xaFrames = g_xa && !g_xaPaused ?
-        PsyX_XAStream_Pop44100Stereo(g_xa, xa.data(), frames) : 0;
+        PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), frames) : 0;
     for (uint32_t i = 0; i < xaFrames; ++i)
-        g_spu().PushCdStereoFrame(xa[i * 2], xa[i * 2 + 1]);
+        g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
 
     g_spu().RenderFrames(output, static_cast<int>(frames));
     SDL_UnlockMutex(g_spuMutex);
@@ -120,14 +249,16 @@ uint32_t RenderAudio(void*, int16_t* output, uint32_t frames)
 uint32_t RenderAudioFloat64(void*, double* output, uint32_t frames)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     if (g_renderer == PsyX::RendererMode::Reference)
     {
-        static std::vector<double> xa;
-        xa.resize(static_cast<size_t>(frames) * 2u);
+        const size_t needed = static_cast<size_t>(frames) * 2u;
+        if (g_xaScratchF64.size() < needed)
+            g_xaScratchF64.resize(needed);
         const size_t xaFrames = g_referenceXa && !g_xaPaused
-            ? PsyX_ReferenceXA_PullStereo(g_referenceXa, xa.data(), frames) : 0;
+            ? PsyX_ReferenceXA_PullStereo(g_referenceXa, g_xaScratchF64.data(), frames) : 0;
         for (size_t i = 0; i < xaFrames; ++i)
-            g_spu().PushCdStereoFrameDouble(xa[i * 2], xa[i * 2 + 1]);
+            g_spu().PushCdStereoFrameDouble(g_xaScratchF64[i * 2], g_xaScratchF64[i * 2 + 1]);
     }
     else
     {
@@ -138,12 +269,13 @@ uint32_t RenderAudioFloat64(void*, double* output, uint32_t frames)
                 ++logicalFrames;
             g_idealNativePhase = (g_idealNativePhase + 1u) & 3u;
         }
-        static std::vector<int16_t> xa;
-        xa.resize(static_cast<size_t>(logicalFrames) * 2u);
+        const size_t needed = static_cast<size_t>(logicalFrames) * 2u;
+        if (g_xaScratchS16.size() < needed)
+            g_xaScratchS16.resize(needed);
         const uint32_t xaFrames = g_xa && !g_xaPaused
-            ? PsyX_XAStream_Pop44100Stereo(g_xa, xa.data(), logicalFrames) : 0;
+            ? PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), logicalFrames) : 0;
         for (uint32_t i = 0; i < xaFrames; ++i)
-            g_spu().PushCdStereoFrame(xa[i * 2], xa[i * 2 + 1]);
+            g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
     }
     g_spu().RenderFramesDouble(output, static_cast<int>(frames));
     SDL_UnlockMutex(g_spuMutex);
@@ -153,6 +285,74 @@ uint32_t RenderAudioFloat64(void*, double* output, uint32_t frames)
 PsyX::TransferMode ToTransferMode(int mode)
 {
     return mode == SPU_TRANSFER_BY_IO ? PsyX::TransferMode::ManualWrite : PsyX::TransferMode::DmaWrite;
+}
+
+bool ApplyOutputAndRendererConfig()
+{
+    EnsureConfig();
+    if (g_renderer != PsyX::RendererMode::Exact && g_requestedBitPerfect)
+    {
+        g_rendererConfigValid = false;
+        return false;
+    }
+    if (g_renderer != PsyX::RendererMode::Reference && g_requestedRate == 352800)
+    {
+        g_rendererConfigValid = false;
+        return false;
+    }
+
+    if (g_requestedRate == 0)
+    {
+        if (g_renderer == PsyX::RendererMode::Exact)
+        {
+            g_audioConfig.allowed_rate_mask = PSYX_AUDIO_RATE_44100;
+            g_audioConfig.flags = 0u;
+        }
+        else if (g_renderer == PsyX::RendererMode::Ideal)
+        {
+            g_audioConfig.allowed_rate_mask =
+                PSYX_AUDIO_RATE_44100 | PSYX_AUDIO_RATE_88200 | PSYX_AUDIO_RATE_176400;
+            g_audioConfig.flags = PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION;
+        }
+        else
+        {
+            g_audioConfig.allowed_rate_mask =
+                PSYX_AUDIO_RATE_44100 | PSYX_AUDIO_RATE_88200 |
+                PSYX_AUDIO_RATE_176400 | PSYX_AUDIO_RATE_352800;
+            g_audioConfig.flags = PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION;
+        }
+    }
+    else
+    {
+        g_audioConfig.allowed_rate_mask =
+            g_requestedRate == 88200 ? PSYX_AUDIO_RATE_88200 :
+            g_requestedRate == 352800 ? PSYX_AUDIO_RATE_352800 :
+            g_requestedRate == 176400 ? PSYX_AUDIO_RATE_176400 : PSYX_AUDIO_RATE_44100;
+        g_audioConfig.flags = g_requestedRate == 44100 ? 0u :
+            static_cast<uint32_t>(PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION);
+    }
+
+    if (g_requestedBitPerfect)
+        g_audioConfig.flags |= PSYX_AUDIO_FLAG_REQUIRE_BIT_PERFECT;
+
+    if (g_renderer != PsyX::RendererMode::Exact)
+    {
+        g_audioConfig.flags |= PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION |
+            PSYX_AUDIO_FLAG_ALLOW_SHARED_FLOAT;
+        g_audioConfig.allowed_container_mask =
+            PSYX_AUDIO_CONTAINER_S16 | PSYX_AUDIO_CONTAINER_S24 |
+            PSYX_AUDIO_CONTAINER_S24_IN_32 | PSYX_AUDIO_CONTAINER_S32 |
+            PSYX_AUDIO_CONTAINER_F32;
+    }
+    else
+    {
+        g_audioConfig.allowed_container_mask =
+            PSYX_AUDIO_CONTAINER_S16 | PSYX_AUDIO_CONTAINER_S24 |
+            PSYX_AUDIO_CONTAINER_S24_IN_32 | PSYX_AUDIO_CONTAINER_S32;
+    }
+
+    g_rendererConfigValid = true;
+    return true;
 }
 }
 
@@ -164,14 +364,10 @@ PSX_API_EXPORT void PsyX_SPUAL_ConfigureOutput(int backend, int mode, int rate, 
     EnsureConfig();
     g_audioConfig.backend = static_cast<PsyXAudioBackend>(backend);
     g_audioConfig.mode = static_cast<PsyXAudioMode>(mode);
-    g_audioConfig.allowed_rate_mask =
-        rate == 88200 ? PSYX_AUDIO_RATE_88200 :
-        rate == 352800 ? PSYX_AUDIO_RATE_352800 :
-        rate == 176400 ? PSYX_AUDIO_RATE_176400 : PSYX_AUDIO_RATE_44100;
-    g_audioConfig.flags = rate == 44100 ? 0u :
-        static_cast<uint32_t>(PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION);
-    if (bitPerfect)
-        g_audioConfig.flags |= PSYX_AUDIO_FLAG_REQUIRE_BIT_PERFECT;
+    g_requestedRate =
+        (rate == 44100 || rate == 88200 || rate == 176400 || rate == 352800) ? rate : 0;
+    g_requestedBitPerfect = bitPerfect != 0;
+    ApplyOutputAndRendererConfig();
 }
 
 /* Spatial output opt-in, set before SpuInit. speakers mirrors
@@ -193,45 +389,23 @@ PSX_API_EXPORT int PsyX_SPUAL_ConfigureRenderer(
         g_rendererConfigValid = false;
         return 0;
     }
-    EnsureConfig();
-    if (renderer != 0 && (g_audioConfig.flags & PSYX_AUDIO_FLAG_REQUIRE_BIT_PERFECT) != 0)
-    {
-        g_rendererConfigValid = false;
-        return 0;
-    }
-    if (renderer == 0 &&
-        (g_audioConfig.allowed_rate_mask & PSYX_AUDIO_RATE_352800) != 0)
-    {
-        g_rendererConfigValid = false;
-        return 0;
-    }
-    if (renderer == 1 &&
-        (g_audioConfig.allowed_rate_mask & PSYX_AUDIO_RATE_352800) != 0)
-    {
-        g_rendererConfigValid = false;
-        return 0;
-    }
+    const PsyX::RendererMode previousRenderer = g_renderer;
     g_renderer = static_cast<PsyX::RendererMode>(renderer);
+    if (!ApplyOutputAndRendererConfig())
+    {
+        g_renderer = previousRenderer;
+        return 0;
+    }
     g_clipMode = static_cast<PsyX::ClipMode>(
         renderer == 1 ? idealClip : renderer == 2 ? referenceClip : 1);
     g_dither = referenceDither ? PSYX_AUDIO_DITHER_TPDF : PSYX_AUDIO_DITHER_NONE;
     g_spu().SetRenderer(g_renderer, g_clipMode);
-    if (g_renderer != PsyX::RendererMode::Exact)
-    {
-        g_audioConfig.flags |= PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION |
-            PSYX_AUDIO_FLAG_ALLOW_SHARED_FLOAT;
-        g_audioConfig.allowed_container_mask =
-            PSYX_AUDIO_CONTAINER_S16 | PSYX_AUDIO_CONTAINER_S24 |
-            PSYX_AUDIO_CONTAINER_S24_IN_32 | PSYX_AUDIO_CONTAINER_S32 |
-            PSYX_AUDIO_CONTAINER_F32;
-    }
-    g_rendererConfigValid = true;
     return 1;
 }
 
 int PsyX_SPUAL_InitSound()
 {
-    if (g_initialized)
+    if (g_initialized.load(std::memory_order_acquire))
         return 1;
     if (!g_rendererConfigValid)
     {
@@ -245,28 +419,62 @@ int PsyX_SPUAL_InitSound()
         return 0;
     if (!g_xa)
         g_xa = PsyX_XAStream_Create();
-    if (!g_referenceXa)
-        g_referenceXa = PsyX_ReferenceXA_Create();
-    if (!g_xa || !g_referenceXa)
+    if (!g_xa)
         return 0;
+    if (g_renderer == PsyX::RendererMode::Reference && !g_referenceXa)
+    {
+        g_referenceXa = PsyX_ReferenceXA_Create();
+        if (!g_referenceXa)
+            return 0;
+    }
+    /* Pre-size callback scratch buffers and command queue outside the real-time audio path. */
+    g_xaScratchS16.resize(4096u * 2u);
+    if (g_renderer == PsyX::RendererMode::Reference)
+        g_xaScratchF64.resize(1024u * 2u);
 
     SDL_LockMutex(g_spuMutex);
+    {
+        std::lock_guard<std::mutex> cmdLock(g_cmdMutex);
+        g_cmdQueue.clear();
+        if (g_cmdQueue.capacity() < kCmdQueueReserve)
+            g_cmdQueue.reserve(kCmdQueueReserve);
+    }
+    g_cmdDrain.clear();
+    if (g_cmdDrain.capacity() < kCmdQueueReserve)
+        g_cmdDrain.reserve(kCmdQueueReserve);
     g_spu().Reset();
     g_spu().SetTransferMode(PsyX::TransferMode::DmaWrite);
     PsyX_XAStream_Reset(g_xa);
-    PsyX_ReferenceXA_Reset(g_referenceXa);
+    if (g_referenceXa)
+        PsyX_ReferenceXA_Reset(g_referenceXa);
     g_xaPaused = false;
     g_idealNativePhase = 0;
+    g_spatialActive = false;
     SDL_UnlockMutex(g_spuMutex);
+
+    {
+        std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+        std::memset(g_voiceAzQ12, 0, sizeof(g_voiceAzQ12));
+        std::memset(g_voiceAzValid, 0, sizeof(g_voiceAzValid));
+        s_nextAzQ12 = 0;
+        s_nextAzValid = 0;
+        s_nextAzThread = 0;
+        s_nextAzMs = 0;
+        s_keyOnExempt = 0;
+        s_keyOnExemptThread = 0;
+    }
 
     EnsureConfig();
 
     if (g_spatialRequested)
     {
+        if (g_renderer != PsyX::RendererMode::Exact)
+            eprintinfo("Spatial output uses the 44.1kHz exact SPU/XA synthesis path\n");
         PsyX_SPUSpatial_SetXaPump(SpatialXaPump, nullptr);
         if (PsyX_SPUSpatial_Start(&g_spu(), g_spuMutex, g_spatialSpeakers))
         {
-            g_initialized = true;
+            g_spatialActive = true;
+            g_initialized.store(true, std::memory_order_release);
             return 1;
         }
         /* Fall through to the ordinary stereo sink rather than losing audio. */
@@ -278,8 +486,9 @@ int PsyX_SPUAL_InitSound()
         ? PsyX_AudioStart(&g_audioConfig, RenderAudio, nullptr)
         : PsyX_AudioStartFloat64(
             &g_audioConfig, RenderAudioFloat64, nullptr, nativeRate, g_dither);
-    g_initialized = result == PSYX_AUDIO_OK || result == PSYX_AUDIO_OK_FALLBACK;
-    if (!g_initialized)
+    const bool ok = result == PSYX_AUDIO_OK || result == PSYX_AUDIO_OK_FALLBACK;
+    g_initialized.store(ok, std::memory_order_release);
+    if (!ok)
     {
         eprinterr("Software SPU output failed to start (%d)\n", static_cast<int>(result));
     }
@@ -293,14 +502,23 @@ int PsyX_SPUAL_InitSound()
                    static_cast<int>(status.active_backend), static_cast<int>(status.active_mode),
                    status.active_rate, static_cast<int>(status.active_format), status.bit_perfect);
     }
-    return g_initialized ? 1 : 0;
+    return ok ? 1 : 0;
 }
 
 void PsyX_SPUAL_ShutdownSound()
 {
+    g_initialized.store(false, std::memory_order_release);
+
+    /* Stop the spatial pump thread BEFORE destroying g_xa / g_spuMutex so it
+     * cannot lock a freed mutex or call SpatialXaPump on freed XA state. */
+    PsyX_SPUSpatial_Stop();
+    PsyX_SPUSpatial_SetXaPump(nullptr, nullptr);
+    g_spatialActive = false;
+
     PsyX_AudioStop();
     if (g_spuMutex)
         SDL_LockMutex(g_spuMutex);
+    ClearPendingCommandsLocked();
     if (g_xa)
     {
         PsyX_XAStream_Destroy(g_xa);
@@ -311,7 +529,6 @@ void PsyX_SPUAL_ShutdownSound()
         PsyX_ReferenceXA_Destroy(g_referenceXa);
         g_referenceXa = nullptr;
     }
-    g_initialized = false;
     if (g_spuMutex)
     {
         SDL_UnlockMutex(g_spuMutex);
@@ -323,6 +540,7 @@ void PsyX_SPUAL_ShutdownSound()
 int PsyX_SPUAL_Alloc(int size)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     uint32_t result = g_spu().Malloc(static_cast<uint32_t>(size));
     SDL_UnlockMutex(g_spuMutex);
     return static_cast<int>(result);
@@ -331,6 +549,7 @@ int PsyX_SPUAL_Alloc(int size)
 int PsyX_SPUAL_AllocAt(u_int addr, int size)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     uint32_t result = g_spu().MallocWithStartAddr(addr, static_cast<uint32_t>(size));
     SDL_UnlockMutex(g_spuMutex);
     return static_cast<int>(result);
@@ -339,6 +558,7 @@ int PsyX_SPUAL_AllocAt(u_int addr, int size)
 int PsyX_SPUAL_InitAlloc(int num, char*)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().InitMalloc(num, 0x1010);
     SDL_UnlockMutex(g_spuMutex);
     return 0;
@@ -347,6 +567,7 @@ int PsyX_SPUAL_InitAlloc(int num, char*)
 void PsyX_SPUAL_Free(u_int addr)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().Free(addr);
     SDL_UnlockMutex(g_spuMutex);
 }
@@ -354,6 +575,7 @@ void PsyX_SPUAL_Free(u_int addr)
 u_int PsyX_SPUAL_SetTransferStartAddr(u_int addr)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     uint32_t result = g_spu().SetTransferStartAddr(addr);
     SDL_UnlockMutex(g_spuMutex);
     return result;
@@ -362,6 +584,7 @@ u_int PsyX_SPUAL_SetTransferStartAddr(u_int addr)
 int PsyX_SPUAL_SetTransferMode(int mode)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().SetTransferMode(ToTransferMode(mode));
     SDL_UnlockMutex(g_spuMutex);
     return mode == SPU_TRANSFER_BY_IO ? SPU_TRANSFER_BY_IO : SPU_TRANSFER_BY_DMA;
@@ -370,6 +593,7 @@ int PsyX_SPUAL_SetTransferMode(int mode)
 u_int PsyX_SPUAL_Write(u_char* addr, u_int size)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     uint32_t result = g_spu().Write(addr, size);
     SDL_UnlockMutex(g_spuMutex);
     return result;
@@ -378,6 +602,7 @@ u_int PsyX_SPUAL_Write(u_char* addr, u_int size)
 u_int PsyX_SPUAL_Read(u_char* addr, u_int size)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     uint32_t result = g_spu().Read(addr, size);
     SDL_UnlockMutex(g_spuMutex);
     return result;
@@ -391,9 +616,12 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* attr)
      * reused voice can never inherit the previous sound position. */
     if (attr->mask & SPU_VOICE_WDSA)
     {
+        const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+        const Uint32 now = SDL_GetTicks();
+        std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
         const int claim = s_nextAzValid &&
-                          s_nextAzThread == (Uint32)SDL_ThreadID() &&
-                          (Uint32)(SDL_GetTicks() - s_nextAzMs) <= AZIMUTH_STASH_TTL_MS;
+                          s_nextAzThread == tid &&
+                          (Uint32)(now - s_nextAzMs) <= AZIMUTH_STASH_TTL_MS;
         for (int v = 0; v < PsyX::kNumVoices; ++v)
         {
             if (!(attr->voice & (1u << v)))
@@ -406,15 +634,17 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* attr)
             s_nextAzValid = 0;
     }
 
-    SDL_LockMutex(g_spuMutex);
-    g_spu().SetVoiceAttr(*attr);
-    SDL_UnlockMutex(g_spuMutex);
+    SpuWriteCmd cmd{};
+    cmd.type = SpuWriteCmd::Type::SetVoiceAttr;
+    cmd.voiceAttr = *attr;
+    EnqueueWriteCmd(cmd);
 }
 
 void PsyX_SPUAL_GetVoiceAttr(SpuVoiceAttr* attr)
 {
     if (!attr) return;
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().GetVoiceAttr(*attr);
     SDL_UnlockMutex(g_spuMutex);
 }
@@ -422,32 +652,99 @@ void PsyX_SPUAL_GetVoiceAttr(SpuVoiceAttr* attr)
 void PsyX_SPUAL_SetCommonAttr(SpuCommonAttr* attr)
 {
     if (!attr) return;
-    SDL_LockMutex(g_spuMutex);
-    g_spu().SetCommonAttr(*attr);
-    SDL_UnlockMutex(g_spuMutex);
+    SpuWriteCmd cmd{};
+    cmd.type = SpuWriteCmd::Type::SetCommonAttr;
+    cmd.commonAttr = *attr;
+    EnqueueWriteCmd(cmd);
 }
 
 void PsyX_SPUAL_GetCommonAttr(SpuCommonAttr* attr)
 {
     if (!attr) return;
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().GetCommonAttr(*attr);
     SDL_UnlockMutex(g_spuMutex);
 }
 
-void PsyX_SPUAL_SetKey(int onOff, u_int voiceBits)
+int PsyX_SPUAL_SetNoiseClock(int nClock)
 {
     SDL_LockMutex(g_spuMutex);
-    if (onOff == SPU_ON)
-        g_spu().SetVoiceMasterExempt(voiceBits,
-            s_keyOnExempt && s_keyOnExemptThread == (Uint32)SDL_ThreadID());
-    g_spu().SetKey(onOff, voiceBits);
+    FlushPendingCommandsLocked();
+    g_spu().SetNoiseClock(nClock);
+    const int result = g_spu().GetNoiseClock();
     SDL_UnlockMutex(g_spuMutex);
+    return result;
+}
+
+int PsyX_SPUAL_GetNoiseClock(void)
+{
+    SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
+    const int result = g_spu().GetNoiseClock();
+    SDL_UnlockMutex(g_spuMutex);
+    return result;
+}
+
+u_int PsyX_SPUAL_SetNoiseVoice(int onOff, u_int voiceBits)
+{
+    SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
+    g_spu().SetVoiceNoiseMode(voiceBits, onOff != 0);
+    const u_int result = g_spu().GetVoiceNoiseModeMask();
+    SDL_UnlockMutex(g_spuMutex);
+    return result;
+}
+
+u_int PsyX_SPUAL_GetNoiseVoice(void)
+{
+    SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
+    const u_int result = g_spu().GetVoiceNoiseModeMask();
+    SDL_UnlockMutex(g_spuMutex);
+    return result;
+}
+
+u_int PsyX_SPUAL_SetPitchLFOVoice(int onOff, u_int voiceBits)
+{
+    SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
+    g_spu().SetVoicePitchModEnable(voiceBits, onOff != 0);
+    const u_int result = g_spu().GetVoicePitchModEnableMask();
+    SDL_UnlockMutex(g_spuMutex);
+    return result;
+}
+
+u_int PsyX_SPUAL_GetPitchLFOVoice(void)
+{
+    SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
+    const u_int result = g_spu().GetVoicePitchModEnableMask();
+    SDL_UnlockMutex(g_spuMutex);
+    return result;
+}
+
+void PsyX_SPUAL_SetKey(int onOff, u_int voiceBits)
+{
+    bool exempt = false;
+    if (onOff == SPU_ON)
+    {
+        const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+        std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+        exempt = s_keyOnExempt && s_keyOnExemptThread == tid;
+    }
+    SpuWriteCmd cmd{};
+    cmd.type = SpuWriteCmd::Type::SetKey;
+    cmd.onOff = onOff;
+    cmd.voiceBits = voiceBits;
+    cmd.exempt = exempt;
+    EnqueueWriteCmd(cmd);
 }
 
 int PsyX_SPUAL_GetKeyStatus(u_int voiceBit)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     int result = g_spu().GetKeyStatus(voiceBit);
     SDL_UnlockMutex(g_spuMutex);
     return result;
@@ -457,6 +754,7 @@ void PsyX_SPUAL_GetAllKeysStatus(char* status)
 {
     if (!status) return;
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().GetAllKeysStatus(status);
     SDL_UnlockMutex(g_spuMutex);
 }
@@ -464,6 +762,7 @@ void PsyX_SPUAL_GetAllKeysStatus(char* status)
 void PsyX_SPUAL_GetVoiceVolume(int voice, short* left, short* right)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().GetVoiceVolume(voice, left, right);
     SDL_UnlockMutex(g_spuMutex);
 }
@@ -471,6 +770,7 @@ void PsyX_SPUAL_GetVoiceVolume(int voice, short* left, short* right)
 void PsyX_SPUAL_GetVoicePitch(int voice, u_short* pitch)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().GetVoicePitch(voice, pitch);
     SDL_UnlockMutex(g_spuMutex);
 }
@@ -503,20 +803,26 @@ PSX_API_EXPORT int PsyX_SPUAL_GetSurroundActive(void)
 
 PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
 {
+    const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+    const Uint32 now = SDL_GetTicks();
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     s_nextAzQ12    = azimuthQ12;
     s_nextAzValid  = 1;
-    s_nextAzThread = (Uint32)SDL_ThreadID();
-    s_nextAzMs     = SDL_GetTicks();
+    s_nextAzThread = tid;
+    s_nextAzMs     = now;
 }
 
 PSX_API_EXPORT void PsyX_SPUAL_ClearNextKeyOnAzimuth(void)
 {
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     s_nextAzValid = 0;
 }
 
 PSX_API_EXPORT void PsyX_SPUAL_SetKeyOnMasterExempt(int on)
 {
-    s_keyOnExemptThread = (Uint32)SDL_ThreadID();
+    const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+    s_keyOnExemptThread = tid;
     s_keyOnExempt       = on ? 1 : 0;
 }
 
@@ -524,6 +830,7 @@ PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
 {
     if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
         return;
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     g_voiceAzQ12[voiceIdx]   = azimuthQ12;
     g_voiceAzValid[voiceIdx] = 1;
 }
@@ -531,7 +838,10 @@ PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
 /* Read by the spatial sink when it places a voice. */
 int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
 {
-    if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices || !g_voiceAzValid[voiceIdx])
+    if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
+        return 0;
+    std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
+    if (!g_voiceAzValid[voiceIdx])
         return 0;
     if (azQ12)
         *azQ12 = g_voiceAzQ12[voiceIdx];
@@ -541,6 +851,7 @@ int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
 int PsyX_SPUAL_SetMute(int onOff)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     int result = g_spu().SetMute(onOff);
     SDL_UnlockMutex(g_spuMutex);
     return result;
@@ -549,6 +860,7 @@ int PsyX_SPUAL_SetMute(int onOff)
 int PsyX_SPUAL_SetReverb(int onOff)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     int previous = g_spu().GetReverbMasterEnable() ? 1 : 0;
     g_spu().SetReverbMasterEnable(onOff != 0);
     SDL_UnlockMutex(g_spuMutex);
@@ -558,6 +870,7 @@ int PsyX_SPUAL_SetReverb(int onOff)
 int PsyX_SPUAL_GetReverbState()
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     int result = g_spu().GetReverbMasterEnable() ? 1 : 0;
     SDL_UnlockMutex(g_spuMutex);
     return result;
@@ -566,6 +879,7 @@ int PsyX_SPUAL_GetReverbState()
 u_int PsyX_SPUAL_SetReverbVoice(int onOff, u_int voiceBits)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().SetVoiceReverbSend(voiceBits, onOff != 0);
     uint32_t result = g_spu().GetVoiceReverbSendMask();
     SDL_UnlockMutex(g_spuMutex);
@@ -575,6 +889,7 @@ u_int PsyX_SPUAL_SetReverbVoice(int onOff, u_int voiceBits)
 u_int PsyX_SPUAL_GetReverbVoice()
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     uint32_t result = g_spu().GetVoiceReverbSendMask();
     SDL_UnlockMutex(g_spuMutex);
     return result;
@@ -582,19 +897,19 @@ u_int PsyX_SPUAL_GetReverbVoice()
 
 void PsyX_SPUAL_SetReverbDepthMasked(int maskL, int maskR, short depthL, short depthR)
 {
-    SpuReverbAttr attr{};
-    attr.mask = (maskL ? SPU_REV_DEPTHL : 0) | (maskR ? SPU_REV_DEPTHR : 0);
-    attr.depth.left = depthL;
-    attr.depth.right = depthR;
-    SDL_LockMutex(g_spuMutex);
-    g_spu().SetReverbModeParam(attr);
-    SDL_UnlockMutex(g_spuMutex);
+    SpuWriteCmd cmd{};
+    cmd.type = SpuWriteCmd::Type::SetReverbModeParam;
+    cmd.reverbAttr.mask = (maskL ? SPU_REV_DEPTHL : 0) | (maskR ? SPU_REV_DEPTHR : 0);
+    cmd.reverbAttr.depth.left = depthL;
+    cmd.reverbAttr.depth.right = depthR;
+    EnqueueWriteCmd(cmd);
 }
 
 int PsyX_SPUAL_SetReverbMode(int mode)
 {
     SpuReverbAttr current{};
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().GetReverbModeParam(current);
     int previous = current.mode;
     SpuReverbAttr attr{};
@@ -609,6 +924,7 @@ void PsyX_SPUAL_GetReverbModeParam(SpuReverbAttr* attr)
 {
     if (!attr) return;
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().GetReverbModeParam(*attr);
     SDL_UnlockMutex(g_spuMutex);
 }
@@ -619,6 +935,7 @@ float PsyX_SPUAL_GetReverbDepthScale(void) { return 1.0f; }
 int PsyX_SPUAL_ClearReverbWorkArea(void)
 {
     SDL_LockMutex(g_spuMutex);
+    FlushPendingCommandsLocked();
     g_spu().ClearReverbWorkArea();
     SDL_UnlockMutex(g_spuMutex);
     return 0;
@@ -628,7 +945,7 @@ int PsyX_SPUAL_PushXaFrames(const short* samples, u_int frames, int sourceRate, 
 {
     if ((!g_xa && !g_referenceXa) || !samples) return 0;
     SDL_LockMutex(g_spuMutex);
-    int result = g_renderer == PsyX::RendererMode::Reference
+    int result = UseReferenceXa()
         ? PsyX_ReferenceXA_Push(g_referenceXa, samples, frames, sourceRate, channels)
         : PsyX_XAStream_Push(g_xa, samples, frames, sourceRate, channels);
     SDL_UnlockMutex(g_spuMutex);
@@ -649,7 +966,7 @@ void PsyX_SPUAL_FinishXa(void)
 {
     if (!g_xa && !g_referenceXa) return;
     SDL_LockMutex(g_spuMutex);
-    if (g_renderer == PsyX::RendererMode::Reference)
+    if (UseReferenceXa())
         PsyX_ReferenceXA_Finish(g_referenceXa);
     else
         PsyX_XAStream_Drain(g_xa);
@@ -660,7 +977,7 @@ int PsyX_SPUAL_IsXaDrained(void)
 {
     if (!g_xa && !g_referenceXa) return 1;
     SDL_LockMutex(g_spuMutex);
-    const int result = g_renderer == PsyX::RendererMode::Reference
+    const int result = UseReferenceXa()
         ? PsyX_ReferenceXA_IsDrained(g_referenceXa)
         : PsyX_XAStream_PeekQueuedOutputFrames(g_xa) == 0;
     SDL_UnlockMutex(g_spuMutex);
@@ -688,7 +1005,7 @@ u_int PsyX_SPUAL_GetQueuedXaFrames(void)
     if (!g_xa && !g_referenceXa) return 0;
     SDL_LockMutex(g_spuMutex);
     uint32_t result;
-    if (g_renderer == PsyX::RendererMode::Reference)
+    if (UseReferenceXa())
     {
         const size_t highRateFrames =
             PsyX_ReferenceXA_QueuedFrames(g_referenceXa);

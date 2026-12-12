@@ -164,6 +164,7 @@ void Reverb::UpdateTargets(const RoomParameters& parameters)
         m_feedbackTarget[i] = std::pow(10.0, -3.0 * delaySeconds / parameters.decaySeconds);
         m_feedbackTarget[i] = Clamp(m_feedbackTarget[i], 0.0, 0.9995);
     }
+    m_coreSmoothActive = true;
 }
 
 void Reverb::Reset()
@@ -187,6 +188,8 @@ void Reverb::Reset()
     m_dampingPoleCurrent = m_dampingPoleTarget;
     m_preDelaySamplesCurrent = m_preDelaySamplesTarget;
     m_voiceSendCurrent = m_voiceSendTarget;
+    m_coreSmoothActive = false;
+    m_voiceSmoothActive = false;
 }
 
 void Reverb::SetVoiceSend(std::size_t voiceIndex, bool enabled, double amount)
@@ -196,6 +199,7 @@ void Reverb::SetVoiceSend(std::size_t voiceIndex, bool enabled, double amount)
 
     const double normalized = Clamp(amount, 0.0, 1.0);
     m_voiceSendTarget[voiceIndex] = enabled ? normalized * normalized : 0.0;
+    m_voiceSmoothActive = true;
 }
 
 double Reverb::GetVoiceSendTarget(std::size_t voiceIndex) const
@@ -203,52 +207,72 @@ double Reverb::GetVoiceSendTarget(std::size_t voiceIndex) const
     return voiceIndex < kVoiceCount ? m_voiceSendTarget[voiceIndex] : 0.0;
 }
 
-void Reverb::StepSmoothers()
+void Reverb::StepCoreSmoothers()
 {
-    const auto smooth = [](double current, double target) {
-        return current + (target - current) * kSmoothingCoefficient;
+    if (!m_coreSmoothActive)
+        return;
+
+    constexpr double kConvergeEps = 1.0e-12;
+    bool anyMoving = false;
+    const auto smooth = [&anyMoving](double& current, double target) {
+        const double diff = target - current;
+        if (std::abs(diff) <= kConvergeEps)
+        {
+            current = target;
+        }
+        else
+        {
+            current += diff * kSmoothingCoefficient;
+            anyMoving = true;
+        }
     };
 
-    m_current.preDelaySeconds = smooth(m_current.preDelaySeconds, m_target.preDelaySeconds);
-    m_current.decaySeconds = smooth(m_current.decaySeconds, m_target.decaySeconds);
-    m_current.dampingHz = smooth(m_current.dampingHz, m_target.dampingHz);
-    m_current.wetLeft = smooth(m_current.wetLeft, m_target.wetLeft);
-    m_current.wetRight = smooth(m_current.wetRight, m_target.wetRight);
-    m_current.stereoWidth = smooth(m_current.stereoWidth, m_target.stereoWidth);
-    m_current.inputGain = smooth(m_current.inputGain, m_target.inputGain);
-    m_preDelaySamplesCurrent = smooth(m_preDelaySamplesCurrent, m_preDelaySamplesTarget);
-    m_dampingPoleCurrent = smooth(m_dampingPoleCurrent, m_dampingPoleTarget);
-
+    smooth(m_current.wetLeft, m_target.wetLeft);
+    smooth(m_current.wetRight, m_target.wetRight);
+    smooth(m_current.stereoWidth, m_target.stereoWidth);
+    smooth(m_current.inputGain, m_target.inputGain);
+    smooth(m_preDelaySamplesCurrent, m_preDelaySamplesTarget);
+    smooth(m_dampingPoleCurrent, m_dampingPoleTarget);
     for (std::size_t i = 0; i < kFdnLineCount; ++i)
-    {
-        m_feedbackCurrent[i] = smooth(m_feedbackCurrent[i], m_feedbackTarget[i]);
-        m_voiceSendCurrent[i] = smooth(m_voiceSendCurrent[i], m_voiceSendTarget[i]);
-    }
-    for (std::size_t i = kFdnLineCount; i < kVoiceCount; ++i)
-        m_voiceSendCurrent[i] = smooth(m_voiceSendCurrent[i], m_voiceSendTarget[i]);
+        smooth(m_feedbackCurrent[i], m_feedbackTarget[i]);
+
+    m_coreSmoothActive = anyMoving;
 }
 
-double Reverb::ProcessPreDelay(std::vector<double>& buffer, double input)
+void Reverb::StepVoiceSendSmoothers()
 {
-    buffer[m_preDelayPosition] = Sanitize(input);
+    if (!m_voiceSmoothActive)
+        return;
 
-    double readPosition = static_cast<double>(m_preDelayPosition) - m_preDelaySamplesCurrent;
-    while (readPosition < 0.0)
-        readPosition += static_cast<double>(buffer.size());
-
-    const std::size_t first = static_cast<std::size_t>(readPosition);
-    const std::size_t second = (first + 1) % buffer.size();
-    const double fraction = readPosition - static_cast<double>(first);
-    return Sanitize(buffer[first] + (buffer[second] - buffer[first]) * fraction);
+    constexpr double kConvergeEps = 1.0e-12;
+    bool anyMoving = false;
+    for (std::size_t i = 0; i < kVoiceCount; ++i)
+    {
+        const double diff = m_voiceSendTarget[i] - m_voiceSendCurrent[i];
+        if (std::abs(diff) <= kConvergeEps)
+        {
+            m_voiceSendCurrent[i] = m_voiceSendTarget[i];
+        }
+        else
+        {
+            m_voiceSendCurrent[i] += diff * kSmoothingCoefficient;
+            anyMoving = true;
+        }
+    }
+    m_voiceSmoothActive = anyMoving;
 }
 
 double Reverb::ProcessAllpass(std::vector<double>& buffer, std::size_t& position,
                               double input, double coefficient)
 {
     const double delayed = buffer[position];
-    const double output = Sanitize(delayed - coefficient * input);
-    buffer[position] = Sanitize(input + coefficient * output);
-    position = (position + 1) % buffer.size();
+    const double output = delayed - coefficient * input;
+    double writeVal = input + coefficient * output;
+    if (std::abs(writeVal) < kSilenceFloor)
+        writeVal = 0.0;
+    buffer[position] = writeVal;
+    if (++position == buffer.size())
+        position = 0;
     return output;
 }
 
@@ -274,14 +298,15 @@ void Reverb::Hadamard8(std::array<double, kFdnLineCount>& values)
 
 void Reverb::Process(double sendLeft, double sendRight, double* wetLeft, double* wetRight)
 {
-    StepSmoothers();
+    StepCoreSmoothers();
     ProcessCore(sendLeft, sendRight, wetLeft, wetRight);
 }
 
 void Reverb::ProcessVoices(const StereoFrame* voices, std::size_t voiceCount,
                            double* wetLeft, double* wetRight)
 {
-    StepSmoothers();
+    StepCoreSmoothers();
+    StepVoiceSendSmoothers();
 
     double sendLeft = 0.0;
     double sendRight = 0.0;
@@ -299,33 +324,55 @@ void Reverb::ProcessVoices(const StereoFrame* voices, std::size_t voiceCount,
 
 void Reverb::ProcessCore(double sendLeft, double sendRight, double* wetLeft, double* wetRight)
 {
-    const double inputLeft = ProcessPreDelay(
-        m_preDelayLeft, Sanitize(sendLeft) * m_current.inputGain);
-    const double inputRight = ProcessPreDelay(
-        m_preDelayRight, Sanitize(sendRight) * m_current.inputGain);
-    m_preDelayPosition = (m_preDelayPosition + 1) % m_preDelayLeft.size();
+    const std::size_t preSize = m_preDelayLeft.size();
+    const double preInL = Sanitize(sendLeft) * m_current.inputGain;
+    const double preInR = Sanitize(sendRight) * m_current.inputGain;
+    m_preDelayLeft[m_preDelayPosition] = preInL;
+    m_preDelayRight[m_preDelayPosition] = preInR;
+
+    /* Share the single pre-delay read index + fraction across L and R with
+     * branch-based wrap (zero 64-bit integer divisions). */
+    double readPos = static_cast<double>(m_preDelayPosition) - m_preDelaySamplesCurrent;
+    if (readPos < 0.0)
+        readPos += static_cast<double>(preSize);
+    const std::size_t first = static_cast<std::size_t>(readPos);
+    const std::size_t second = (first + 1u == preSize) ? 0u : (first + 1u);
+    const double frac = readPos - static_cast<double>(first);
+    const double inputLeft = m_preDelayLeft[first] + (m_preDelayLeft[second] - m_preDelayLeft[first]) * frac;
+    const double inputRight = m_preDelayRight[first] + (m_preDelayRight[second] - m_preDelayRight[first]) * frac;
+    if (++m_preDelayPosition == preSize)
+        m_preDelayPosition = 0;
 
     std::array<double, kFdnLineCount> lineOutputs{};
     std::array<double, kFdnLineCount> feedback{};
+    const double dampOneMinus = 1.0 - m_dampingPoleCurrent;
+    const double dampPole = m_dampingPoleCurrent;
 
     for (std::size_t i = 0; i < kFdnLineCount; ++i)
     {
-        lineOutputs[i] = Sanitize(m_delayLines[i][m_delayPositions[i]]);
-        m_dampingState[i] = Sanitize(
-            (1.0 - m_dampingPoleCurrent) * lineOutputs[i] +
-            m_dampingPoleCurrent * m_dampingState[i]);
-        feedback[i] = m_dampingState[i];
+        const double outSample = m_delayLines[i][m_delayPositions[i]];
+        lineOutputs[i] = outSample;
+        double damp = dampOneMinus * outSample + dampPole * m_dampingState[i];
+        if (std::abs(damp) < kSilenceFloor)
+            damp = 0.0;
+        m_dampingState[i] = damp;
+        feedback[i] = damp;
     }
 
     Hadamard8(feedback);
 
+    const double injScale = kInternalInputGain * kInvSqrt8;
+    const double injL = inputLeft * injScale;
+    const double injR = inputRight * injScale;
     for (std::size_t i = 0; i < kFdnLineCount; ++i)
     {
-        const double injection = kInternalInputGain * kInvSqrt8 *
-            (inputLeft * kInputLeft[i] + inputRight * kInputRight[i]);
-        m_delayLines[i][m_delayPositions[i]] = Sanitize(
-            injection + m_feedbackCurrent[i] * feedback[i]);
-        m_delayPositions[i] = (m_delayPositions[i] + 1) % m_delayLines[i].size();
+        const double injection = injL * kInputLeft[i] + injR * kInputRight[i];
+        double nextSample = injection + m_feedbackCurrent[i] * feedback[i];
+        if (std::abs(nextSample) < kSilenceFloor)
+            nextSample = 0.0;
+        m_delayLines[i][m_delayPositions[i]] = nextSample;
+        if (++m_delayPositions[i] == kDelayLengths[i])
+            m_delayPositions[i] = 0;
     }
 
     double left = 0.0;

@@ -19,7 +19,7 @@
 
 #include "PsyX_XAStream.h"
 
-#include <cassert>
+#include "PsyX_AudioTestCheck.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -60,7 +60,7 @@ double SpurRejectionDb(double toneHz)
     const int    kInFrames = 37800;          /* one second */
 
     PsyX_XAStream* stream = PsyX_XAStream_Create();
-    assert(stream != nullptr);
+    PSYX_TEST_CHECK(stream != nullptr);
     PsyX_XAStream_Reset(stream);
 
     std::vector<int16_t> in;
@@ -77,7 +77,7 @@ double SpurRejectionDb(double toneHz)
     std::vector<int16_t> out(60000u * 2u);
     const uint32_t got = PsyX_XAStream_Pop44100Stereo(stream, out.data(), 60000);
     PsyX_XAStream_Destroy(stream);
-    assert(got > 40000u);
+    PSYX_TEST_CHECK(got > 40000u);
 
     /* Skip the filter's start-up and tail-off; window the rest, or the
      * fundamental's own leakage buries everything at about -40 dB and the test
@@ -98,7 +98,7 @@ double SpurRejectionDb(double toneHz)
             continue;                       /* the fundamental's own skirt */
         worst = std::max(worst, BinMagnitude(mono, hz, kOutRate));
     }
-    assert(worst > 0.0);
+    PSYX_TEST_CHECK(worst > 0.0);
     return 20.0 * std::log10(fundamental / worst);
 }
 }
@@ -120,7 +120,7 @@ int main()
         const double db = SpurRejectionDb(c.hz);
         std::printf("XA resampler %6.0f Hz: worst spur %.1f dB below (need %.0f)\n",
                     c.hz, db, c.minDb);
-        assert(db >= c.minDb);
+        PSYX_TEST_CHECK(db >= c.minDb);
     }
 
     std::printf("PsyX_XAStream fidelity: OK\n");

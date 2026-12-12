@@ -11,8 +11,20 @@ software modes share one SPU RAM/register/voice state model.
 | 3 | Modern | Recreates the intended result using contemporary high-quality DSP designs | 352.8 kHz | 176.4 or 352.8 kHz |
 
 Software output is restricted to direct members of the 44.1 kHz family:
-44.1, 88.2, 176.4, and 352.8 kHz. Authentic and High Precision do not render
-natively at 352.8 kHz; Modern can be decimated to any lower listed rate.
+44.1, 88.2, 176.4, and 352.8 kHz. Passing `rate = 0` (`auto`) to
+`PsyX_SPUAL_ConfigureOutput` negotiates across the renderer's supported family
+(44.1 kHz for Authentic; 44.1–176.4 kHz for High Precision; 44.1–352.8 kHz for
+Modern, preferring the highest supported device rate). Authentic and High
+Precision do not render natively at 352.8 kHz; Modern can be decimated to any
+lower listed rate.
+
+`PsyX_SPUAL_ConfigureSpatial` enables an optional OpenAL spatial sink (stereo,
+quad, 5.1, 7.1, or HRTF) over the 44.1 kHz Authentic per-voice synthesis and XA
+path.
+
+High Precision and Modern DSP state (reverb banks, 64-tap windowed-sinc
+resamplers, and Reference XA) are allocated lazily on first use of those modes,
+keeping the default Authentic footprint around ~531 KiB.
 
 ## Processing comparison
 
@@ -39,7 +51,8 @@ The software SPU implements:
 - 512 KiB SPU RAM and 24 voices
 - SPU ADPCM decoding
 - Gaussian interpolation, ADSR, signed volume, and volume sweeps
-- Pitch modulation, noise generation, key state, and ENDX
+- Pitch modulation, noise generation (`SpuSetNoiseClock`, `SpuSetNoiseVoice`,
+  `SpuSetPitchLFOVoice`), key state, and ENDX
 - Decoded CD/XA input
 - The PSX RAM-backed reverb algorithm in Authentic
 - High Precision and Modern renderers over the same register and voice state

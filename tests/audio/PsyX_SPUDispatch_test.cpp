@@ -1,11 +1,13 @@
 #include "audio/PsyX_SPUAL_ext.h"
-
-#include <cassert>
+#include "PsyX_AudioTestCheck.h"
 
 static int g_legacyInit;
 static int g_softwareInit;
 static int g_softwareRenderer = -1;
 static int g_legacyAdsr = -1;
+static int g_noiseClock = 0;
+static u_int g_noiseMask = 0;
+static u_int g_pmonMask = 0;
 
 extern "C"
 {
@@ -63,9 +65,24 @@ int PsyX_SPUSoftware_AllocAt(u_int, int) { return 0; }
 int PsyX_SPUSoftware_SetTransferMode(int mode) { return mode; }
 void PsyX_SPUSoftware_SetCommonAttr(SpuCommonAttr*) {}
 void PsyX_SPUSoftware_GetCommonAttr(SpuCommonAttr*) {}
+int PsyX_SPUSoftware_SetNoiseClock(int c) { g_noiseClock = c; return g_noiseClock; }
+int PsyX_SPUSoftware_GetNoiseClock() { return g_noiseClock; }
+u_int PsyX_SPUSoftware_SetNoiseVoice(int onOff, u_int bits)
+{
+	if (onOff) g_noiseMask |= bits; else g_noiseMask &= ~bits;
+	return g_noiseMask;
+}
+u_int PsyX_SPUSoftware_GetNoiseVoice() { return g_noiseMask; }
+u_int PsyX_SPUSoftware_SetPitchLFOVoice(int onOff, u_int bits)
+{
+	if (onOff) g_pmonMask |= bits; else g_pmonMask &= ~bits;
+	return g_pmonMask;
+}
+u_int PsyX_SPUSoftware_GetPitchLFOVoice() { return g_pmonMask; }
 void PsyX_SPUSoftware_GetReverbModeParam(SpuReverbAttr*) {}
 int PsyX_SPUSoftware_ClearReverbWorkArea() { return 0; }
 void PsyX_SPUSoftware_ConfigureOutput(int, int, int, int) {}
+void PsyX_SPUSoftware_ConfigureSpatial(int, int) {}
 void PsyX_SPUSoftware_SetKeyOnMasterExempt(int) {}
 int PsyX_SPUSoftware_ConfigureRenderer(int renderer, int, int, int)
 {
@@ -84,28 +101,39 @@ u_int PsyX_SPUSoftware_GetQueuedXaFrames() { return 23; }
 
 int main()
 {
-	assert(PsyX_SPUAL_InitSound() == 1);
-	assert(g_legacyInit == 1 && g_softwareInit == 0);
-	assert(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_InitSound() == 1);
+	PSYX_TEST_CHECK(g_legacyInit == 1 && g_softwareInit == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 0);
 	PsyX_SPUAL_ShutdownSound();
 
-	assert(PsyX_SPUAL_ConfigureRenderer(4, 0, 0, 0) == 0);
-	assert(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 1);
-	assert(g_softwareRenderer == 0);
-	assert(PsyX_SPUAL_InitSound() == 1);
-	assert(g_softwareInit == 1);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(4, 0, 0, 0) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(1, 0, 0, 0) == 1);
+	PSYX_TEST_CHECK(g_softwareRenderer == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_InitSound() == 1);
+	PSYX_TEST_CHECK(g_softwareInit == 1);
 	PsyX_SPUAL_ShutdownSound();
 
-	assert(PsyX_SPUAL_ConfigureRenderer(0, 0, 0, 0) == 1);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(0, 0, 0, 0) == 1);
 	PsyX_SPUAL_SetAdsrEnabled(7);
-	assert(g_legacyAdsr == 7);
+	PSYX_TEST_CHECK(g_legacyAdsr == 7);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetNoiseClock(0x15) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetNoiseVoice(1, 0x05) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetPitchLFOVoice(1, 0x0A) == 0);
 	short sample = 0;
-	assert(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 0);
-	assert(PsyX_SPUAL_IsXaDrained() == 1);
+	PSYX_TEST_CHECK(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 0);
+	PSYX_TEST_CHECK(PsyX_SPUAL_IsXaDrained() == 1);
 
-	assert(PsyX_SPUAL_ConfigureRenderer(3, 0, 0, 0) == 1);
-	assert(g_softwareRenderer == 2);
-	assert(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 17);
-	assert(PsyX_SPUAL_GetQueuedXaFrames() == 23);
+	PSYX_TEST_CHECK(PsyX_SPUAL_ConfigureRenderer(3, 0, 0, 0) == 1);
+	PSYX_TEST_CHECK(g_softwareRenderer == 2);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetNoiseClock(0x15) == 0x15);
+	PSYX_TEST_CHECK(PsyX_SPUAL_GetNoiseClock() == 0x15);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetNoiseVoice(1, 0x05) == 0x05);
+	PSYX_TEST_CHECK(PsyX_SPUAL_GetNoiseVoice() == 0x05);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetNoiseVoice(0, 0x01) == 0x04);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetPitchLFOVoice(1, 0x0A) == 0x0A);
+	PSYX_TEST_CHECK(PsyX_SPUAL_GetPitchLFOVoice() == 0x0A);
+	PSYX_TEST_CHECK(PsyX_SPUAL_SetPitchLFOVoice(0, 0x02) == 0x08);
+	PSYX_TEST_CHECK(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 17);
+	PSYX_TEST_CHECK(PsyX_SPUAL_GetQueuedXaFrames() == 23);
 	return 0;
 }

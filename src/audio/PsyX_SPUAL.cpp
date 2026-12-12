@@ -788,10 +788,9 @@ static int decodeSound(u_char* iData, int soundSize, short* oData, int* loopStar
 	return k;
 }
 
-/* Optional per-sound sample replacement, installed by the host port. Left NULL
- * here so PsyCross still links and behaves identically on its own — the host
- * assigns it when loose-file sound mods are in play. */
-extern "C" PsyX_SfxOverrideFn g_PsyX_SfxOverride = NULL;
+/* Optional per-sound sample replacement, installed by the host port.
+ * Defined in PsyX_SPUCore.cpp (always linked, default visibility) so both
+ * backends and standalone DSP tests share the single symbol. */
 
 static void UpdateVoiceSample(SPUALVoice* voice)
 {

@@ -1,4 +1,5 @@
 #include "PsyX_SPUReverb.h"
+#include "PsyX_SPUReverbPresets.h"
 
 #include <cstring>
 
@@ -63,130 +64,6 @@ int32_t NegVol(int16_t v)
     return (v == -0x8000) ? 0x7FFF : -static_cast<int32_t>(v);
 }
 
-constexpr int16_t S16(uint16_t bits) { return static_cast<int16_t>(bits); }
-
-// clang-format off
-constexpr Preset kPresets[static_cast<int>(PresetId::Count)] = {
-    // --- Off / size=80h bytes --------------------------------------------
-    // NOTE: psx-spx explicitly calls for offset fields of 0001h (not 0000h)
-    // "otherwise zerofilling the reverb buffer seems to fail". Reproduced
-    // verbatim.
-    // NOTE on workAreaBytes: psx-spx's own worked example labels this preset
-    // "size=10h dummy bytes", but this repo's shipped PsyQ constant table
-    // (src/bodyprog/libsd/smf_tables.h: sd_reverb_area_size[0] == 0x80)
-    // disagrees with that documentation text. Since the size is only used to
-    // compute mBASE (it has no effect on the register values above, which
-    // are unaffected either way), the repo's own concrete, directly
-    // verifiable shipped value (0x80) is used here in preference to
-    // psx-spx's documentation-only example figure.
-    { PresetId::Off, "Off", 0x80, {
-        /*dAPF1,dAPF2*/ 0x0000,0x0000, /*vIIR*/ S16(0x0000),
-        /*vCOMB1-4*/ S16(0x0000),S16(0x0000),S16(0x0000),S16(0x0000), /*vWALL*/ S16(0x0000),
-        /*vAPF1,vAPF2*/ S16(0x0000),S16(0x0000),
-        /*mLSAME,mRSAME*/ 0x0001,0x0001, /*mLCOMB1,mRCOMB1*/ 0x0001,0x0001, /*mLCOMB2,mRCOMB2*/ 0x0001,0x0001,
-        /*dLSAME,dRSAME*/ 0x0000,0x0000, /*mLDIFF,mRDIFF*/ 0x0001,0x0001, /*mLCOMB3,mRCOMB3*/ 0x0001,0x0001, /*mLCOMB4,mRCOMB4*/ 0x0001,0x0001,
-        /*dLDIFF,dRDIFF*/ 0x0000,0x0000, /*mLAPF1,mRAPF1*/ 0x0001,0x0001, /*mLAPF2,mRAPF2*/ 0x0001,0x0001,
-        /*vLIN,vRIN*/ S16(0x0000),S16(0x0000)
-    }},
-    // --- Room / size=26C0h bytes ---------------------------------------
-    // Double-verified: matches psx-spx "Room" example verbatim AND matches
-    // this game's own shipped PsyQ constant table
-    // (src/bodyprog/libsd/smf_tables.h: _spu_rev_param[18..33], packed as
-    // 16 little-endian u32 = 32 u16, decoding to exactly these values) --
-    // this is the preset Silent Hill uses (SPU_REV_MODE_ROOM == 1, and
-    // sd_reverb_area_size[1] == 0x26C0 matches this size exactly).
-    { PresetId::Room, "Room", 0x26C0, {
-        0x007D,0x005B, S16(0x6D80),
-        S16(0x54B8),S16(0xBED0),S16(0x0000),S16(0x0000), S16(0xBA80),
-        S16(0x5800),S16(0x5300),
-        0x04D6,0x0333, 0x03F0,0x0227, 0x0374,0x01EF,
-        0x0334,0x01B5, 0x0000,0x0000, 0x0000,0x0000, 0x0000,0x0000,
-        0x0000,0x0000, 0x01B4,0x0136, 0x00B8,0x005C,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Studio Small / size=1F40h bytes -------------------------------
-    { PresetId::StudioSmall, "Studio Small", 0x1F40, {
-        0x0033,0x0025, S16(0x70F0),
-        S16(0x4FA8),S16(0xBCE0),S16(0x4410),S16(0xC0F0), S16(0x9C00),
-        S16(0x5280),S16(0x4EC0),
-        0x03E4,0x031B, 0x03A4,0x02AF, 0x0372,0x0266,
-        0x031C,0x025D, 0x025C,0x018E, 0x022F,0x0135, 0x01D2,0x00B7,
-        0x018F,0x00B5, 0x00B4,0x0080, 0x004C,0x0026,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Studio Medium / size=4840h bytes ------------------------------
-    { PresetId::StudioMedium, "Studio Medium", 0x4840, {
-        0x00B1,0x007F, S16(0x70F0),
-        S16(0x4FA8),S16(0xBCE0),S16(0x4510),S16(0xBEF0), S16(0xB4C0),
-        S16(0x5280),S16(0x4EC0),
-        0x0904,0x076B, 0x0824,0x065F, 0x07A2,0x0616,
-        0x076C,0x05ED, 0x05EC,0x042E, 0x050F,0x0305, 0x0462,0x02B7,
-        0x042F,0x0265, 0x0264,0x01B2, 0x0100,0x0080,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Studio Large / size=6FE0h bytes -------------------------------
-    { PresetId::StudioLarge, "Studio Large", 0x6FE0, {
-        0x00E3,0x00A9, S16(0x6F60),
-        S16(0x4FA8),S16(0xBCE0),S16(0x4510),S16(0xBEF0), S16(0xA680),
-        S16(0x5680),S16(0x52C0),
-        0x0DFB,0x0B58, 0x0D09,0x0A3C, 0x0BD9,0x0973,
-        0x0B59,0x08DA, 0x08D9,0x05E9, 0x07EC,0x04B0, 0x06EF,0x03D2,
-        0x05EA,0x031D, 0x031C,0x0238, 0x0154,0x00AA,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Hall / size=ADE0h bytes ----------------------------------------
-    { PresetId::Hall, "Hall", 0xADE0, {
-        0x01A5,0x0139, S16(0x6000),
-        S16(0x5000),S16(0x4C00),S16(0xB800),S16(0xBC00), S16(0xC000),
-        S16(0x6000),S16(0x5C00),
-        0x15BA,0x11BB, 0x14C2,0x10BD, 0x11BC,0x0DC1,
-        0x11C0,0x0DC3, 0x0DC0,0x09C1, 0x0BC4,0x07C1, 0x0A00,0x06CD,
-        0x09C2,0x05C1, 0x05C0,0x041A, 0x0274,0x013A,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Space Echo / size=F6C0h bytes ----------------------------------
-    { PresetId::SpaceEcho, "Space Echo", 0xF6C0, {
-        0x033D,0x0231, S16(0x7E00),
-        S16(0x5000),S16(0xB400),S16(0xB000),S16(0x4C00), S16(0xB000),
-        S16(0x6000),S16(0x5400),
-        0x1ED6,0x1A31, 0x1D14,0x183B, 0x1BC2,0x16B2,
-        0x1A32,0x15EF, 0x15EE,0x1055, 0x1334,0x0F2D, 0x11F6,0x0C5D,
-        0x1056,0x0AE1, 0x0AE0,0x07A2, 0x0464,0x0232,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Chaos Echo (almost infinite) / size=18040h bytes ---------------
-    { PresetId::ChaosEcho, "Chaos Echo", 0x18040, {
-        0x0001,0x0001, S16(0x7FFF),
-        S16(0x7FFF),S16(0x0000),S16(0x0000),S16(0x0000), S16(0x8100),
-        S16(0x0000),S16(0x0000),
-        0x1FFF,0x0FFF, 0x1005,0x0005, 0x0000,0x0000,
-        0x1005,0x0005, 0x0000,0x0000, 0x0000,0x0000, 0x0000,0x0000,
-        0x0000,0x0000, 0x1004,0x1002, 0x0004,0x0002,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Delay (one-shot echo) / size=18040h bytes -----------------------
-    { PresetId::Delay, "Delay", 0x18040, {
-        0x0001,0x0001, S16(0x7FFF),
-        S16(0x7FFF),S16(0x0000),S16(0x0000),S16(0x0000), S16(0x0000),
-        S16(0x0000),S16(0x0000),
-        0x1FFF,0x0FFF, 0x1005,0x0005, 0x0000,0x0000,
-        0x1005,0x0005, 0x0000,0x0000, 0x0000,0x0000, 0x0000,0x0000,
-        0x0000,0x0000, 0x1004,0x1002, 0x0004,0x0002,
-        S16(0x8000),S16(0x8000)
-    }},
-    // --- Half Echo / size=3C00h bytes -----------------------------------
-    { PresetId::HalfEcho, "Half Echo", 0x3C00, {
-        0x0017,0x0013, S16(0x70F0),
-        S16(0x4FA8),S16(0xBCE0),S16(0x4510),S16(0xBEF0), S16(0x8500),
-        S16(0x5F80),S16(0x54C0),
-        0x0371,0x02AF, 0x02E5,0x01DF, 0x02B0,0x01D7,
-        0x0358,0x026A, 0x01D6,0x011E, 0x012D,0x00B1, 0x011F,0x0059,
-        0x01A0,0x00E3, 0x0058,0x0040, 0x0028,0x0014,
-        S16(0x8000),S16(0x8000)
-    }},
-};
-// clang-format on
-
 } // namespace
 
 const Preset& GetPreset(PresetId id)
@@ -194,7 +71,7 @@ const Preset& GetPreset(PresetId id)
     int idx = static_cast<int>(id);
     if (idx < 0 || idx >= static_cast<int>(PresetId::Count))
         idx = static_cast<int>(PresetId::Off);
-    return kPresets[idx];
+    return PsyX_SPUReverbDetail::kPresets<Preset, PresetId>[idx];
 }
 
 Reverb::Reverb()
@@ -341,8 +218,11 @@ void Reverb::Process(uint8_t* ram, uint32_t ramSizeBytes,
         {
             const int16_t* src = &m_downsampleBuffer[ch][(m_resamplePos - 38u) & 0x3Fu];
             int32_t acc = 0;
-            for (int i = 0; i < 20; i++)
-                acc += kFirCoeffs[i] * static_cast<int32_t>(src[2 * i]);
+            /* Symmetric FIR (kFirCoeffs[i] == kFirCoeffs[19 - i]): folding
+             * mirrored taps halves the multiplies with bit-identical math. */
+            for (int i = 0; i < 10; i++)
+                acc += kFirCoeffs[i] *
+                    (static_cast<int32_t>(src[2 * i]) + static_cast<int32_t>(src[2 * (19 - i)]));
             acc += kFirCenterTap * static_cast<int32_t>(src[19]);
             downsampled[ch] = Clamp16(acc >> 15);
         }
@@ -447,8 +327,9 @@ void Reverb::Process(uint8_t* ram, uint32_t ramSizeBytes,
         {
             const int16_t* src = &m_upsampleBuffer[ch][((m_resamplePos >> 1) - 19u) & 0x1Fu];
             int32_t acc = 0;
-            for (int i = 0; i < 20; i++)
-                acc += kFirCoeffs[i] * static_cast<int32_t>(src[i]);
+            for (int i = 0; i < 10; i++)
+                acc += kFirCoeffs[i] *
+                    (static_cast<int32_t>(src[i]) + static_cast<int32_t>(src[19 - i]));
             out[ch] = Clamp16(acc >> 14);
         }
     }

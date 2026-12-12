@@ -80,9 +80,9 @@ private:
     static void Hadamard8(std::array<double, kFdnLineCount>& values);
 
     void UpdateTargets(const RoomParameters& parameters);
-    void StepSmoothers();
+    void StepCoreSmoothers();
+    void StepVoiceSendSmoothers();
     void ProcessCore(double sendLeft, double sendRight, double* wetLeft, double* wetRight);
-    double ProcessPreDelay(std::vector<double>& buffer, double input);
     static double ProcessAllpass(std::vector<double>& buffer, std::size_t& position,
                                  double input, double coefficient);
 
@@ -106,6 +106,8 @@ private:
     double m_dampingPoleTarget = 0.0;
     double m_preDelaySamplesCurrent = 0.0;
     double m_preDelaySamplesTarget = 0.0;
+    bool m_coreSmoothActive = false;
+    bool m_voiceSmoothActive = false;
 
     std::array<double, kVoiceCount> m_voiceSendCurrent{};
     std::array<double, kVoiceCount> m_voiceSendTarget{};
