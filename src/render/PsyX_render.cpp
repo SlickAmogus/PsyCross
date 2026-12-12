@@ -2583,12 +2583,12 @@ int g_PsxFogToBlack = 0;
  * to GL_SRC_ALPHA, and it is resolved per texel (not after the bilinear mix)
  * so a colour-0 texel still reads as a hole when its neighbours do not. */
 #define GPU_PACK_RG_FUNC\
-	"	uniform sampler2D s_rgLut;\n"
+	"	uniform highp sampler2D s_rgLut;\n"
 
 #define GPU_DECODE_RG_FUNC\
 	"	vec4 lut(vec2 rg) {\n"\
 	"		vec2 idx = (floor(rg * 255.0 + 0.5) + 0.5) * (1.0 / 256.0);\n"\
-	"		vec4 t = SH_TEX0(s_rgLut, idx);\n"\
+	"		highp vec4 t = SH_TEX0(s_rgLut, idx);\n"\
 	"		vec3 c = floor(t.rgb * 255.0 + 0.5) * (1.0 / 256.0);\n"\
 	"		return vec4(c, (rg.x + rg.y == 0.0) ? 0.0 : (t.w > 0.25 ? 0.5 : 1.0));\n"\
 	"	}\n"
@@ -2919,15 +2919,21 @@ int g_PsxFogToBlack = 0;
  * slightly differently, so floor() lands one bucket off and colours / palette
  * lookups corrupt. Snap each channel to its exact integer byte right at the
  * source so all downstream math is bit-exact on every driver (a no-op where
- * normalisation is already exact). */
+ * normalisation is already exact).
+ *
+ * The snap runs in highp: an unqualified GLSL ES sampler2D is lowp, so an ES
+ * driver that evaluates lowp as fp16 (Apple GPUs, Adreno, Mali) rounded
+ * k * (1/255) for k = 0xD0 / 0x90 down a half-step, the 4-bit decode read a
+ * CLUT index one past the palette, and stray texels showed in the dialog
+ * font. Desktop GL accepts and ignores the qualifiers. */
 #if (VRAM_FORMAT == GL_LUMINANCE_ALPHA)
 #define GPU_FETCH_VRAM_FUNC\
-		"	uniform sampler2D s_texture;\n"\
-		"	vec2 VRAM(vec2 uv) { return floor(SH_TEX0(s_texture, uv).ra * 255.0 + 0.5) * (1.0 / 255.0); }\n"
+		"	uniform highp sampler2D s_texture;\n"\
+		"	vec2 VRAM(vec2 uv) { highp vec2 raw = SH_TEX0(s_texture, uv).ra; return floor(raw * 255.0 + 0.5) * (1.0 / 255.0); }\n"
 #else
 #define GPU_FETCH_VRAM_FUNC\
-		"	uniform sampler2D s_texture;\n"\
-		"	vec2 VRAM(vec2 uv) { return floor(SH_TEX0(s_texture, uv).rg * 255.0 + 0.5) * (1.0 / 255.0); }\n"
+		"	uniform highp sampler2D s_texture;\n"\
+		"	vec2 VRAM(vec2 uv) { highp vec2 raw = SH_TEX0(s_texture, uv).rg; return floor(raw * 255.0 + 0.5) * (1.0 / 255.0); }\n"
 #endif
 
 /* PGXP path (only when u_pgxpEnabled AND this vertex has a precise W>0):
