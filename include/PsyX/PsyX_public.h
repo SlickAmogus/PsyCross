@@ -267,6 +267,9 @@ typedef struct PsyX_XLight
 } PsyX_XLight;
 extern void PsyX_SetExtraLights(const PsyX_XLight* lights, int count);
 
+/* Debug view of the PBR maps: 0 off, 1 normal, 2 occlusion, 3 roughness, 4 metal, 5 height. */
+extern void PsyX_SetPbrView(int view);
+
 /* Optional per-sound sample replacement. A voice plays from an SPU address; the
  * host may answer that address with its own PCM (any length or rate) instead of
  * the ADPCM resident there, which is how loose-file sound mods bypass both the
