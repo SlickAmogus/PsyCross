@@ -23,6 +23,11 @@ struct PsyX_XAStream
     uint32_t sixStep;
     uint32_t ringPos;
     XAFrame  ring[32];
+    /* Arbitrary loose WAV / FMV rate resampler state (used only when sourceHz
+     * is not native PSX XA 37800/18900 Hz; native XA stays 100% bit-exact). */
+    uint64_t arbPhaseNum;
+    XAFrame  arbPrev;
+    bool     arbHasPrev;
     /* Power-of-two circular output buffer (avoids vector::erase compaction on
      * every Pop44100Stereo call). */
     std::vector<XAFrame> output;
@@ -157,6 +162,9 @@ void PsyX_XAStream_Reset(PsyX_XAStream* stream)
     stream->sixStep = 6;
     stream->ringPos = 0;
     memset(stream->ring, 0, sizeof(stream->ring));
+    stream->arbPhaseNum = 0;
+    stream->arbPrev = { 0, 0 };
+    stream->arbHasPrev = false;
     stream->outputHead = 0;
     stream->outputCount = 0;
     ++stream->resetCount;
@@ -173,7 +181,7 @@ int PsyX_XAStream_Push(PsyX_XAStream* stream, const int16_t* interleaved,
 {
     if (!stream || !interleaved || frames == 0)
         return 0;
-    if ((sourceHz != 37800 && sourceHz != 18900) || (channels != 1 && channels != 2))
+    if (sourceHz < 8000u || sourceHz > 192000u || (channels != 1 && channels != 2))
         return 0;
     if (stream->sourceHz != 0 &&
         (stream->sourceHz != sourceHz || stream->channels != channels))
@@ -184,19 +192,89 @@ int PsyX_XAStream_Push(PsyX_XAStream* stream, const int16_t* interleaved,
 
     stream->sourceHz = sourceHz;
     stream->channels = channels;
-    const uint64_t expectedNew =
-        ((static_cast<uint64_t>(frames) * (sourceHz == 18900 ? 2u : 1u)) / 6u + 1u) * 7u;
-    EnsureOutputCapacity(stream, stream->outputCount + static_cast<size_t>(expectedNew));
     const size_t outputBefore = stream->outputCount;
 
-    for (uint32_t i = 0; i < frames; ++i)
+    if (sourceHz == 37800u || sourceHz == 18900u)
     {
-        XAFrame frame;
-        frame.l = interleaved[i * channels];
-        frame.r = channels == 2 ? interleaved[i * 2 + 1] : frame.l;
-        Push37800Frame(stream, frame);
-        if (sourceHz == 18900)
+        const uint64_t expectedNew =
+            ((static_cast<uint64_t>(frames) * (sourceHz == 18900u ? 2u : 1u)) / 6u + 1u) * 7u;
+        EnsureOutputCapacity(stream, stream->outputCount + static_cast<size_t>(expectedNew));
+
+        for (uint32_t i = 0; i < frames; ++i)
+        {
+            XAFrame frame;
+            frame.l = interleaved[i * channels];
+            frame.r = channels == 2 ? interleaved[i * 2 + 1] : frame.l;
             Push37800Frame(stream, frame);
+            if (sourceHz == 18900u)
+                Push37800Frame(stream, frame);
+        }
+    }
+    else if (sourceHz == 44100u)
+    {
+        EnsureOutputCapacity(stream, stream->outputCount + frames);
+        const size_t mask = stream->outputMask;
+        size_t writePos = (stream->outputHead + stream->outputCount) & mask;
+        for (uint32_t i = 0; i < frames; ++i)
+        {
+            XAFrame frame;
+            frame.l = interleaved[i * channels];
+            frame.r = channels == 2 ? interleaved[i * 2 + 1] : frame.l;
+            stream->output[writePos] = frame;
+            writePos = (writePos + 1u) & mask;
+        }
+        stream->outputCount += frames;
+    }
+    else
+    {
+        /* Exact rational phase linear resampler to 44100 Hz for loose WAV voice
+         * overrides and exclusive-mode FMV audio at arbitrary rates (e.g. 48 kHz,
+         * 22.05 kHz). */
+        constexpr uint64_t kTargetHz = 44100u;
+        const uint64_t expectedNew =
+            (static_cast<uint64_t>(frames) * kTargetHz) / sourceHz +
+            (kTargetHz / sourceHz) + 4u;
+        EnsureOutputCapacity(stream, stream->outputCount + static_cast<size_t>(expectedNew));
+        const size_t mask = stream->outputMask;
+        size_t writePos = (stream->outputHead + stream->outputCount) & mask;
+        size_t added = 0;
+
+        for (uint32_t i = 0; i < frames; ++i)
+        {
+            XAFrame cur;
+            cur.l = interleaved[i * channels];
+            cur.r = channels == 2 ? interleaved[i * 2 + 1] : cur.l;
+            if (!stream->arbHasPrev)
+            {
+                stream->arbPrev = cur;
+                stream->arbHasPrev = true;
+                stream->arbPhaseNum = 0;
+                continue;
+            }
+            while (stream->arbPhaseNum < kTargetHz)
+            {
+                const int64_t frac = static_cast<int64_t>(stream->arbPhaseNum);
+                const int64_t inv = static_cast<int64_t>(kTargetHz) - frac;
+                XAFrame out;
+                out.l = ClampS16(static_cast<int32_t>(
+                    (static_cast<int64_t>(stream->arbPrev.l) * inv +
+                     static_cast<int64_t>(cur.l) * frac +
+                     static_cast<int64_t>(kTargetHz / 2u)) /
+                    static_cast<int64_t>(kTargetHz)));
+                out.r = ClampS16(static_cast<int32_t>(
+                    (static_cast<int64_t>(stream->arbPrev.r) * inv +
+                     static_cast<int64_t>(cur.r) * frac +
+                     static_cast<int64_t>(kTargetHz / 2u)) /
+                    static_cast<int64_t>(kTargetHz)));
+                stream->output[writePos] = out;
+                writePos = (writePos + 1u) & mask;
+                ++added;
+                stream->arbPhaseNum += sourceHz;
+            }
+            stream->arbPhaseNum -= kTargetHz;
+            stream->arbPrev = cur;
+        }
+        stream->outputCount += added;
     }
 
     stream->consumedInputFrames += frames;

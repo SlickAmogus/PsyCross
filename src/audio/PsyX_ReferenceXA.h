@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define PSYX_REFERENCEXA_OUTPUT_RATE_HZ 352800u
+#define PSYX_REFERENCEXA_IDEAL_OUTPUT_RATE_HZ 176400u
 
 #if defined(_LANGUAGE_C_PLUS_PLUS) || defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
@@ -13,6 +14,8 @@ extern "C" {
 typedef struct PsyX_ReferenceXA PsyX_ReferenceXA;
 
 PsyX_ReferenceXA* PsyX_ReferenceXA_Create(void);
+PsyX_ReferenceXA* PsyX_ReferenceXA_CreateForRate(uint32_t outputRateHz);
+uint32_t PsyX_ReferenceXA_OutputRate(const PsyX_ReferenceXA* src);
 void PsyX_ReferenceXA_Destroy(PsyX_ReferenceXA* src);
 void PsyX_ReferenceXA_Reset(PsyX_ReferenceXA* src);
 

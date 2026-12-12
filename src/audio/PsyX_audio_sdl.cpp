@@ -31,13 +31,16 @@ public:
 				outputRate = rate;
 				break;
 			}
-		if (outputRate == 0 ||
-			(params.config.allowed_container_mask & PSYX_AUDIO_CONTAINER_S16) == 0)
+		const bool allowF32 =
+			(params.config.allowed_container_mask & PSYX_AUDIO_CONTAINER_F32) != 0;
+		const bool allowS16 =
+			(params.config.allowed_container_mask & PSYX_AUDIO_CONTAINER_S16) != 0;
+		if (outputRate == 0 || (!allowF32 && !allowS16))
 		{
 			params.shared->setFailure(
 				PSYX_AUDIO_ERROR_UNSUPPORTED_FORMAT,
 				0,
-				"SDL requires a supported 44.1kHz-family signed 16-bit format");
+				"SDL requires a supported 44.1kHz-family signed 16-bit or 32-bit float format");
 			return PSYX_AUDIO_ERROR_UNSUPPORTED_FORMAT;
 		}
 
@@ -59,42 +62,84 @@ public:
 			ownsAudioSubsystem_ = true;
 		}
 
-		SDL_AudioSpec wanted{};
-		wanted.freq = static_cast<int>(outputRate_);
-		wanted.format = AUDIO_S16SYS;
-		wanted.channels = 2;
-		wanted.samples = chooseSamples(outputRate_, params.config.target_latency_ms);
-		wanted.callback = &SdlSink::audioCallback;
-		wanted.userdata = this;
-
 		const char* deviceName =
 			params.config.device_id_utf8 && params.config.device_id_utf8[0]
 				? params.config.device_id_utf8
 				: nullptr;
-		SDL_AudioSpec obtained{};
-		device_ = SDL_OpenAudioDevice(deviceName, 0, &wanted, &obtained, 0);
-		if (device_ == 0)
+		/* Prefer 32-bit float on SDL for High Precision / Modern float64 renderers
+		 * so PipeWire / PulseAudio / CoreAudio receive full headroom without an
+		 * unnecessary 16-bit truncation; fall back cleanly to S16 if unsupported. */
+		SDL_AudioFormat candidates[2]{};
+		int candidateCount = 0;
+		const bool preferF32 = (renderCallbackFloat64_ != nullptr) && allowF32;
+		if (preferF32)
 		{
-			const char* error = SDL_GetError();
-			shared_->setFailure(PSYX_AUDIO_ERROR_NO_DEVICE, 0, error);
-			releaseSubsystem();
-			return PSYX_AUDIO_ERROR_NO_DEVICE;
+			candidates[candidateCount++] = AUDIO_F32SYS;
+			if (allowS16)
+				candidates[candidateCount++] = AUDIO_S16SYS;
+		}
+		else
+		{
+			if (allowS16)
+				candidates[candidateCount++] = AUDIO_S16SYS;
+			if (allowF32)
+				candidates[candidateCount++] = AUDIO_F32SYS;
 		}
 
-		if (obtained.freq != static_cast<int>(outputRate_) || obtained.format != AUDIO_S16SYS ||
-			obtained.channels != 2)
+		SDL_AudioSpec obtained{};
+		SDL_AudioFormat chosenFormat = 0;
+		bool openedAny = false;
+		for (int ci = 0; ci < candidateCount; ++ci)
 		{
+			SDL_AudioSpec wanted{};
+			wanted.freq = static_cast<int>(outputRate_);
+			wanted.format = candidates[ci];
+			wanted.channels = 2;
+			wanted.samples = chooseSamples(outputRate_, params.config.target_latency_ms);
+			wanted.callback = &SdlSink::audioCallback;
+			wanted.userdata = this;
+
+			SDL_AudioSpec spec{};
+			SDL_AudioDeviceID dev = SDL_OpenAudioDevice(deviceName, 0, &wanted, &spec, 0);
+			if (dev == 0)
+				continue;
+			openedAny = true;
+			if (spec.freq == static_cast<int>(outputRate_) &&
+				spec.format == candidates[ci] &&
+				spec.channels == 2)
+			{
+				device_ = dev;
+				obtained = spec;
+				chosenFormat = candidates[ci];
+				break;
+			}
+			SDL_CloseAudioDevice(dev);
+		}
+		if (device_ == 0)
+		{
+			if (!openedAny)
+			{
+				const char* error = SDL_GetError();
+				shared_->setFailure(PSYX_AUDIO_ERROR_NO_DEVICE, 0, error);
+				releaseSubsystem();
+				return PSYX_AUDIO_ERROR_NO_DEVICE;
+			}
 			shared_->setFailure(
 				PSYX_AUDIO_ERROR_UNSUPPORTED_FORMAT,
 				0,
 				"SDL returned a non-canonical output format");
-			SDL_CloseAudioDevice(device_);
-			device_ = 0;
 			releaseSubsystem();
 			return PSYX_AUDIO_ERROR_UNSUPPORTED_FORMAT;
 		}
 
-		directS16_ = (!renderCallbackFloat64_ &&
+		const bool useF32 = (chosenFormat == AUDIO_F32SYS);
+		const PackedFormat packedFormat = useF32 ? PackedFormat::F32 : PackedFormat::S16;
+		const PsyXAudioSampleFormat sampleFormat =
+			useF32 ? PSYX_AUDIO_FORMAT_F32 : PSYX_AUDIO_FORMAT_S16;
+		bytesPerFrame_ = useF32 ? 8u : 4u;
+
+		directS16_ = (!useF32 &&
+			!renderCallbackFloat64_ &&
 			renderCallback_ != nullptr &&
 			outputRate_ == sourceRate_ &&
 			dither_ == PSYX_AUDIO_DITHER_NONE);
@@ -115,7 +160,7 @@ public:
 				sourceRate_,
 				*shared_);
 			packer_ = std::make_unique<OutputPacker>(
-				*pump_, PackedFormat::S16, outputRate_, dither_);
+				*pump_, packedFormat, outputRate_, dither_);
 			const uint32_t maxLeadOutputFrames =
 				(effectiveRingFrames / 2u) / sourceMultiplier;
 			targetLeadFrames_ = std::min<uint32_t>(
@@ -127,10 +172,10 @@ public:
 		shared_->setOpened(
 			PSYX_AUDIO_BACKEND_SDL,
 			PSYX_AUDIO_MODE_SHARED,
-			PSYX_AUDIO_FORMAT_S16,
+			sampleFormat,
 			outputRate_,
-			16,
-			16,
+			useF32 ? 32 : 16,
+			useF32 ? 32 : 16,
 			renderCallbackFloat64_ ? sourceRate_ / outputRate_ : outputRate_ / sourceRate_,
 			false,
 			true,
@@ -184,7 +229,7 @@ private:
 			return;
 		}
 
-		const uint32_t frames = static_cast<uint32_t>(length) / 4u;
+		const uint32_t frames = static_cast<uint32_t>(length) / bytesPerFrame_;
 		if (directS16_)
 		{
 			/* Direct 1:1 44.1 kHz S16 fast path: render straight into SDL's
@@ -216,7 +261,7 @@ private:
 			pump_->fillTo(target);
 			packer_->pack(stream, frames);
 		}
-		const size_t writtenBytes = static_cast<size_t>(frames) * 4u;
+		const size_t writtenBytes = static_cast<size_t>(frames) * bytesPerFrame_;
 		if (writtenBytes < static_cast<size_t>(length))
 			std::memset(stream + writtenBytes, 0, static_cast<size_t>(length) - writtenBytes);
 		shared_->deviceFramesSubmitted.fetch_add(frames, std::memory_order_relaxed);
@@ -242,6 +287,7 @@ private:
 	uint32_t outputRate_ = 44100;
 	PsyXAudioDither dither_ = PSYX_AUDIO_DITHER_NONE;
 	uint32_t targetLeadFrames_ = 0;
+	uint32_t bytesPerFrame_ = 4;
 	bool directS16_ = false;
 	std::unique_ptr<RenderPump> pump_;
 	std::unique_ptr<OutputPacker> packer_;

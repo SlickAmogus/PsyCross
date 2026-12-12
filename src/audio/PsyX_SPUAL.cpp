@@ -155,6 +155,7 @@ static int s_surroundActive   = 0; // achieved layout has rear speakers
  * no free voice, bad VAB) that would otherwise wait to mistag a later
  * same-thread sound. */
 static int           s_nextAzimuthQ12    = 0;
+static int           s_nextElevationQ12  = 0;
 static int           s_nextAzimuthValid  = 0;
 static SDL_threadID  s_nextAzimuthThread = 0;
 static Uint32        s_nextAzimuthMs     = 0;
@@ -164,17 +165,23 @@ PSX_API_EXPORT void PsyX_SPUAL_SetOutputMode(int mode) { s_speakersRequest = mod
 PSX_API_EXPORT int  PsyX_SPUAL_GetOutputMode(void)     { return s_speakersAchieved; }
 PSX_API_EXPORT int  PsyX_SPUAL_GetSurroundActive(void) { return s_surroundActive; }
 
-/* Arm the azimuth for the sound about to key on (claimed by the next
+/* Arm the bearing for the sound about to key on (claimed by the next
  * start-address write in SetVoiceAttr). Clear covers the compute-without-
  * play case so an unrelated later key-on can't inherit a stale angle. */
-PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
+PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnBearing(int azimuthQ12, int elevationQ12)
 {
 	SDL_LockMutex(g_SpuMutex);
 	s_nextAzimuthQ12    = azimuthQ12;
+	s_nextElevationQ12  = elevationQ12;
 	s_nextAzimuthThread = SDL_ThreadID();
 	s_nextAzimuthMs     = SDL_GetTicks();
 	s_nextAzimuthValid  = 1;
 	SDL_UnlockMutex(g_SpuMutex);
+}
+
+PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
+{
+	PsyX_SPUAL_SetNextKeyOnBearing(azimuthQ12, 0);
 }
 
 PSX_API_EXPORT void PsyX_SPUAL_ClearNextKeyOnAzimuth(void)
@@ -184,9 +191,9 @@ PSX_API_EXPORT void PsyX_SPUAL_ClearNextKeyOnAzimuth(void)
 	SDL_UnlockMutex(g_SpuMutex);
 }
 
-/* Live-update path (Sd_SfxAttributesUpdate): the voice is already playing
- * and identified; the following SpuSetVoiceAttr volume write repositions it. */
+/* Live-update path (Sd_SfxAttributesUpdate / per-frame tracking). */
 PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12);
+PSX_API_EXPORT void PsyX_SPUAL_SetVoiceBearing(int voiceIdx, int azimuthQ12, int elevationQ12);
 
 typedef enum
 {
@@ -231,6 +238,7 @@ typedef struct
 	ushort   isWide;       // libsd wide-stereo (negated right volume) latch
 	ushort   azimuthValid;
 	int      azimuthQ12;   // PSX Q12 angle: 0 ahead, positive right
+	int      elevationQ12; // PSX Q12 angle: 0 horizon, positive above
 
 	u_int    relStartMs;   // SDL tick at key-off; caps pathological release tails
 } SPUALVoice;
@@ -1196,15 +1204,29 @@ void PsyX_SPUAL_GetVoiceAttr(SpuVoiceAttr* psxAttrib)
 	SDL_UnlockMutex(g_SpuMutex);
 }
 
-PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
+PSX_API_EXPORT void PsyX_SPUAL_SetVoiceBearing(int voiceIdx, int azimuthQ12, int elevationQ12)
 {
 	if (!g_spuInit || voiceIdx < 0 || voiceIdx >= s_spuVoiceCount)
 		return;
 
 	SDL_LockMutex(g_SpuMutex);
-	g_SpuVoices[voiceIdx].azimuthQ12   = azimuthQ12;
-	g_SpuVoices[voiceIdx].azimuthValid = 1;
+	SPUALVoice* voice = &g_SpuVoices[voiceIdx];
+	voice->azimuthQ12   = azimuthQ12;
+	voice->elevationQ12 = elevationQ12;
+	voice->azimuthValid = 1;
+	if (voice->alSource != AL_NONE)
+	{
+		float az = (float)azimuthQ12 * (float)(M_PI / 2048.0);
+		float el = (float)elevationQ12 * (float)(M_PI / 2048.0);
+		float cEl = cosf(el);
+		alSource3f(voice->alSource, AL_POSITION, sinf(az) * cEl, sinf(el), -cosf(az) * cEl);
+	}
 	SDL_UnlockMutex(g_SpuMutex);
+}
+
+PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
+{
+	PsyX_SPUAL_SetVoiceBearing(voiceIdx, azimuthQ12, 0);
 }
 
 void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
@@ -1250,11 +1272,13 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
 				{
 					voice->azimuthValid = 1;
 					voice->azimuthQ12   = s_nextAzimuthQ12;
+					voice->elevationQ12 = s_nextElevationQ12;
 					s_nextAzimuthValid  = 0;
 				}
 				else
 				{
 					voice->azimuthValid = 0;
+					voice->elevationQ12 = 0;
 				}
 			}
 
@@ -1307,7 +1331,9 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
 				// the louder side: the balance attenuation is already baked
 				// into L/R and AL panning would apply it a second time.
 				float az = (float)voice->azimuthQ12 * (float)(M_PI / 2048.0);
-				alSource3f(alSource, AL_POSITION, sinf(az), 0.0f, -cosf(az));
+				float el = (float)voice->elevationQ12 * (float)(M_PI / 2048.0);
+				float cEl = cosf(el);
+				alSource3f(alSource, AL_POSITION, sinf(az) * cEl, sinf(el), -cosf(az) * cEl);
 
 				voice->baseGain = (left_gain > right_gain) ? left_gain : right_gain;
 			}
