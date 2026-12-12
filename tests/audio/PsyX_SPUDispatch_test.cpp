@@ -44,8 +44,10 @@ BACKEND_PAIR_RETURN(int, ApplyOutputMode, (int), (), 0)
 BACKEND_PAIR_RETURN(int, GetOutputMode, (), (), 1)
 BACKEND_PAIR_RETURN(int, GetSurroundActive, (), (), 0)
 BACKEND_PAIR_VOID(SetNextKeyOnAzimuth, (int), ())
+BACKEND_PAIR_VOID(SetNextKeyOnBearing, (int, int), ())
 BACKEND_PAIR_VOID(ClearNextKeyOnAzimuth, (), ())
 BACKEND_PAIR_VOID(SetVoiceAzimuth, (int, int), ())
+BACKEND_PAIR_VOID(SetVoiceBearing, (int, int, int), ())
 BACKEND_PAIR_RETURN(int, GetKeyStatus, (u_int), (), 0)
 BACKEND_PAIR_VOID(GetAllKeysStatus, (char*), ())
 BACKEND_PAIR_RETURN(int, SetMute, (int), (), 0)
@@ -82,7 +84,14 @@ u_int PsyX_SPUSoftware_GetPitchLFOVoice() { return g_pmonMask; }
 void PsyX_SPUSoftware_GetReverbModeParam(SpuReverbAttr*) {}
 int PsyX_SPUSoftware_ClearReverbWorkArea() { return 0; }
 void PsyX_SPUSoftware_ConfigureOutput(int, int, int, int) {}
+static float g_spatialLfe = -1.0f;
+static float g_spatialReverbFront = -1.0f;
 void PsyX_SPUSoftware_ConfigureSpatial(int, int) {}
+void PsyX_SPUSoftware_ConfigureSpatialTuning(float lfe, float revFront)
+{
+	g_spatialLfe = lfe;
+	g_spatialReverbFront = revFront;
+}
 void PsyX_SPUSoftware_SetKeyOnMasterExempt(int) {}
 int PsyX_SPUSoftware_ConfigureRenderer(int renderer, int, int, int)
 {
@@ -135,5 +144,9 @@ int main()
 	PSYX_TEST_CHECK(PsyX_SPUAL_SetPitchLFOVoice(0, 0x02) == 0x08);
 	PSYX_TEST_CHECK(PsyX_SPUAL_PushXaFrames(&sample, 1, 37800, 1) == 17);
 	PSYX_TEST_CHECK(PsyX_SPUAL_GetQueuedXaFrames() == 23);
+	PsyX_SPUAL_ConfigureSpatialTuning(0.75f, 0.35f);
+	PSYX_TEST_CHECK(g_spatialLfe == 0.75f && g_spatialReverbFront == 0.35f);
+	PsyX_SPUAL_SetNextKeyOnBearing(512, 256);
+	PsyX_SPUAL_SetVoiceBearing(0, -512, -256);
 	return 0;
 }

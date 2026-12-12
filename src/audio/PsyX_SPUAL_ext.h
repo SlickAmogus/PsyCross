@@ -27,6 +27,7 @@ extern int PsyX_SPUAL_ConfigureRenderer(
 /* Spatial output (software backend only): run the core through OpenAL
  * placement instead of taking its stereo downmix. */
 extern void PsyX_SPUAL_ConfigureSpatial(int enable, int speakers);
+extern void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float reverbFront);
 
 /* Software backend only: while on, key-ons from the calling thread are mixed
  * after the master volume, so they are heard while master is held at 0. The

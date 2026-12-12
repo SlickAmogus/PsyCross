@@ -12,6 +12,7 @@
 #include <SDL.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -181,8 +182,10 @@ std::mutex g_sideStateMutex;
 #define AZIMUTH_STASH_TTL_MS 100
 
 int    g_voiceAzQ12[PsyX::kNumVoices];
+int    g_voiceElQ12[PsyX::kNumVoices];
 int    g_voiceAzValid[PsyX::kNumVoices];
 int    s_nextAzQ12    = 0;
+int    s_nextElQ12    = 0;
 int    s_nextAzValid  = 0;
 Uint32 s_nextAzThread = 0;
 Uint32 s_nextAzMs     = 0;
@@ -192,14 +195,158 @@ Uint32 s_nextAzMs     = 0;
  * note-on keyed while it is armed must stay under the game's master mute. */
 int    s_keyOnExempt       = 0;
 Uint32 s_keyOnExemptThread = 0;
-uint32_t g_idealNativePhase = 0;
 
-/* Spatial mode always renders via SPUCore::RenderFrames (44.1 kHz Exact path)
- * and consumes XA from g_xa, so route XA ingress/status to g_xa whenever
- * spatial output is active even if the user selected the Modern renderer. */
+/* Host-side XA de-click micro-fade (~2.9 ms) applied on abrupt ResetXa() and
+ * SetXaPaused() transitions so skipping dialogue or toggling console pause
+ * never pops, without modifying bit-exact SPUCore playback during normal audio. */
+constexpr int kXaDeclickFrames44100 = 128;
+double g_xaLastOutL = 0.0;
+double g_xaLastOutR = 0.0;
+int    g_xaFadeOutRemaining = 0;
+int    g_xaFadeOutTotal = 0;
+int    g_xaFadeInRemaining = 0;
+int    g_xaFadeInTotal = 0;
+
+int XaDeclickLengthForCurrentMode()
+{
+    if (g_renderer == PsyX::RendererMode::Exact)
+        return kXaDeclickFrames44100;
+    return g_renderer == PsyX::RendererMode::Reference
+        ? (kXaDeclickFrames44100 * 8) : (kXaDeclickFrames44100 * 4);
+}
+
+void ResetXaDeclickLocked()
+{
+    g_xaLastOutL = 0.0;
+    g_xaLastOutR = 0.0;
+    g_xaFadeOutRemaining = 0;
+    g_xaFadeOutTotal = 0;
+    g_xaFadeInRemaining = 0;
+    g_xaFadeInTotal = 0;
+}
+
+void TriggerXaFadeOutLocked()
+{
+    if (std::fabs(g_xaLastOutL) > 1.0 || std::fabs(g_xaLastOutR) > 1.0)
+    {
+        const int len = XaDeclickLengthForCurrentMode();
+        g_xaFadeOutTotal = len;
+        g_xaFadeOutRemaining = len;
+    }
+    g_xaFadeInRemaining = 0;
+    g_xaFadeInTotal = 0;
+}
+
+void TriggerXaFadeInLocked()
+{
+    const int len = XaDeclickLengthForCurrentMode();
+    g_xaFadeInTotal = len;
+    g_xaFadeInRemaining = len;
+    g_xaFadeOutRemaining = 0;
+    g_xaFadeOutTotal = 0;
+}
+
+void PushXaBlockS16Locked(uint32_t frames)
+{
+    const size_t needed = static_cast<size_t>(frames) * 2u;
+    if (g_xaScratchS16.size() < needed)
+        g_xaScratchS16.resize(needed);
+
+    uint32_t pushed = 0;
+    if (g_xaFadeOutRemaining > 0)
+    {
+        const double invTotal = 1.0 / static_cast<double>(g_xaFadeOutTotal);
+        while (pushed < frames && g_xaFadeOutRemaining > 0)
+        {
+            --g_xaFadeOutRemaining;
+            const double scale = static_cast<double>(g_xaFadeOutRemaining) * invTotal;
+            const int16_t l = static_cast<int16_t>(std::lrint(g_xaLastOutL * scale));
+            const int16_t r = static_cast<int16_t>(std::lrint(g_xaLastOutR * scale));
+            g_spu().PushCdStereoFrame(l, r);
+            ++pushed;
+        }
+        if (g_xaFadeOutRemaining == 0)
+            g_xaLastOutL = g_xaLastOutR = 0.0;
+        if (g_xaPaused || pushed >= frames)
+            return;
+    }
+
+    const uint32_t remain = frames - pushed;
+    const uint32_t xaFrames = g_xa && !g_xaPaused
+        ? PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), remain) : 0;
+    for (uint32_t i = 0; i < xaFrames; ++i)
+    {
+        double l = static_cast<double>(g_xaScratchS16[i * 2]);
+        double r = static_cast<double>(g_xaScratchS16[i * 2 + 1]);
+        if (g_xaFadeInRemaining > 0)
+        {
+            const double scale = 1.0 -
+                static_cast<double>(g_xaFadeInRemaining) / static_cast<double>(g_xaFadeInTotal);
+            l *= scale;
+            r *= scale;
+            --g_xaFadeInRemaining;
+        }
+        g_xaLastOutL = l;
+        g_xaLastOutR = r;
+        g_spu().PushCdStereoFrame(
+            static_cast<int16_t>(std::lrint(l)),
+            static_cast<int16_t>(std::lrint(r)));
+    }
+    if (xaFrames == 0)
+        g_xaLastOutL = g_xaLastOutR = 0.0;
+}
+
+void PushXaBlockF64Locked(uint32_t frames)
+{
+    const size_t needed = static_cast<size_t>(frames) * 2u;
+    if (g_xaScratchF64.size() < needed)
+        g_xaScratchF64.resize(needed);
+
+    uint32_t pushed = 0;
+    if (g_xaFadeOutRemaining > 0)
+    {
+        const double invTotal = 1.0 / static_cast<double>(g_xaFadeOutTotal);
+        while (pushed < frames && g_xaFadeOutRemaining > 0)
+        {
+            --g_xaFadeOutRemaining;
+            const double scale = static_cast<double>(g_xaFadeOutRemaining) * invTotal;
+            g_spu().PushCdStereoFrameDouble(g_xaLastOutL * scale, g_xaLastOutR * scale);
+            ++pushed;
+        }
+        if (g_xaFadeOutRemaining == 0)
+            g_xaLastOutL = g_xaLastOutR = 0.0;
+        if (g_xaPaused || pushed >= frames)
+            return;
+    }
+
+    const uint32_t remain = frames - pushed;
+    const size_t xaFrames = g_referenceXa && !g_xaPaused
+        ? PsyX_ReferenceXA_PullStereo(g_referenceXa, g_xaScratchF64.data(), remain) : 0;
+    for (size_t i = 0; i < xaFrames; ++i)
+    {
+        double l = g_xaScratchF64[i * 2];
+        double r = g_xaScratchF64[i * 2 + 1];
+        if (g_xaFadeInRemaining > 0)
+        {
+            const double scale = 1.0 -
+                static_cast<double>(g_xaFadeInRemaining) / static_cast<double>(g_xaFadeInTotal);
+            l *= scale;
+            r *= scale;
+            --g_xaFadeInRemaining;
+        }
+        g_xaLastOutL = l;
+        g_xaLastOutR = r;
+        g_spu().PushCdStereoFrameDouble(l, r);
+    }
+    if (xaFrames == 0)
+        g_xaLastOutL = g_xaLastOutR = 0.0;
+}
+
+/* Both High Precision (176.4 kHz) and Modern (352.8 kHz) renderers use the
+ * high-rate rational sinc XA path in both stereo and spatial modes. */
 bool UseReferenceXa()
 {
-    return g_renderer == PsyX::RendererMode::Reference && !g_spatialActive;
+    return g_renderer != PsyX::RendererMode::Exact;
 }
 
 void EnsureConfig()
@@ -216,15 +363,18 @@ void EnsureConfig()
  * its own, so it calls this first and the core mixes CD exactly as before. */
 void SpatialXaPump(void*, int frames)
 {
-    const size_t needed = static_cast<size_t>(frames) * 2u;
     SDL_LockMutex(g_spuMutex);
     FlushPendingCommandsLocked();
-    if (g_xaScratchS16.size() < needed)
-        g_xaScratchS16.resize(needed);
-    uint32_t xaFrames = g_xa && !g_xaPaused ?
-        PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), frames) : 0;
-    for (uint32_t i = 0; i < xaFrames; ++i)
-        g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
+    if (g_renderer == PsyX::RendererMode::Exact)
+    {
+        PushXaBlockS16Locked(static_cast<uint32_t>(frames));
+    }
+    else
+    {
+        const uint32_t oversample =
+            g_renderer == PsyX::RendererMode::Reference ? 8u : 4u;
+        PushXaBlockF64Locked(static_cast<uint32_t>(frames) * oversample);
+    }
     SDL_UnlockMutex(g_spuMutex);
 }
 
@@ -232,15 +382,7 @@ uint32_t RenderAudio(void*, int16_t* output, uint32_t frames)
 {
     SDL_LockMutex(g_spuMutex);
     FlushPendingCommandsLocked();
-
-    const size_t needed = static_cast<size_t>(frames) * 2u;
-    if (g_xaScratchS16.size() < needed)
-        g_xaScratchS16.resize(needed);
-    uint32_t xaFrames = g_xa && !g_xaPaused ?
-        PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), frames) : 0;
-    for (uint32_t i = 0; i < xaFrames; ++i)
-        g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
-
+    PushXaBlockS16Locked(frames);
     g_spu().RenderFrames(output, static_cast<int>(frames));
     SDL_UnlockMutex(g_spuMutex);
     return frames;
@@ -250,33 +392,7 @@ uint32_t RenderAudioFloat64(void*, double* output, uint32_t frames)
 {
     SDL_LockMutex(g_spuMutex);
     FlushPendingCommandsLocked();
-    if (g_renderer == PsyX::RendererMode::Reference)
-    {
-        const size_t needed = static_cast<size_t>(frames) * 2u;
-        if (g_xaScratchF64.size() < needed)
-            g_xaScratchF64.resize(needed);
-        const size_t xaFrames = g_referenceXa && !g_xaPaused
-            ? PsyX_ReferenceXA_PullStereo(g_referenceXa, g_xaScratchF64.data(), frames) : 0;
-        for (size_t i = 0; i < xaFrames; ++i)
-            g_spu().PushCdStereoFrameDouble(g_xaScratchF64[i * 2], g_xaScratchF64[i * 2 + 1]);
-    }
-    else
-    {
-        uint32_t logicalFrames = 0;
-        for (uint32_t i = 0; i < frames; ++i)
-        {
-            if (g_idealNativePhase == 0)
-                ++logicalFrames;
-            g_idealNativePhase = (g_idealNativePhase + 1u) & 3u;
-        }
-        const size_t needed = static_cast<size_t>(logicalFrames) * 2u;
-        if (g_xaScratchS16.size() < needed)
-            g_xaScratchS16.resize(needed);
-        const uint32_t xaFrames = g_xa && !g_xaPaused
-            ? PsyX_XAStream_Pop44100Stereo(g_xa, g_xaScratchS16.data(), logicalFrames) : 0;
-        for (uint32_t i = 0; i < xaFrames; ++i)
-            g_spu().PushCdStereoFrame(g_xaScratchS16[i * 2], g_xaScratchS16[i * 2 + 1]);
-    }
+    PushXaBlockF64Locked(frames);
     g_spu().RenderFramesDouble(output, static_cast<int>(frames));
     SDL_UnlockMutex(g_spuMutex);
     return frames;
@@ -379,6 +495,11 @@ PSX_API_EXPORT void PsyX_SPUAL_ConfigureSpatial(int enable, int speakers)
     g_spatialSpeakers  = speakers;
 }
 
+PSX_API_EXPORT void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float reverbFront)
+{
+    PsyX_SPUSpatial_SetTuning(lfeGain, reverbFront);
+}
+
 PSX_API_EXPORT int PsyX_SPUAL_ConfigureRenderer(
     int renderer, int idealClip, int referenceClip, int referenceDither)
 {
@@ -421,16 +542,25 @@ int PsyX_SPUAL_InitSound()
         g_xa = PsyX_XAStream_Create();
     if (!g_xa)
         return 0;
-    if (g_renderer == PsyX::RendererMode::Reference && !g_referenceXa)
+    if (g_renderer != PsyX::RendererMode::Exact)
     {
-        g_referenceXa = PsyX_ReferenceXA_Create();
+        const uint32_t wantXaRate = g_spu().GetNativeSampleRate();
+        if (g_referenceXa && PsyX_ReferenceXA_OutputRate(g_referenceXa) != wantXaRate)
+        {
+            PsyX_ReferenceXA_Destroy(g_referenceXa);
+            g_referenceXa = nullptr;
+        }
         if (!g_referenceXa)
-            return 0;
+        {
+            g_referenceXa = PsyX_ReferenceXA_CreateForRate(wantXaRate);
+            if (!g_referenceXa)
+                return 0;
+        }
     }
     /* Pre-size callback scratch buffers and command queue outside the real-time audio path. */
     g_xaScratchS16.resize(4096u * 2u);
-    if (g_renderer == PsyX::RendererMode::Reference)
-        g_xaScratchF64.resize(1024u * 2u);
+    if (g_renderer != PsyX::RendererMode::Exact)
+        g_xaScratchF64.resize(4096u * 2u);
 
     SDL_LockMutex(g_spuMutex);
     {
@@ -448,15 +578,17 @@ int PsyX_SPUAL_InitSound()
     if (g_referenceXa)
         PsyX_ReferenceXA_Reset(g_referenceXa);
     g_xaPaused = false;
-    g_idealNativePhase = 0;
+    ResetXaDeclickLocked();
     g_spatialActive = false;
     SDL_UnlockMutex(g_spuMutex);
 
     {
         std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
         std::memset(g_voiceAzQ12, 0, sizeof(g_voiceAzQ12));
+        std::memset(g_voiceElQ12, 0, sizeof(g_voiceElQ12));
         std::memset(g_voiceAzValid, 0, sizeof(g_voiceAzValid));
         s_nextAzQ12 = 0;
+        s_nextElQ12 = 0;
         s_nextAzValid = 0;
         s_nextAzThread = 0;
         s_nextAzMs = 0;
@@ -468,8 +600,6 @@ int PsyX_SPUAL_InitSound()
 
     if (g_spatialRequested)
     {
-        if (g_renderer != PsyX::RendererMode::Exact)
-            eprintinfo("Spatial output uses the 44.1kHz exact SPU/XA synthesis path\n");
         PsyX_SPUSpatial_SetXaPump(SpatialXaPump, nullptr);
         if (PsyX_SPUSpatial_Start(&g_spu(), g_spuMutex, g_spatialSpeakers))
         {
@@ -494,8 +624,6 @@ int PsyX_SPUAL_InitSound()
     }
     else
     {
-        if (g_renderer == PsyX::RendererMode::Ideal)
-            eprintinfo("Ideal renderer limitation: XA currently uses the exact zigzag 44.1kHz path\n");
         PsyXAudioStatus status{};
         PsyX_AudioGetStatus(&status);
         eprintinfo("Software SPU output: backend=%d mode=%d rate=%u format=%d bit-perfect=%u\n",
@@ -519,6 +647,7 @@ void PsyX_SPUAL_ShutdownSound()
     if (g_spuMutex)
         SDL_LockMutex(g_spuMutex);
     ClearPendingCommandsLocked();
+    ResetXaDeclickLocked();
     if (g_xa)
     {
         PsyX_XAStream_Destroy(g_xa);
@@ -628,7 +757,14 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* attr)
                 continue;
             g_voiceAzValid[v] = claim ? 1 : 0;
             if (claim)
+            {
                 g_voiceAzQ12[v] = s_nextAzQ12;
+                g_voiceElQ12[v] = s_nextElQ12;
+            }
+            else
+            {
+                g_voiceElQ12[v] = 0;
+            }
         }
         if (claim)
             s_nextAzValid = 0;
@@ -801,15 +937,21 @@ PSX_API_EXPORT int PsyX_SPUAL_GetSurroundActive(void)
     return PsyX_SPUSpatial_Active() ? PsyX_SPUSpatial_SurroundActive() : 0;
 }
 
-PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
+PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnBearing(int azimuthQ12, int elevationQ12)
 {
     const Uint32 tid = static_cast<Uint32>(SDL_ThreadID());
     const Uint32 now = SDL_GetTicks();
     std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     s_nextAzQ12    = azimuthQ12;
+    s_nextElQ12    = elevationQ12;
     s_nextAzValid  = 1;
     s_nextAzThread = tid;
     s_nextAzMs     = now;
+}
+
+PSX_API_EXPORT void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12)
+{
+    PsyX_SPUAL_SetNextKeyOnBearing(azimuthQ12, 0);
 }
 
 PSX_API_EXPORT void PsyX_SPUAL_ClearNextKeyOnAzimuth(void)
@@ -826,17 +968,23 @@ PSX_API_EXPORT void PsyX_SPUAL_SetKeyOnMasterExempt(int on)
     s_keyOnExempt       = on ? 1 : 0;
 }
 
-PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
+PSX_API_EXPORT void PsyX_SPUAL_SetVoiceBearing(int voiceIdx, int azimuthQ12, int elevationQ12)
 {
     if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
         return;
     std::lock_guard<std::mutex> sideLock(g_sideStateMutex);
     g_voiceAzQ12[voiceIdx]   = azimuthQ12;
+    g_voiceElQ12[voiceIdx]   = elevationQ12;
     g_voiceAzValid[voiceIdx] = 1;
 }
 
+PSX_API_EXPORT void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12)
+{
+    PsyX_SPUAL_SetVoiceBearing(voiceIdx, azimuthQ12, 0);
+}
+
 /* Read by the spatial sink when it places a voice. */
-int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
+int PsyX_SPUSoftware_VoiceBearing(int voiceIdx, int* azQ12, int* elQ12)
 {
     if (voiceIdx < 0 || voiceIdx >= PsyX::kNumVoices)
         return 0;
@@ -845,7 +993,14 @@ int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
         return 0;
     if (azQ12)
         *azQ12 = g_voiceAzQ12[voiceIdx];
+    if (elQ12)
+        *elQ12 = g_voiceElQ12[voiceIdx];
     return 1;
+}
+
+int PsyX_SPUSoftware_VoiceAzimuth(int voiceIdx, int* azQ12)
+{
+    return PsyX_SPUSoftware_VoiceBearing(voiceIdx, azQ12, nullptr);
 }
 
 int PsyX_SPUAL_SetMute(int onOff)
@@ -959,6 +1114,7 @@ void PsyX_SPUAL_ResetXa(void)
     PsyX_XAStream_Reset(g_xa);
     PsyX_ReferenceXA_Reset(g_referenceXa);
     g_spu().ClearCdQueue();
+    TriggerXaFadeOutLocked();
     SDL_UnlockMutex(g_spuMutex);
 }
 
@@ -996,7 +1152,15 @@ void PsyX_SPUAL_SetXaMasterGain(double gain)
 void PsyX_SPUAL_SetXaPaused(int paused)
 {
     SDL_LockMutex(g_spuMutex);
-    g_xaPaused = paused != 0;
+    const bool nextPaused = paused != 0;
+    if (nextPaused != g_xaPaused)
+    {
+        g_xaPaused = nextPaused;
+        if (nextPaused)
+            TriggerXaFadeOutLocked();
+        else
+            TriggerXaFadeInLocked();
+    }
     SDL_UnlockMutex(g_spuMutex);
 }
 
@@ -1009,8 +1173,10 @@ u_int PsyX_SPUAL_GetQueuedXaFrames(void)
     {
         const size_t highRateFrames =
             PsyX_ReferenceXA_QueuedFrames(g_referenceXa);
+        const size_t oversample =
+            g_renderer == PsyX::RendererMode::Reference ? 8u : 4u;
         result = static_cast<uint32_t>(std::min<size_t>(
-            highRateFrames / 8u, UINT32_MAX));
+            highRateFrames / oversample, UINT32_MAX));
     }
     else
     {
