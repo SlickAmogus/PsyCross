@@ -2286,6 +2286,7 @@ typedef struct
 	GLint hiresHalfLoc;
 	GLint pbrLoc;
 	GLint pbrDepthLoc;
+	GLint pbrViewLoc;
 	GLint fogColorLoc;
 	GLint voidProbeLoc;
 	GLint fogToBlackLoc;
@@ -2361,6 +2362,7 @@ GLint u_texOffsetLoc;
 GLint u_hiresHalfLoc;
 GLint u_pbrLoc = -1;
 GLint u_pbrDepthLoc = -1;
+GLint u_pbrViewLoc = -1;
 GLint u_fogColorLoc;
 GLint u_voidProbeLoc;
 extern "C" int g_PsxVoidProbeArmed;
@@ -3832,6 +3834,8 @@ const char* gte_shader_32_rgba =
 	"	uniform sampler2D s_pbrOrm;\n"\
 	/* u_pbrDepth > 0: the alpha of s_pbrN is a height map (1 = the surface, 0 = that many view units below it). */\
 	"	uniform float u_pbrDepth;\n"\
+	/* u_pbrView: the debug view of one map (PsyX_SetPbrView). */\
+	"	uniform int u_pbrView;\n"\
 	/* The mapped normal at a fragment, in the space P is in: the frame comes from the surface's own screen-space derivatives (the cotangent frame), signed so a mirrored or back-facing triangle keeps its bumps the right way out. Green up: up in the image is toward smaller v. */\
 	"	vec3 PbrNormal(vec3 P, vec2 uv, vec3 tn) {\n"\
 	"		vec3 pdx = dFdx(P), pdy = dFdy(P);\n"\
@@ -3980,6 +3984,14 @@ const char* gte_shader_32_rgba =
 	"		if (u_pbr >= 2) { pbrOrm = texture2D(s_pbrOrm, tc).rgb; fragColor.rgb *= pbrOrm.r; }\n"\
 	GPU_LIT_TAIL\
 	GPU_DITHERING_NO_VCOLOR\
+	"		if (u_pbrView > 0) {\n"\
+	"			vec3 pv = fragColor.rgb * 0.25;\n"\
+	"			bool pvN = (u_pbr - (u_pbr / 2) * 2 == 1);\n"\
+	"			if (u_pbrView == 1 && pvN) pv = pbrTN * 0.5 + 0.5;\n"\
+	"			else if (u_pbrView == 5 && pvN) pv = vec3(texture2D(s_pbrN, tc).a);\n"\
+	"			else if (u_pbrView >= 2 && u_pbrView <= 4 && u_pbr >= 2) pv = vec3((u_pbrView == 2) ? pbrOrm.r : ((u_pbrView == 3) ? pbrOrm.g : pbrOrm.b));\n"\
+	"			fragColor.rgb = pv;\n"\
+	"		}\n"\
 	"		if (u_fogToBlack > 0) fragColor.a = 1.0;\n"\
 	"	}\n"
 	"#endif\n";
@@ -4486,6 +4498,7 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->hiresHalfLoc = glGetUniformLocation(sh->shader, "u_hiresHalf");
 	sh->pbrLoc = glGetUniformLocation(sh->shader, "u_pbr");
 	sh->pbrDepthLoc = glGetUniformLocation(sh->shader, "u_pbrDepth");
+	sh->pbrViewLoc = glGetUniformLocation(sh->shader, "u_pbrView");
 	if (sh->pbrLoc != -1)
 	{
 		GLint prevProg = 0;
@@ -5072,6 +5085,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 	shader = GR_LeanShaderFor(shader);
 	u_pbrLoc = -1;
 	u_pbrDepthLoc = -1;
+	u_pbrViewLoc = -1;
 
 	switch (texFormat)
 	{
@@ -5205,6 +5219,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		GR_SetShader(shader->shader);
 		u_pbrLoc = shader->pbrLoc;
 		u_pbrDepthLoc = shader->pbrDepthLoc;
+		u_pbrViewLoc = shader->pbrViewLoc;
 		/* Upstream 5b70144: the 32-bit RGBA (hi-res override) path now honours
 		 * menu_filter, so this must be the shader's REAL bilinearFilter location
 		 * rather than -1. Read it off the parameterised shader so the modern-mesh
@@ -5633,10 +5648,20 @@ extern "C" int __attribute__((weak)) HiresOverride_PbrHasHeight(unsigned int nrm
 	return 0;
 }
 
+/* Debug view of the maps on replaced textures: 0 off, 1 normal, 2 occlusion,
+ * 3 roughness, 4 metal, 5 height. A surface without that map is drawn dim. */
+static int s_pbrView;
+extern "C" void PsyX_SetPbrView(int view)
+{
+	s_pbrView = view;
+}
+
 extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
 {
 	if (u_pbrLoc == -1)
 		return;
+	if (u_pbrViewLoc != -1)
+		UC_1i(u_pbrViewLoc, s_pbrView);
 	if (nrm != 0)
 	{
 		glActiveTexture(GL_TEXTURE0 + PSYX_PBR_NORMAL_UNIT);
