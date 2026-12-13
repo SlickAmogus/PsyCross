@@ -114,7 +114,8 @@ void TestValidationAndRatios()
 {
     PsyX_ReferenceXA* src = PsyX_ReferenceXA_Create();
     const int16_t sample[2] = { 1, 2 };
-    CHECK(PsyX_ReferenceXA_Push(src, sample, 1, 44100, 1) == 0);
+    CHECK(PsyX_ReferenceXA_Push(src, sample, 1, 4000, 1) == 0);
+    CHECK(PsyX_ReferenceXA_Push(src, sample, 1, 250000, 1) == 0);
     CHECK(PsyX_ReferenceXA_Push(src, sample, 1, 37800, 3) == 0);
     CHECK(PsyX_ReferenceXA_InputFrames(src) == 0);
     CHECK(PsyX_ReferenceXA_Push(src, sample, 1, 37800, 1) == 1);
@@ -301,6 +302,85 @@ void TestLazyGenerationAndQueueDepth()
     PsyX_ReferenceXA_Destroy(src);
 }
 
+void TestIdeal176400AndLooseWavRates()
+{
+    /* Invalid output rates rejected. */
+    CHECK(PsyX_ReferenceXA_CreateForRate(48000u) == nullptr);
+
+    /* 176.4 kHz High Precision XA for native 37.8 kHz and 18.9 kHz. */
+    for (uint32_t rate : { 37800u, 18900u })
+    {
+        PsyX_ReferenceXA* src = PsyX_ReferenceXA_CreateForRate(
+            PSYX_REFERENCEXA_IDEAL_OUTPUT_RATE_HZ);
+        CHECK(src != nullptr);
+        CHECK(PsyX_ReferenceXA_OutputRate(src) == 176400u);
+
+        const size_t frames = 900;
+        std::vector<int16_t> dc(frames * 2, 12345);
+        CHECK(PsyX_ReferenceXA_Push(src, dc.data(), frames, rate, 2) == 1);
+        PsyX_ReferenceXA_Finish(src);
+        const uint64_t expected = frames * (rate == 37800u ? 14u : 28u) / 3u;
+        CHECK(PsyX_ReferenceXA_ExpectedOutputFrames(src) == expected);
+
+        std::vector<double> out(static_cast<size_t>(expected) * 2u);
+        size_t got = 0;
+        while (!PsyX_ReferenceXA_IsDrained(src))
+            got += PsyX_ReferenceXA_PullStereo(src, out.data() + got * 2, 256);
+        CHECK(got == expected);
+        const size_t margin = rate == 37800u ? 320u : 640u;
+        for (size_t f = margin; f + margin < got; ++f)
+            CHECK(std::abs(out[f * 2] - 12345.0) < 1.0e-6);
+        PsyX_ReferenceXA_Destroy(src);
+    }
+
+    /* Arbitrary loose WAV rates (44.1 kHz, 48 kHz) at both 176.4 kHz and 352.8 kHz. */
+    for (uint32_t outRate : { 176400u, 352800u })
+    {
+        for (uint32_t inRate : { 44100u, 48000u })
+        {
+            PsyX_ReferenceXA* src = PsyX_ReferenceXA_CreateForRate(outRate);
+            CHECK(src != nullptr);
+            const size_t inFrames = inRate / 10u; /* 100 ms */
+            std::vector<int16_t> in(inFrames * 2);
+            for (size_t i = 0; i < inFrames; ++i)
+            {
+                const int16_t v = static_cast<int16_t>(std::lrint(
+                    16000.0 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) /
+                                       static_cast<double>(inRate))));
+                in[i * 2 + 0] = v;
+                in[i * 2 + 1] = static_cast<int16_t>(-v);
+            }
+            CHECK(PsyX_ReferenceXA_Push(src, in.data(), inFrames, inRate, 2) == 1);
+            PsyX_ReferenceXA_Finish(src);
+            const uint64_t expected = PsyX_ReferenceXA_ExpectedOutputFrames(src);
+            CHECK(expected == outRate / 10u);
+
+            std::vector<double> out(static_cast<size_t>(expected) * 2u);
+            size_t got = 0;
+            while (!PsyX_ReferenceXA_IsDrained(src))
+                got += PsyX_ReferenceXA_PullStereo(src, out.data() + got * 2, 512);
+            CHECK(got == expected);
+
+            /* Verify channel sign and 1 kHz tone energy at output rate. */
+            double real = 0.0, imag = 0.0;
+            const size_t begin = 500;
+            const size_t end = got - 500;
+            for (size_t f = begin; f < end; ++f)
+            {
+                const double angle = 2.0 * kPi * 1000.0 * static_cast<double>(f) /
+                                     static_cast<double>(outRate);
+                real += out[f * 2] * std::cos(angle);
+                imag -= out[f * 2] * std::sin(angle);
+                CHECK(std::abs(out[f * 2] + out[f * 2 + 1]) < 1.0e-6);
+            }
+            const double mag = 2.0 * std::sqrt(real * real + imag * imag) /
+                               static_cast<double>(end - begin);
+            CHECK(std::abs(mag - 16000.0) < 200.0);
+            PsyX_ReferenceXA_Destroy(src);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -311,6 +391,7 @@ int main()
     TestImpulseAndTails();
     TestFrequencyAndStopband();
     TestLazyGenerationAndQueueDepth();
+    TestIdeal176400AndLooseWavRates();
     std::printf("%d checks, %d failures\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;
 }
