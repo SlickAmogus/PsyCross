@@ -120,4 +120,12 @@ if(BUILD_TESTING)
         src/audio/PsyX_ReferenceXA.cpp src/audio/PsyX_ReferenceResampler.cpp)
     psycross_add_audio_test(psycross_xastream_fidelity_test
         tests/audio/PsyX_XAStream_fidelity_test.cpp src/audio/PsyX_XAStream.cpp)
+
+    add_executable(psycross_audio_bench
+        tests/audio/PsyX_AudioBench.cpp
+        ${PSYCROSS_SPU_CORE_SRCS}
+        src/audio/PsyX_ReferenceXA.cpp
+        src/audio/PsyX_XAStream.cpp)
+    target_include_directories(psycross_audio_bench PRIVATE
+        "include" "include/psx" "src" "src/audio")
 endif()

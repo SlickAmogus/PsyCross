@@ -26,8 +26,10 @@ int prefix##_ApplyOutputMode(int); \
 int prefix##_GetOutputMode(); \
 int prefix##_GetSurroundActive(); \
 void prefix##_SetNextKeyOnAzimuth(int); \
+void prefix##_SetNextKeyOnBearing(int, int); \
 void prefix##_ClearNextKeyOnAzimuth(); \
 void prefix##_SetVoiceAzimuth(int, int); \
+void prefix##_SetVoiceBearing(int, int, int); \
 int prefix##_GetKeyStatus(u_int); \
 void prefix##_GetAllKeysStatus(char*); \
 int prefix##_SetMute(int); \
@@ -47,11 +49,18 @@ int PsyX_SPUSoftware_AllocAt(u_int, int);
 int PsyX_SPUSoftware_SetTransferMode(int);
 void PsyX_SPUSoftware_SetCommonAttr(SpuCommonAttr*);
 void PsyX_SPUSoftware_GetCommonAttr(SpuCommonAttr*);
+int PsyX_SPUSoftware_SetNoiseClock(int);
+int PsyX_SPUSoftware_GetNoiseClock();
+u_int PsyX_SPUSoftware_SetNoiseVoice(int, u_int);
+u_int PsyX_SPUSoftware_GetNoiseVoice();
+u_int PsyX_SPUSoftware_SetPitchLFOVoice(int, u_int);
+u_int PsyX_SPUSoftware_GetPitchLFOVoice();
 void PsyX_SPUSoftware_GetReverbModeParam(SpuReverbAttr*);
 int PsyX_SPUSoftware_ClearReverbWorkArea();
 void PsyX_SPUSoftware_ConfigureOutput(int, int, int, int);
 int PsyX_SPUSoftware_ConfigureRenderer(int, int, int, int);
 void PsyX_SPUSoftware_ConfigureSpatial(int, int);
+void PsyX_SPUSoftware_ConfigureSpatialTuning(float, float);
 void PsyX_SPUSoftware_SetKeyOnMasterExempt(int);
 int PsyX_SPUSoftware_PushXaFrames(const short*, u_int, int, int);
 void PsyX_SPUSoftware_ResetXa();
@@ -94,6 +103,11 @@ void PsyX_SPUAL_ConfigureOutput(int backend, int mode, int rate, int bitPerfect)
 void PsyX_SPUAL_ConfigureSpatial(int enable, int speakers)
 {
 	PsyX_SPUSoftware_ConfigureSpatial(enable, speakers);
+}
+
+void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float reverbFront)
+{
+	PsyX_SPUSoftware_ConfigureSpatialTuning(lfeGain, reverbFront);
 }
 
 int PsyX_SPUAL_ConfigureRenderer(
@@ -160,6 +174,30 @@ void PsyX_SPUAL_GetCommonAttr(SpuCommonAttr* attr)
 {
 	if (UseSoftware()) PsyX_SPUSoftware_GetCommonAttr(attr);
 }
+int PsyX_SPUAL_SetNoiseClock(int nClock)
+{
+	return UseSoftware() ? PsyX_SPUSoftware_SetNoiseClock(nClock) : 0;
+}
+int PsyX_SPUAL_GetNoiseClock()
+{
+	return UseSoftware() ? PsyX_SPUSoftware_GetNoiseClock() : 0;
+}
+u_int PsyX_SPUAL_SetNoiseVoice(int onOff, u_int voiceBits)
+{
+	return UseSoftware() ? PsyX_SPUSoftware_SetNoiseVoice(onOff, voiceBits) : 0;
+}
+u_int PsyX_SPUAL_GetNoiseVoice()
+{
+	return UseSoftware() ? PsyX_SPUSoftware_GetNoiseVoice() : 0;
+}
+u_int PsyX_SPUAL_SetPitchLFOVoice(int onOff, u_int voiceBits)
+{
+	return UseSoftware() ? PsyX_SPUSoftware_SetPitchLFOVoice(onOff, voiceBits) : 0;
+}
+u_int PsyX_SPUAL_GetPitchLFOVoice()
+{
+	return UseSoftware() ? PsyX_SPUSoftware_GetPitchLFOVoice() : 0;
+}
 void PsyX_SPUAL_SetKey(int onOff, u_int voiceBits) { DISPATCH_VOID(SetKey, (onOff, voiceBits)); }
 void PsyX_SPUAL_Update() { DISPATCH_VOID(Update, ()); }
 void PsyX_SPUAL_SetAdsrEnabled(int on) { DISPATCH_VOID(SetAdsrEnabled, (on)); }
@@ -169,8 +207,10 @@ int PsyX_SPUAL_ApplyOutputMode(int mode) { DISPATCH_RETURN(ApplyOutputMode, (mod
 int PsyX_SPUAL_GetOutputMode() { DISPATCH_RETURN(GetOutputMode, ()); }
 int PsyX_SPUAL_GetSurroundActive() { DISPATCH_RETURN(GetSurroundActive, ()); }
 void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuth) { DISPATCH_VOID(SetNextKeyOnAzimuth, (azimuth)); }
+void PsyX_SPUAL_SetNextKeyOnBearing(int azimuth, int elevation) { DISPATCH_VOID(SetNextKeyOnBearing, (azimuth, elevation)); }
 void PsyX_SPUAL_ClearNextKeyOnAzimuth() { DISPATCH_VOID(ClearNextKeyOnAzimuth, ()); }
 void PsyX_SPUAL_SetVoiceAzimuth(int voice, int azimuth) { DISPATCH_VOID(SetVoiceAzimuth, (voice, azimuth)); }
+void PsyX_SPUAL_SetVoiceBearing(int voice, int azimuth, int elevation) { DISPATCH_VOID(SetVoiceBearing, (voice, azimuth, elevation)); }
 void PsyX_SPUAL_SetKeyOnMasterExempt(int on)
 {
 	if (UseSoftware()) PsyX_SPUSoftware_SetKeyOnMasterExempt(on);
