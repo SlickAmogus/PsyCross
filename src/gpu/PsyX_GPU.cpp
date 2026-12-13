@@ -81,10 +81,25 @@ extern "C" void PGXP_BumpGen(void) { s_pgxpGen++; }
  * per-frame counter so they share one "clear" and never allocate. */
 extern "C" unsigned PGXP_CurGen(void) { return s_pgxpGen; }
 
-/* Shadow entry: precise projection of the word at `key`. value = the packed
- * integer (s16 x | s16 y<<16) that lives at key; a draw that reused the address
- * with a different value falls to affine. */
-struct ShadowEntry { uintptr_t key; unsigned gen; unsigned value; float x, y, w; };
+/* Shadow entry: both shadows of the vertex word at `key`.
+ *  - Position (PGXP): the precise projection. value = the packed integer
+ *    (s16 x | s16 y<<16) that lived at key when it was recorded; a draw that
+ *    reused the address with a different value falls to affine.
+ *  - View space (VsEntry below): the camera-space position and the rest.
+ * They were two tables keyed and slotted identically, so a vertex resolved in
+ * both took two cache misses; the whole-town draw spent about a third of its
+ * main-thread time waiting on them. One 64-byte entry costs one. Each half has
+ * its own stored value and its own bit in `has`, so either can exist alone,
+ * exactly as with two tables; only the slot is shared. */
+enum { SHADOW_HAS_POS = 1, SHADOW_HAS_VS = 2 };
+struct alignas(64) ShadowEntry {
+	uintptr_t key; unsigned gen;
+	unsigned value; float x, y, w;
+	unsigned vvalue; float vx, vy, vz; float fade; float ofx, ofy, h;
+	signed char nocast; unsigned char has;
+};
+typedef ShadowEntry VsEntry;
+static_assert(sizeof(ShadowEntry) == 64, "one shadow entry per cache line");
 /* Must hold every projected vertex word AND every copied prim-field word for one
  * frame (~230k verts -> up to ~1M words). 2^21 open-addressed, 16-probe. */
 #define SHADOW_BITS 21
@@ -125,28 +140,36 @@ static void Shadow_WarnOverflow(const char* table) {
 	}
 }
 
-static void Shadow_Put(void* addr, float x, float y, float w, unsigned value) {
-	uintptr_t k = (uintptr_t)addr;
+/* The entry a store for `k` writes into: the first slot that is ours, empty
+ * or stale -- the rule each of the two tables had. A slot taken over (not ours
+ * this gen) starts with neither half. */
+static ShadowEntry* Shadow_Slot(uintptr_t k) {
 	unsigned b = ShadowBucket(k);
+	ShadowEntry* e;
 	for (int i = 0; i < 16; i++) {
-		ShadowEntry* e = &s_shadow[ShadowSlot(k, b, i)];
+		e = &s_shadow[ShadowSlot(k, b, i)];
 		if (e->key == k || e->key == 0 || e->gen != s_pgxpGen) {
-			e->key = k; e->gen = s_pgxpGen; e->value = value;
-			e->x = x; e->y = y; e->w = w; return;
+			if (e->key != k || e->gen != s_pgxpGen) { e->key = k; e->gen = s_pgxpGen; e->has = 0; }
+			return e;
 		}
 	}
-	Shadow_WarnOverflow("position");
-	ShadowEntry* e = &s_shadow[ShadowSlot(k, b, 0)];   /* probe exhausted: overwrite base */
-	e->key = k; e->gen = s_pgxpGen; e->value = value;
-	e->x = x; e->y = y; e->w = w;
+	Shadow_WarnOverflow("vertex");
+	e = &s_shadow[ShadowSlot(k, b, 0)];   /* probe exhausted: overwrite base */
+	e->key = k; e->gen = s_pgxpGen; e->has = 0;
+	return e;
+}
+
+static void Shadow_Put(void* addr, float x, float y, float w, unsigned value) {
+	ShadowEntry* e = Shadow_Slot((uintptr_t)addr);
+	e->value = value; e->x = x; e->y = y; e->w = w;
+	e->has |= SHADOW_HAS_POS;
 }
 
 /* A miss may stop at the first stale-gen slot, not only an empty one: Put takes
  * the first slot that is empty, ours or stale, and a slot stamped this gen never
  * goes stale within it, so every slot ahead of a live entry is live. The tables
  * are never cleared, so stopping only at key 0 walked all 16 slots per miss. */
-static const ShadowEntry* Shadow_Get(const void* addr) {
-	uintptr_t k = (uintptr_t)addr;
+static const ShadowEntry* Shadow_Find(uintptr_t k) {
 	unsigned b = ShadowBucket(k);
 	for (int i = 0; i < 16; i++) {
 		const ShadowEntry* e = &s_shadow[ShadowSlot(k, b, i)];
@@ -154,6 +177,11 @@ static const ShadowEntry* Shadow_Get(const void* addr) {
 		if (e->key == 0 || e->gen != s_pgxpGen) return nullptr;
 	}
 	return nullptr;
+}
+
+static const ShadowEntry* Shadow_Get(const void* addr) {
+	const ShadowEntry* e = Shadow_Find((uintptr_t)addr);
+	return (e && (e->has & SHADOW_HAS_POS)) ? e : nullptr;
 }
 
 /* GTE store hook (DuckStation SWC2, done at source level): record the precise
@@ -200,42 +228,28 @@ extern "C" float g_PsyX_CharaFade = 0.0f;
  * a lighting helper and restores only the GTE registers, and the various drawers
  * each push their own SetGeomScreen. A frame-global therefore reprojects clip
  * vertices with whichever values the LAST RTPS of the frame happened to leave. */
-struct VsEntry { uintptr_t key; unsigned gen; unsigned value; float vx, vy, vz; float nocast; float fade; float ofx, ofy, h; };
-static VsEntry s_vshadow[SHADOW_SIZE];
+/* Stored in the shared ShadowEntry (its view-space half). */
 /* With PGXP and the flashlight off nothing stores view-space data, yet texture
  * filtering alone keeps GR_NeedViewSpaceData() true, so every vertex copy
- * probed this 96 MB table for a hit that cannot exist this gen. */
+ * probed the table for a hit that cannot exist this gen. */
 static unsigned s_vsPutGen = 0;
 
 static void Vs_Put(void* addr, float vx, float vy, float vz, float nocast, unsigned value,
                    float ofx, float ofy, float h, float fade = 0.0f) {
-	uintptr_t k = (uintptr_t)addr;
-	unsigned b = ShadowBucket(k);
+	VsEntry* e = Shadow_Slot((uintptr_t)addr);
 	s_vsPutGen = s_pgxpGen;
-	for (int i = 0; i < 16; i++) {
-		VsEntry* e = &s_vshadow[ShadowSlot(k, b, i)];
-		if (e->key == k || e->key == 0 || e->gen != s_pgxpGen) {
-			e->key = k; e->gen = s_pgxpGen; e->value = value; e->vx = vx; e->vy = vy; e->vz = vz; e->nocast = nocast;
-			e->fade = fade; e->ofx = ofx; e->ofy = ofy; e->h = h; return;
-		}
-	}
-	Shadow_WarnOverflow("view-space");
-	VsEntry* e = &s_vshadow[ShadowSlot(k, b, 0)];
-	e->key = k; e->gen = s_pgxpGen; e->value = value; e->vx = vx; e->vy = vy; e->vz = vz; e->nocast = nocast;
+	e->vvalue = value; e->vx = vx; e->vy = vy; e->vz = vz;
+	/* nocast is one of 0, 1 and -1 (VShadow_Store). */
+	e->nocast = (signed char)nocast;
 	e->fade = fade; e->ofx = ofx; e->ofy = ofy; e->h = h;
+	e->has |= SHADOW_HAS_VS;
 }
 
 static const VsEntry* Vs_Get(const void* addr, unsigned value) {
-	uintptr_t k = (uintptr_t)addr;
-	unsigned b = ShadowBucket(k);
 	if (s_vsPutGen != s_pgxpGen)
 		return nullptr;
-	for (int i = 0; i < 16; i++) {
-		const VsEntry* e = &s_vshadow[ShadowSlot(k, b, i)];
-		if (e->key == k) return (e->gen == s_pgxpGen && e->value == value) ? e : nullptr;
-		if (e->key == 0 || e->gen != s_pgxpGen) return nullptr;
-	}
-	return nullptr;
+	const VsEntry* e = Shadow_Find((uintptr_t)addr);
+	return (e && (e->has & SHADOW_HAS_VS) && e->vvalue == value) ? e : nullptr;
 }
 
 /* GTE store hook for the flashlight view-space FIFO (PsyX_GTE.cpp PGXP_StoreAddr,
