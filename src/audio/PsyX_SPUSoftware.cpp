@@ -1333,6 +1333,13 @@ bool PsyX_SPUSpatial_Start(PsyX::SPUCore* core, SDL_mutex* coreMutex, int speake
 
 void PsyX_SPUSpatial_Stop(void) { }
 int  PsyX_SPUSpatial_Active(void) { return 0; }
+int  PsyX_SPUSpatial_AchievedSpeakers(void) { return 1; }
+int  PsyX_SPUSpatial_SurroundActive(void) { return 0; }
+
+void PsyX_SPUSpatial_SetTuning(float lfeGain, float reverbFront)
+{
+    (void)lfeGain; (void)reverbFront;
+}
 
 void PsyX_SPUSpatial_SetXaPump(void (*pump)(void* user, int frames), void* user)
 {
