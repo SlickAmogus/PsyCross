@@ -38,12 +38,15 @@ extern int  PsyX_SPUAL_ApplyOutputMode(int mode);
 extern int  PsyX_SPUAL_GetOutputMode(void);
 extern int  PsyX_SPUAL_GetSurroundActive(void);
 
-/* Emitter azimuth side-channel (PSX Q12 angle: 0 = ahead, positive = right).
- * SetNext arms the sound about to key on; SetVoiceAzimuth live-updates an
- * already-identified voice (Sd_SfxAttributesUpdate path). */
+/* Emitter bearing side-channel (PSX Q12 angles: azimuth 0 = ahead, positive =
+ * right; elevation 0 = horizon, positive = above, 1024 = 90 deg).
+ * SetNext arms the sound about to key on; SetVoice* live-updates an
+ * already-identified voice (Sd_SfxAttributesUpdate and per-frame tracking). */
 extern void PsyX_SPUAL_SetNextKeyOnAzimuth(int azimuthQ12);
+extern void PsyX_SPUAL_SetNextKeyOnBearing(int azimuthQ12, int elevationQ12);
 extern void PsyX_SPUAL_ClearNextKeyOnAzimuth(void);
 extern void PsyX_SPUAL_SetVoiceAzimuth(int voiceIdx, int azimuthQ12);
+extern void PsyX_SPUAL_SetVoiceBearing(int voiceIdx, int azimuthQ12, int elevationQ12);
 
 extern int PsyX_SPUAL_GetKeyStatus(u_int voice_bit);
 extern void PsyX_SPUAL_GetAllKeysStatus(char* status);

@@ -132,6 +132,36 @@ int SpuSetMute(int on_off)
 	return PsyX_SPUAL_SetMute(on_off);
 }
 
+int SpuSetNoiseClock(int n_clock)
+{
+	return PsyX_SPUAL_SetNoiseClock(n_clock);
+}
+
+int SpuGetNoiseClock(void)
+{
+	return PsyX_SPUAL_GetNoiseClock();
+}
+
+unsigned int SpuSetNoiseVoice(int on_off, unsigned int voice_bit)
+{
+	return PsyX_SPUAL_SetNoiseVoice(on_off, voice_bit);
+}
+
+unsigned int SpuGetNoiseVoice(void)
+{
+	return PsyX_SPUAL_GetNoiseVoice();
+}
+
+unsigned int SpuSetPitchLFOVoice(int on_off, unsigned int voice_bit)
+{
+	return PsyX_SPUAL_SetPitchLFOVoice(on_off, voice_bit);
+}
+
+unsigned int SpuGetPitchLFOVoice(void)
+{
+	return PsyX_SPUAL_GetPitchLFOVoice();
+}
+
 int SpuSetReverb(int on_off)
 {
 	return PsyX_SPUAL_SetReverb(on_off);
