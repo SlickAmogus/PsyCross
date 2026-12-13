@@ -2089,6 +2089,16 @@ static int GR_SceneAlwaysOffscreen(void)
 	return g_grActiveBackend == PSYX_BACKEND_GL && !g_grIsGLES;
 }
 
+/* OpenGL ES draws the scene into the window unless something needs the
+ * target; the volumetric fog's pass reads the scene depth from it. */
+static int GR_VolFogWantsTarget(void)
+{
+	extern int g_PsyX_VolFogSetting;
+
+	return g_grIsGLES && g_PsyX_VolFogSetting && PsyX_VolFog_Supported();
+}
+static int s_vfTargetApplied = 0;
+
 extern "C" void GR_ApplyPresentSize(int realW, int realH)
 {
 #if defined(PSYX_IOS)
@@ -2143,7 +2153,7 @@ extern "C" void GR_ApplyPresentSize(int realW, int realH)
 
 	{
 		int   w = realW, h = realH;
-		int   wanted = GR_SceneAlwaysOffscreen() || GR_FgWantsTarget();
+		int   wanted = GR_SceneAlwaysOffscreen() || GR_FgWantsTarget() || GR_VolFogWantsTarget();
 		float s = g_cfg_renderScale;
 
 		/* Never on iOS: a phone has no window mode and no resolution to choose,
@@ -2162,6 +2172,7 @@ extern "C" void GR_ApplyPresentSize(int realW, int realH)
 		if (!(s > 0.0f) || s > 1.0f)
 			s = 1.0f;
 		s_renderScaleApplied = g_cfg_renderScale;
+		s_vfTargetApplied    = GR_VolFogWantsTarget();
 		if (s < 0.999f)
 		{
 			/* Even sizes keep the halved PSX buffer maths and the 2:1 blits off
@@ -2441,7 +2452,8 @@ void GR_BeginScene()
 	GR_InvalidateViewScissorCache();
 	s_lutUnitBound = 0;
 	/* The options slider only writes the value; the target follows here. */
-	if ((g_cfg_renderScale != s_renderScaleApplied || GR_FgTargetChanged()) && g_presentWidth > 0 && g_presentHeight > 0)
+	if ((g_cfg_renderScale != s_renderScaleApplied || GR_FgTargetChanged() || GR_VolFogWantsTarget() != s_vfTargetApplied) &&
+	    g_presentWidth > 0 && g_presentHeight > 0)
 		GR_ApplyPresentSize(g_presentWidth, g_presentHeight);
 	GR_NativeTrack();
 
@@ -2519,6 +2531,7 @@ typedef struct
 	GLint hiresHalfLoc;
 	GLint pbrLoc;
 	GLint pbrDepthLoc;
+	GLint pbrViewLoc;
 	GLint fogColorLoc;
 	GLint voidProbeLoc;
 	GLint fogToBlackLoc;
@@ -2562,7 +2575,7 @@ GTEShader g_gte_shader_mix;
 /* PsyX_volfog.cpp */
 int  GR_VolFogActive(void);
 int  GR_VolFogTakeover(void);
-#if defined(RENDERER_OGL)
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 void GR_VolFogLocations(GLuint program, GLint* loc);
 void GR_VolFogUniforms(GLint* loc, int* uploadedFrame);
 #endif
@@ -2598,6 +2611,7 @@ GLint u_texOffsetLoc;
 GLint u_hiresHalfLoc;
 GLint u_pbrLoc = -1;
 GLint u_pbrDepthLoc = -1;
+GLint u_pbrViewLoc = -1;
 GLint u_fogColorLoc;
 GLint u_voidProbeLoc;
 extern "C" int g_PsxVoidProbeArmed;
@@ -3395,6 +3409,10 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_ppWorld;\n"\
 	"	uniform vec4 u_ppHero;\n"\
 	"	uniform int u_ppHeroOn;\n"\
+	/* Extra lights (PsyX_SetExtraLights), view space. Pos: xyz and reach; a sun holds the direction toward it and its strength. Colour: rgb, w 1 = sun. */\
+	"	uniform int u_xlCount;\n"\
+	"	uniform vec4 u_xlPos[8];\n"\
+	"	uniform vec4 u_xlColor[8];\n"\
 	"#if __VERSION__ >= 130\n"\
 	"#ifdef GL_ES\n"\
 	"	precision highp sampler3D;\n"\
@@ -3719,6 +3737,65 @@ int g_PsxFogToBlack = 0;
 	"			}\n"\
 	"			fragColor.rgb += flAlbedo * plSum * (1.0 - clamp(v_fade, 0.0, 1.0));\n"\
 	"		}\n"\
+	/* Extra lights: a map's own lamps, and a sun for scenes the game lights flat. A lamp adds its light to whatever it reaches. The sun adds none: the game has already baked the day in, so it only turns that light by a normal map's relief and lays the map's highlight on top, and a surface without maps is left exactly as it was. */\
+	"#ifndef SH_LEAN\n"\
+	"		if (u_xlCount > 0 && u_fogToBlack == 0 && v_geom3d > 0.5 && v_viewpos.z > 0.0) {\n"\
+	"			vec3 xP = v_viewpos;\n"\
+	"			vec3 xdx = dFdx(xP), xdy = dFdy(xP);\n"\
+	"			vec3 xG = cross(xdx, xdy);\n"\
+	"			xG = (dot(xG, xG) > 1e-12) ? normalize(xG) : vec3(0.0, 0.0, -1.0);\n"\
+	"			if (dot(xG, xP) > 0.0) xG = -xG;\n"\
+	"			vec3 xN = xG;\n"\
+	"			if (v_ppN.w >= 16.0 && dot(v_ppN.xyz, v_ppN.xyz) > 1e-6) xN = -normalize(v_ppN.xyz);\n"\
+	"			float xMapped = 0.0;\n"\
+	"			float xRough = 1.0;\n"\
+	"			vec3 xF0 = vec3(0.0);\n"\
+	"#ifdef SH_PBR\n"\
+	"			if (u_pbr > 0) {\n"\
+	"				vec2 xtdx = dFdx(pbrUv), xtdy = dFdy(pbrUv);\n"\
+	"				vec3 xyPerp = cross(xdy, xG), xxPerp = cross(xG, xdx);\n"\
+	"				float xSign = (dot(xdx, xyPerp) < 0.0) ? -1.0 : 1.0;\n"\
+	"				vec3 xT = (xyPerp * xtdx.x + xxPerp * xtdy.x) * xSign;\n"\
+	"				vec3 xB = (xyPerp * xtdx.y + xxPerp * xtdy.y) * xSign;\n"\
+	"				float xInv = inversesqrt(max(max(dot(xT, xT), dot(xB, xB)), 1e-30));\n"\
+	"				xN = normalize(xT * (xInv * pbrTN.x) - xB * (xInv * pbrTN.y) + xG * pbrTN.z);\n"\
+	"				xMapped = 1.0;\n"\
+	"				if (u_pbr >= 2) { xRough = clamp(pbrOrm.g, 0.04, 1.0); xF0 = mix(vec3(0.04), flAlbedo, pbrOrm.b); }\n"\
+	"			}\n"\
+	"#endif\n"\
+	"			float xShin = min(2.0 / (xRough * xRough * xRough * xRough) - 2.0, 2048.0);\n"\
+	"			vec3 xV = normalize(-xP);\n"\
+	"			for (int xi = 0; xi < 8; xi++) {\n"\
+	"				if (xi >= u_xlCount) break;\n"\
+	"				vec4 xlp = u_xlPos[xi];\n"\
+	"				vec4 xlc = u_xlColor[xi];\n"\
+	"				vec3 xL;\n"\
+	"				float xAtt;\n"\
+	"				if (xlc.w > 0.5) {\n"\
+	"					if (xMapped < 0.5) continue;\n"\
+	/* Daylight in fog comes from the whole sky: the turn toward the sun is wrapped right round, so a wall facing away from it keeps its relief too. */\
+	"					xL = xlp.xyz;\n"\
+	"					xAtt = xlp.w;\n"\
+	"					float xb0 = 0.55 + 0.45 * dot(xG, xL), xb1 = 0.55 + 0.45 * dot(xN, xL);\n"\
+	"					fragColor.rgb *= mix(1.0, xb1 / xb0, xAtt);\n"\
+	"				} else {\n"\
+	"					xL = xlp.xyz - xP;\n"\
+	"					float xd = length(xL);\n"\
+	"					xL /= max(xd, 0.0001);\n"\
+	"					float xq = clamp(xd / max(xlp.w, 1.0), 0.0, 1.0);\n"\
+	"					xAtt = (1.0 - xq * xq);\n"\
+	"					xAtt = xAtt * xAtt / (1.0 + 8.0 * xq * xq);\n"\
+	"					if (xAtt <= 0.0) continue;\n"\
+	"					fragColor.rgb += flAlbedo * xlc.rgb * (xAtt * (0.2 + 0.8 * max(dot(xN, xL), 0.0)));\n"\
+	"				}\n"\
+	"				if (xRough < 0.999) {\n"\
+	"					vec3 xH = normalize(xL + xV);\n"\
+	"					float xSp = pow(max(dot(xN, xH), 0.0), xShin) * (xShin + 8.0) / 25.13;\n"\
+	"					fragColor.rgb += xlc.rgb * xF0 * (xAtt * xSp * max(dot(xN, xL), 0.0));\n"\
+	"				}\n"\
+	"			}\n"\
+	"		}\n"\
+	"#endif\n"\
 	/* Ray-traced reflection on a tagged surface (v_texcoord.w carries the tag above the dither bit). Weak head-on and strong at a glancing angle, except on a full mirror. */\
 	"#ifndef SH_LEAN\n"\
 	"		bool rtPbr = false;\n"\
@@ -4037,6 +4114,8 @@ const char* gte_shader_32_rgba =
 	"	uniform sampler2D s_pbrOrm;\n"\
 	/* u_pbrDepth > 0: the alpha of s_pbrN is a height map (1 = the surface, 0 = that many view units below it). */\
 	"	uniform float u_pbrDepth;\n"\
+	/* u_pbrView: the debug view of one map (PsyX_SetPbrView). */\
+	"	uniform int u_pbrView;\n"\
 	/* The mapped normal at a fragment, in the space P is in: the frame comes from the surface's own screen-space derivatives (the cotangent frame), signed so a mirrored or back-facing triangle keeps its bumps the right way out. Green up: up in the image is toward smaller v. */\
 	"	vec3 PbrNormal(vec3 P, vec2 uv, vec3 tn) {\n"\
 	"		vec3 pdx = dFdx(P), pdy = dFdy(P);\n"\
@@ -4185,6 +4264,14 @@ const char* gte_shader_32_rgba =
 	"		if (u_pbr >= 2) { pbrOrm = texture2D(s_pbrOrm, tc).rgb; fragColor.rgb *= pbrOrm.r; }\n"\
 	GPU_LIT_TAIL\
 	GPU_DITHERING_NO_VCOLOR\
+	"		if (u_pbrView > 0) {\n"\
+	"			vec3 pv = fragColor.rgb * 0.25;\n"\
+	"			bool pvN = (u_pbr - (u_pbr / 2) * 2 == 1);\n"\
+	"			if (u_pbrView == 1 && pvN) pv = pbrTN * 0.5 + 0.5;\n"\
+	"			else if (u_pbrView == 5 && pvN) pv = vec3(texture2D(s_pbrN, tc).a);\n"\
+	"			else if (u_pbrView >= 2 && u_pbrView <= 4 && u_pbr >= 2) pv = vec3((u_pbrView == 2) ? pbrOrm.r : ((u_pbrView == 3) ? pbrOrm.g : pbrOrm.b));\n"\
+	"			fragColor.rgb = pv;\n"\
+	"		}\n"\
 	"		if (u_fogToBlack > 0) fragColor.a = 1.0;\n"\
 	"	}\n"
 	"#endif\n";
@@ -4739,6 +4826,7 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->hiresHalfLoc = glGetUniformLocation(sh->shader, "u_hiresHalf");
 	sh->pbrLoc = glGetUniformLocation(sh->shader, "u_pbr");
 	sh->pbrDepthLoc = glGetUniformLocation(sh->shader, "u_pbrDepth");
+	sh->pbrViewLoc = glGetUniformLocation(sh->shader, "u_pbrView");
 	if (sh->pbrLoc != -1)
 	{
 		GLint prevProg = 0;
@@ -4819,7 +4907,7 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 			glUseProgram(prevProg);
 		}
 	}
-#if defined(RENDERER_OGL)
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 	GR_VolFogLocations(sh->shader, sh->volLoc);
 #else
 	for (int v = 0; v < (int)(sizeof(sh->volLoc) / sizeof(sh->volLoc[0])); v++)
@@ -5223,8 +5311,20 @@ extern "C" void PsyX_PpLitSetLight(const PsyX_PpLight* light)
 	s_ppLight = *light;
 }
 
-struct PpLitBlock { int on, mode; float pos[3], dir[3], tint[3], lc[3], bk[3], world[4], hero[4]; };
-struct PpLitProgram { GLuint prog; int valid, located; GLint loc[10]; PpLitBlock sent; };
+static PsyX_XLight s_xLights[PSYX_XLIGHT_MAX];
+static int s_xLightCount;
+
+extern "C" void PsyX_SetExtraLights(const PsyX_XLight* lights, int count)
+{
+	if (count < 0) count = 0;
+	if (count > PSYX_XLIGHT_MAX) count = PSYX_XLIGHT_MAX;
+	s_xLightCount = count;
+	if (count > 0)
+		memcpy(s_xLights, lights, sizeof(PsyX_XLight) * count);
+}
+
+struct PpLitBlock { int on, mode; float pos[3], dir[3], tint[3], lc[3], bk[3], world[4], hero[4]; int xlCount; float xlPos[PSYX_XLIGHT_MAX][4], xlColor[PSYX_XLIGHT_MAX][4]; };
+struct PpLitProgram { GLuint prog; int valid, located; GLint loc[10]; GLint xlLoc[3]; PpLitBlock sent; };
 static PpLitProgram s_ppProg[32];
 
 static void GR_PpLitForget(GLuint prog)
@@ -5254,8 +5354,11 @@ static void GR_PpLitUniforms(GLuint prog)
 		p->located = 1;
 		for (int k = 0; k < 10; k++)
 			p->loc[k] = glGetUniformLocation(prog, names[k]);
+		p->xlLoc[0] = glGetUniformLocation(prog, "u_xlCount");
+		p->xlLoc[1] = glGetUniformLocation(prog, "u_xlPos");
+		p->xlLoc[2] = glGetUniformLocation(prog, "u_xlColor");
 	}
-	if (p->loc[0] < 0 && p->loc[8] < 0)
+	if (p->loc[0] < 0 && p->loc[8] < 0 && p->xlLoc[0] < 0)
 		return;
 
 	memset(&b, 0, sizeof(b));
@@ -5273,6 +5376,14 @@ static void GR_PpLitUniforms(GLuint prog)
 		b.world[2] = s_ppLight.dqa;
 	}
 	memcpy(b.hero, g_PsyX_HeroLight, sizeof(b.hero));
+	b.xlCount = s_xLightCount;
+	for (int k = 0; k < s_xLightCount; k++)
+	{
+		memcpy(b.xlPos[k], s_xLights[k].pos, sizeof(float) * 3);
+		b.xlPos[k][3] = s_xLights[k].reach;
+		memcpy(b.xlColor[k], s_xLights[k].color, sizeof(float) * 3);
+		b.xlColor[k][3] = s_xLights[k].sun ? 1.0f : 0.0f;
+	}
 	if (p->valid && memcmp(&b, &p->sent, sizeof(b)) == 0)
 		return;
 	p->sent = b;
@@ -5290,6 +5401,12 @@ static void GR_PpLitUniforms(GLuint prog)
 	}
 	if (p->loc[8] >= 0) glUniform4fv(p->loc[8], 1, b.hero);
 	if (p->loc[9] >= 0) glUniform1i(p->loc[9], b.hero[3] > 0.0f ? 1 : 0);
+	if (p->xlLoc[0] >= 0)
+	{
+		glUniform1i(p->xlLoc[0], b.xlCount);
+		if (b.xlCount > 0 && p->xlLoc[1] >= 0) glUniform4fv(p->xlLoc[1], b.xlCount, &b.xlPos[0][0]);
+		if (b.xlCount > 0 && p->xlLoc[2] >= 0) glUniform4fv(p->xlLoc[2], b.xlCount, &b.xlColor[0][0]);
+	}
 }
 
 /* The lean twin of a full program when this split would take neither the
@@ -5300,6 +5417,9 @@ static GTEShader* GR_LeanShaderFor(GTEShader* shader)
 	int filterGate, shadowOn;
 
 	if (!s_leanShadersOk || !g_PsyX_LeanShaders || GR_VolFogActive())
+		return shader;
+	/* The lean programs leave the extra lights out. */
+	if (s_xLightCount > 0)
 		return shader;
 	filterGate = g_PsxSplitIsGlyph       ? 0
 	           : g_PsxDitherSuppressed ? (g_cfg_menuFilter ? 2 : 0)
@@ -5323,6 +5443,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 	shader = GR_LeanShaderFor(shader);
 	u_pbrLoc = -1;
 	u_pbrDepthLoc = -1;
+	u_pbrViewLoc = -1;
 
 	switch (texFormat)
 	{
@@ -5468,6 +5589,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		GR_SetShader(shader->shader);
 		u_pbrLoc = shader->pbrLoc;
 		u_pbrDepthLoc = shader->pbrDepthLoc;
+		u_pbrViewLoc = shader->pbrViewLoc;
 		/* Upstream 5b70144: the 32-bit RGBA (hi-res override) path now honours
 		 * menu_filter, so this must be the shader's REAL bilinearFilter location
 		 * rather than -1. Read it off the parameterised shader so the modern-mesh
@@ -5554,7 +5676,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 
 	if (u_fogStrengthLoc != -1)
 		UC_1f(u_fogStrengthLoc, GR_VolFogTakeover() ? 0.0f : g_PsyX_FogStrength);
-#if defined(RENDERER_OGL)
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 	GR_VolFogUniforms(shader->volLoc, &shader->volFrame);
 #endif
 
@@ -5915,10 +6037,20 @@ extern "C" int __attribute__((weak)) HiresOverride_PbrHasHeight(unsigned int nrm
 	return 0;
 }
 
+/* Debug view of the maps on replaced textures: 0 off, 1 normal, 2 occlusion,
+ * 3 roughness, 4 metal, 5 height. A surface without that map is drawn dim. */
+static int s_pbrView;
+extern "C" void PsyX_SetPbrView(int view)
+{
+	s_pbrView = view;
+}
+
 extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
 {
 	if (u_pbrLoc == -1)
 		return;
+	if (u_pbrViewLoc != -1)
+		UC_1i(u_pbrViewLoc, s_pbrView);
 	if (nrm != 0)
 	{
 		glActiveTexture(GL_TEXTURE0 + PSYX_PBR_NORMAL_UNIT);
@@ -7427,6 +7559,8 @@ static void GR_DrawFullscreenTexture(TextureID tex, int mode)
 /* PC port: post-process the composed backbuffer in place. Resolves the (possibly
  * multisample) default framebuffer into a single-sample texture, then redraws it
  * full-screen through the selected look. No-op when g_cfg_postProcess <= 0. */
+#include "PsyX_postport.inc"
+
 extern "C" int GR_RaWanted(void);
 extern "C" GLuint GR_RaRun(GLuint srcTex, GLuint srcFbo, int w, int h);
 
@@ -7437,7 +7571,7 @@ void GR_PostProcess(void)
 	const int bcsActive = GR_ImageAdjustActive() &&
 	                      ((g_cfg_brightness != 1.0f) || (g_cfg_contrast != 1.0f) ||
 	                       (g_cfg_saturation != 1.0f) || (g_cfg_calibBar != 0));
-	const int raWanted = GR_RaWanted();
+	const int raWanted = GR_RaWanted() || GR_PortWanted();
 
 	if (g_cfg_postProcess <= 0 && g_cfg_tonemap <= 0 && !bcsActive && !raWanted)
 		return;
@@ -7469,7 +7603,8 @@ void GR_PostProcess(void)
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_postFBO);
 			glBlitFramebuffer(0, 0, g_windowWidth, g_windowHeight, 0, 0, g_postW, g_postH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		}
-		raOut = GR_RaRun(g_postTex, g_postFBO, g_postW, g_postH);
+		raOut = GR_RaWanted() ? GR_RaRun(g_postTex, g_postFBO, g_postW, g_postH)
+		                      : GR_PortRun(g_postTex, g_postFBO, g_postW, g_postH);
 		/* The chain sets the viewport and binds its own textures on the
 		 * units the renderer only re-binds when these say it must. */
 		GR_InvalidateViewScissorCache();
@@ -7493,6 +7628,8 @@ void GR_PostProcess(void)
 #else  /* !PSYX_HAS_POSTPROCESS */
 void GR_InitPostProcess(void) {}
 void GR_PostProcess(void) {}
+extern "C" void GR_PortSetLook(int, int) {}
+extern "C" void GR_PortParamSet(int, float) {}
 #endif
 
 /* ------------------------------------------------------------------------
