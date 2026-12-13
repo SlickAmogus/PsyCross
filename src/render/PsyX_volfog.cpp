@@ -25,8 +25,14 @@
 int   g_PsyX_VolFog        = 0;
 float g_PsyX_VolFogDensity = 1.0f;
 int   g_PsyX_VolFogTakeover = 0;
+/* The setting itself (g_PsyX_VolFog follows the place as well): on OpenGL ES
+ * it decides whether the scene draws into the internal target, whose depth
+ * the fog pass reads, and that must not flip at every door. */
+int   g_PsyX_VolFogSetting = 0;
 
-#if defined(RENDERER_OGL)
+/* OpenGL ES 3.0 (WebGL 2, phones) has everything the fog uses; the half-float
+ * render target is checked at run time (GR_VolFogEsCapable). */
+#if defined(RENDERER_OGL) || (defined(OGLES_VERSION) && OGLES_VERSION == 3)
 
 extern float g_PsyX_FogColor[3];
 extern int   g_PsyX_RtLampOn;
@@ -219,9 +225,35 @@ static const char* s_simSrc =
 	"}\n"
 	"#endif\n";
 
+/* Desktop GL renders to RGBA16F always; OpenGL ES 3.0 (ANGLE, WebGL 2)
+ * only with one of these extensions, which every D3D11-class GPU offers. */
+int GR_VolFogEsCapable(void)
+{
+	static int s_caps = -1;
+
+	if (!g_grIsGLES)
+		return 1;
+	if (s_caps < 0)
+	{
+		GLint n = 0;
+
+		s_caps = 0;
+		glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+		for (GLint i = 0; i < n && !s_caps; i++)
+		{
+			const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+
+			if (e && (strcmp(e, "GL_EXT_color_buffer_half_float") == 0 || strcmp(e, "GL_EXT_color_buffer_float") == 0))
+				s_caps = 1;
+		}
+		eprintf("[VOLFOG] OpenGL ES: half-float render targets %s\n", s_caps ? "available" : "missing, fog off");
+	}
+	return s_caps;
+}
+
 int PsyX_VolFog_Supported(void)
 {
-	return !g_grIsGLES && !s_failed;
+	return GR_VolFogEsCapable() && !s_failed;
 }
 
 extern "C" void PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3], float dt,
@@ -361,7 +393,9 @@ static int VF_Init(void)
 	glBindTexture(GL_TEXTURE_3D, 0);
 	glGenTextures(1, &s_groundTex);
 	glBindTexture(GL_TEXTURE_2D, s_groundTex);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, PSYX_VOLFOG_GROUND_N, PSYX_VOLFOG_GROUND_N, 0, GL_RED, GL_FLOAT, NULL);
+	/* GLES filters 32-bit float textures only with an extension; 16-bit is
+	 * filterable everywhere and plenty for ground heights. */
+	glTexImage2D(GL_TEXTURE_2D, 0, g_grIsGLES ? GL_R16F : GL_R32F, PSYX_VOLFOG_GROUND_N, PSYX_VOLFOG_GROUND_N, 0, GL_RED, GL_FLOAT, NULL);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -394,7 +428,7 @@ static int VF_Init(void)
  * frame of play does not wait on the driver for it. */
 extern "C" void PsyX_VolFog_WarmUp(void)
 {
-	if (!g_grIsGLES)
+	if (PsyX_VolFog_Supported())
 		VF_Init();
 }
 
@@ -409,7 +443,7 @@ void GR_VolFogSimulate(void)
 
 	s_frame++;
 	s_serial++;
-	if (!g_PsyX_VolFog || g_grIsGLES || !s_haveFrame)
+	if (!g_PsyX_VolFog || !PsyX_VolFog_Supported() || !s_haveFrame)
 	{
 		s_active = 0;
 		return;
@@ -784,7 +818,7 @@ int GR_VolFogPostParams(PsyXVolFogPost* p)
 	return 1;
 }
 
-#else /* !RENDERER_OGL */
+#else /* no OpenGL 3 / ES 3 */
 
 int PsyX_VolFog_Supported(void) { return 0; }
 extern "C" void PsyX_VolFog_WarmUp(void) {}

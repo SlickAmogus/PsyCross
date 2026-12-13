@@ -161,7 +161,10 @@ bool g_rendererConfigValid = true;
 /* Spatial output: the core still synthesises and reverbs exactly as it does
  * for the stereo sink, but its per-voice taps are placed in a speaker field
  * by OpenAL instead of being downmixed here. Opt-in via audio_spatial. */
-bool g_spatialRequested = false;
+/* 0 off, 1 on, 2 on only if the device turns out to have surround channels
+ * (an Xbox on auto: the console's own audio setting is the only layout
+ * choice there, and a stereo endpoint should keep the plain stereo sink). */
+int  g_spatialRequested = 0;
 int  g_spatialSpeakers = 0;
 bool g_spatialActive = false;
 
@@ -507,7 +510,7 @@ PSX_API_EXPORT void PsyX_SPUAL_ConfigureOutput(int backend, int mode, int rate, 
  * Ignored by the legacy backend, which already has its own layout handling. */
 PSX_API_EXPORT void PsyX_SPUAL_ConfigureSpatial(int enable, int speakers)
 {
-    g_spatialRequested = enable != 0;
+    g_spatialRequested = (enable >= 0 && enable <= 2) ? enable : 1;
     g_spatialSpeakers  = speakers;
 }
 
@@ -538,6 +541,57 @@ PSX_API_EXPORT int PsyX_SPUAL_ConfigureRenderer(
     g_dither = referenceDither ? PSYX_AUDIO_DITHER_TPDF : PSYX_AUDIO_DITHER_NONE;
     g_spu().SetRenderer(g_renderer, g_clipMode);
     return 1;
+}
+
+/* Opens whichever output the spatial request asks for: the OpenAL placed
+ * field, or the plain stereo sink. Shared by InitSound and the live layout
+ * switch, which only swaps this part and leaves the SPU core running. */
+static bool StartSink()
+{
+    g_spatialActive = false;
+    if (g_spatialRequested)
+    {
+        PsyX_SPUSpatial_SetXaPump(SpatialXaPump, nullptr);
+        if (PsyX_SPUSpatial_Start(&g_spu(), g_spuMutex, g_spatialSpeakers))
+        {
+            if (g_spatialRequested == 2 && !PsyX_SPUSpatial_SurroundActive())
+            {
+                PsyX_SPUSpatial_Stop();
+                eprintinfo("[SPATIAL] auto: the device is stereo; using the stereo sink\n");
+            }
+            else
+            {
+                g_spatialActive = true;
+                return true;
+            }
+        }
+        else
+        {
+            /* Fall through to the ordinary stereo sink rather than losing audio. */
+            eprintwarn("Spatial output unavailable; using the stereo sink\n");
+        }
+    }
+
+    const uint32_t nativeRate = g_spu().GetNativeSampleRate();
+    g_nativeRate = nativeRate;
+    PsyXAudioResult result = g_renderer == PsyX::RendererMode::Exact
+        ? PsyX_AudioStart(&g_audioConfig, RenderAudio, nullptr)
+        : PsyX_AudioStartFloat64(
+            &g_audioConfig, RenderAudioFloat64, nullptr, nativeRate, g_dither);
+    const bool ok = result == PSYX_AUDIO_OK || result == PSYX_AUDIO_OK_FALLBACK;
+    if (!ok)
+    {
+        eprinterr("Software SPU output failed to start (%d)\n", static_cast<int>(result));
+    }
+    else
+    {
+        PsyXAudioStatus status{};
+        PsyX_AudioGetStatus(&status);
+        eprintinfo("Software SPU output: backend=%d mode=%d rate=%u format=%d bit-perfect=%u\n",
+                   static_cast<int>(status.active_backend), static_cast<int>(status.active_mode),
+                   status.active_rate, static_cast<int>(status.active_format), status.bit_perfect);
+    }
+    return ok;
 }
 
 int PsyX_SPUAL_InitSound()
@@ -614,39 +668,8 @@ int PsyX_SPUAL_InitSound()
 
     EnsureConfig();
 
-    if (g_spatialRequested)
-    {
-        PsyX_SPUSpatial_SetXaPump(SpatialXaPump, nullptr);
-        if (PsyX_SPUSpatial_Start(&g_spu(), g_spuMutex, g_spatialSpeakers))
-        {
-            g_spatialActive = true;
-            g_initialized.store(true, std::memory_order_release);
-            return 1;
-        }
-        /* Fall through to the ordinary stereo sink rather than losing audio. */
-        eprintwarn("Spatial output unavailable; using the stereo sink\n");
-    }
-
-    const uint32_t nativeRate = g_spu().GetNativeSampleRate();
-    g_nativeRate = nativeRate;
-    PsyXAudioResult result = g_renderer == PsyX::RendererMode::Exact
-        ? PsyX_AudioStart(&g_audioConfig, RenderAudio, nullptr)
-        : PsyX_AudioStartFloat64(
-            &g_audioConfig, RenderAudioFloat64, nullptr, nativeRate, g_dither);
-    const bool ok = result == PSYX_AUDIO_OK || result == PSYX_AUDIO_OK_FALLBACK;
+    const bool ok = StartSink();
     g_initialized.store(ok, std::memory_order_release);
-    if (!ok)
-    {
-        eprinterr("Software SPU output failed to start (%d)\n", static_cast<int>(result));
-    }
-    else
-    {
-        PsyXAudioStatus status{};
-        PsyX_AudioGetStatus(&status);
-        eprintinfo("Software SPU output: backend=%d mode=%d rate=%u format=%d bit-perfect=%u\n",
-                   static_cast<int>(status.active_backend), static_cast<int>(status.active_mode),
-                   status.active_rate, static_cast<int>(status.active_format), status.bit_perfect);
-    }
     return ok ? 1 : 0;
 }
 
@@ -934,10 +957,24 @@ PSX_API_EXPORT void PsyX_SPUAL_SetAdsrEnabled(int) {}
 PSX_API_EXPORT int PsyX_SPUAL_GetAdsrEnabled(void) { return 1; }
 
 PSX_API_EXPORT void PsyX_SPUAL_SetOutputMode(int) {}
-/* No live switch here: the spatial sink negotiates its layout when the OpenAL
- * context is created, so changing it needs a restart. Returning 0 is what
- * makes the console say so instead of claiming success. */
-PSX_API_EXPORT int PsyX_SPUAL_ApplyOutputMode(int) { return 0; }
+/* The spatial sink negotiates its layout when the OpenAL context is created,
+ * so a live switch closes the current sink and opens a new one with the new
+ * layout. The SPU core keeps running underneath, so nothing the game has
+ * playing is lost. Callers set the spatial request first (ConfigureSpatial). */
+PSX_API_EXPORT int PsyX_SPUAL_ApplyOutputMode(int mode)
+{
+    g_spatialSpeakers = mode;
+    if (!g_initialized.load(std::memory_order_acquire))
+        return 1;
+
+    if (g_spatialActive)
+        PsyX_SPUSpatial_Stop();
+    else
+        PsyX_AudioStop();
+    const bool ok = StartSink();
+    g_initialized.store(ok, std::memory_order_release);
+    return ok ? 1 : 0;
+}
 
 /* Report the spatial sink's measured layout rather than a hardcoded stereo.
  * These two fed the AUDIOOUT console readout, so it used to answer "stereo
