@@ -152,16 +152,21 @@ static WasapiFormat makePcmFormat(
 static std::vector<WasapiFormat> exclusiveCandidates(const PsyXAudioConfig& config)
 {
 	std::vector<WasapiFormat> formats;
-	const uint32_t rates[] = {44100, 88200, 176400, 352800};
-	for (uint32_t rate : rates)
+	const bool highPrecision =
+		(config.flags & PSYX_AUDIO_FLAG_ALLOW_SHARED_FLOAT) != 0;
+	/* Prefer the highest allowed direct-family rate for high-precision/modern
+	 * renderers (matching SdlSink), and native 44.1 kHz first for exact mode. */
+	const uint32_t exactRates[] = {44100, 88200, 176400, 352800};
+	const uint32_t highRates[] = {352800, 176400, 88200, 44100};
+	const uint32_t* rates = highPrecision ? highRates : exactRates;
+	for (size_t ri = 0; ri < 4; ++ri)
 	{
+		const uint32_t rate = rates[ri];
 		if ((config.allowed_rate_mask & rateMaskFor(rate)) == 0)
 			continue;
 		if (rate != 44100 &&
 			(config.flags & PSYX_AUDIO_FLAG_ALLOW_FAMILY_RATE_EXPANSION) == 0)
 			continue;
-		const bool highPrecision =
-			(config.flags & PSYX_AUDIO_FLAG_ALLOW_SHARED_FLOAT) != 0;
 
 		if (highPrecision)
 		{
