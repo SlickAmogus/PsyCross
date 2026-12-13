@@ -19,7 +19,7 @@
 
 #include "PsyX_XAStream.h"
 
-#include <cassert>
+#include "PsyX_AudioTestCheck.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -60,7 +60,7 @@ double SpurRejectionDb(double toneHz)
     const int    kInFrames = 37800;          /* one second */
 
     PsyX_XAStream* stream = PsyX_XAStream_Create();
-    assert(stream != nullptr);
+    PSYX_TEST_CHECK(stream != nullptr);
     PsyX_XAStream_Reset(stream);
 
     std::vector<int16_t> in;
@@ -77,7 +77,7 @@ double SpurRejectionDb(double toneHz)
     std::vector<int16_t> out(60000u * 2u);
     const uint32_t got = PsyX_XAStream_Pop44100Stereo(stream, out.data(), 60000);
     PsyX_XAStream_Destroy(stream);
-    assert(got > 40000u);
+    PSYX_TEST_CHECK(got > 40000u);
 
     /* Skip the filter's start-up and tail-off; window the rest, or the
      * fundamental's own leakage buries everything at about -40 dB and the test
@@ -98,7 +98,7 @@ double SpurRejectionDb(double toneHz)
             continue;                       /* the fundamental's own skirt */
         worst = std::max(worst, BinMagnitude(mono, hz, kOutRate));
     }
-    assert(worst > 0.0);
+    PSYX_TEST_CHECK(worst > 0.0);
     return 20.0 * std::log10(fundamental / worst);
 }
 }
@@ -120,7 +120,41 @@ int main()
         const double db = SpurRejectionDb(c.hz);
         std::printf("XA resampler %6.0f Hz: worst spur %.1f dB below (need %.0f)\n",
                     c.hz, db, c.minDb);
-        assert(db >= c.minDb);
+        PSYX_TEST_CHECK(db >= c.minDb);
+    }
+
+    /* Arbitrary loose WAV / FMV rates: 44.1 kHz exact passthrough & 48 kHz resample. */
+    {
+        PsyX_XAStream* stream = PsyX_XAStream_Create();
+        PSYX_TEST_CHECK(stream != nullptr);
+        std::vector<int16_t> in441(256 * 2);
+        for (size_t i = 0; i < 256; ++i)
+        {
+            in441[i * 2 + 0] = static_cast<int16_t>(i * 100 - 12000);
+            in441[i * 2 + 1] = static_cast<int16_t>(12000 - i * 100);
+        }
+        PSYX_TEST_CHECK(PsyX_XAStream_Push(stream, in441.data(), 256, 44100, 2) == 1);
+        std::vector<int16_t> out441(256 * 2);
+        PSYX_TEST_CHECK(PsyX_XAStream_Pop44100Stereo(stream, out441.data(), 256) == 256);
+        PSYX_TEST_CHECK(out441 == in441);
+
+        PsyX_XAStream_Reset(stream);
+        const uint32_t inFrames = 4800; /* 100 ms @ 48 kHz */
+        std::vector<int16_t> in48(inFrames);
+        for (uint32_t i = 0; i < inFrames; ++i)
+            in48[i] = static_cast<int16_t>(
+                std::lrint(16000.0 * std::sin(2.0 * M_PI * 1000.0 * i / 48000.0)));
+        PSYX_TEST_CHECK(PsyX_XAStream_Push(stream, in48.data(), inFrames, 48000, 1) == 1);
+        std::vector<int16_t> out48(5000 * 2);
+        const uint32_t got = PsyX_XAStream_Pop44100Stereo(stream, out48.data(), 5000);
+        PSYX_TEST_CHECK(got >= 4405 && got <= 4415);
+        std::vector<double> mono;
+        for (uint32_t i = 200; i + 200 < got; ++i)
+            mono.push_back(static_cast<double>(out48[i * 2]));
+        const double mag = 2.0 * BinMagnitude(mono, 1000.0, 44100.0) /
+                           static_cast<double>(mono.size());
+        PSYX_TEST_CHECK(mag > 15000.0 && mag < 16500.0);
+        PsyX_XAStream_Destroy(stream);
     }
 
     std::printf("PsyX_XAStream fidelity: OK\n");
