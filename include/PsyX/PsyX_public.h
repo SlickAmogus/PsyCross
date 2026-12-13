@@ -259,6 +259,24 @@ extern void PsyX_PpLitPrim(const void* prim, int kind, const float* n);
  * the light and a 0..1 strength. 0 strength leaves the lighting untouched. */
 extern float						g_PsyX_HeroLight[4];
 
+/* Extra lights for the frame, in view space (the units of the GTE view-space
+ * capture). A lamp lights what stands within its reach. A sun adds no light:
+ * pos is the unit direction toward it, reach its strength (0..1), and it only
+ * shows the relief and highlight of surfaces that carry PBR maps. The list is
+ * kept until the next call; count 0 turns them off. */
+#define PSYX_XLIGHT_MAX 8
+typedef struct PsyX_XLight
+{
+	float	pos[3];
+	float	reach;
+	float	color[3];
+	int		sun;
+} PsyX_XLight;
+extern void PsyX_SetExtraLights(const PsyX_XLight* lights, int count);
+
+/* Debug view of the PBR maps: 0 off, 1 normal, 2 occlusion, 3 roughness, 4 metal, 5 height. */
+extern void PsyX_SetPbrView(int view);
+
 /* Optional per-sound sample replacement. A voice plays from an SPU address; the
  * host may answer that address with its own PCM (any length or rate) instead of
  * the ADPCM resident there, which is how loose-file sound mods bypass both the
@@ -449,6 +467,7 @@ typedef struct
 } PsyXVolFogBody;
 #define PSYX_VOLFOG_MAX_BODIES 16
 extern int   g_PsyX_VolFog;         /* 1 = wanted (config vol_fog) */
+extern int   g_PsyX_VolFogSetting;  /* config vol_fog alone, whatever the place */
 extern float g_PsyX_VolFogDensity;  /* scale on the fog's thickness (config vol_fog_density) */
 extern int   g_PsyX_VolFogTakeover; /* 1 = the game asks the fog to stand in for its own distance fog */
 extern int   PsyX_VolFog_Supported(void);
