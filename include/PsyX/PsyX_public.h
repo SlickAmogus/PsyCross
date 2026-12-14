@@ -74,6 +74,7 @@ extern int							g_cfg_pgxpZBuffer;
 extern int							g_cfg_bilinearFiltering;
 extern int							g_cfg_menuFilter;
 extern int							g_cfg_disableDpadMovement;
+extern float						g_cfg_leftStickSensitivity;
 extern int							g_cfg_affineTextures;
 extern int							g_cfg_psxDither;
 /* Texture filtering mode: 0 off, 1 bilinear, 2 trilinear, 3 anisotropic.
