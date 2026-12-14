@@ -1333,6 +1333,7 @@ uint PsyX_CalcFPS();
  * pause / "no map" image (which would ghost the live console against the frozen copy).
  * NULL = nothing extra drawn. */
 extern "C" void (*g_PsyX_PostCaptureHook)(void) = NULL;
+extern "C" void GR_TextLayerComposite(void);
 
 /* PC port, browser build: called every time the page is about to yield to the
  * browser (each vsync wait, and the CD spooler's waits). The game has no
@@ -1409,6 +1410,7 @@ void PsyX_EndScene()
 		if (GR_FrameInterp_Present())
 			return;
 		GR_PostProcess();
+		GR_TextLayerComposite();
 		if (overlays && !overlaysFirst)
 			g_PsyX_PostCaptureHook();
 	}

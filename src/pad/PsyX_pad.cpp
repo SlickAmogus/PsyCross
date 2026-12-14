@@ -37,6 +37,10 @@ char					g_cfg_preferredController[128] = "";
  * Drives whether the emulated pad sits in analog (0x73) or digital (0x41) mode. */
 int						g_cfg_controllerMovement = 2;
 int						g_cfg_disableDpadMovement = 0; /* 1 = controller D-pad no longer drives movement (freed for action binds); keyboard arrows unaffected */
+/* DuckStation's analog sensitivity (1.33 there by default): the game ignores the
+ * inner half of the stick and wants a square gate, so a round modern stick read
+ * 1:1 reached full turn only at the rim and barely turned on a diagonal. */
+float					g_cfg_leftStickSensitivity = 1.33f;
 
 /* PC port split screen: two copies of the game share one PC, so each may open
  * only its own pads. 0 = any device, 1 = only g_PsyX_PadFilterDevice (Player
@@ -1228,6 +1232,13 @@ static u_short PsyX_Pad_BuildPadWord(SDL_GameController* cont, const PsyXControl
 	return ret;
 }
 
+static short PsyX_Pad_LeftStick(short v)
+{
+	const float f = (float)v * g_cfg_leftStickSensitivity;
+
+	return (short)(f > 32767.0f ? 32767.0f : f < -32768.0f ? -32768.0f : f);
+}
+
 void PsyX_Pad_UpdateGameControllerInput(PsyXController* controller, LPPADRAW pad)
 {
 	SDL_GameController* cont = controller->gc;
@@ -1326,8 +1337,8 @@ void PsyX_Pad_UpdateGameControllerInput(PsyXController* controller, LPPADRAW pad
 	if (g_cfg_disableDpadMovement)
 		ret |= 0x10 | 0x40 | 0x80 | 0x20;
 
-	leftX = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_x);
-	leftY = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_y);
+	leftX = PsyX_Pad_LeftStick(GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_x));
+	leftY = PsyX_Pad_LeftStick(GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_y));
 
 	rightX = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_right_x);
 	rightY = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_right_y);
@@ -1376,8 +1387,8 @@ static int PsyX_Pad_MergeAllControllers(LPPADRAW pad)
 			ret |= 0x10 | 0x40 | 0x80 | 0x20;
 		buttons &= ret;
 
-		lx = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_x);
-		ly = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_y);
+		lx = PsyX_Pad_LeftStick(GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_x));
+		ly = PsyX_Pad_LeftStick(GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_left_y));
 		rx = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_right_x);
 		ry = GetControllerButtonState(cont, g_cfg_controllerMapping.gc_axis_right_y);
 		if (abs(lx) > abs(bestLX)) bestLX = lx;

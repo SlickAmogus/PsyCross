@@ -1056,6 +1056,12 @@ static int s_curPrimIsScratch = 0;
 extern "C" int (*g_PsyX_TextGlyphTest)(int tpage, int clut);
 int (*g_PsyX_TextGlyphTest)(int tpage, int clut) = NULL;
 static int s_curPrimIsGlyph = 0;
+
+/* Host-supplied: does this tpage/CLUT pair address the game's own text? Such
+ * splits can go on after the post-process look (GR_TextLayer*). NULL = none. */
+extern "C" int (*g_PsyX_TextPrimTest)(int tpage, int clut);
+int (*g_PsyX_TextPrimTest)(int tpage, int clut) = NULL;
+static int s_curPrimIsText = 0;
 extern int g_PsxSplitIsGlyph;
 extern "C" int GR_SceneFbRedirectCovers(int x, int y);
 extern "C" float g_PsxFeedbackDampBlend;
@@ -1085,6 +1091,7 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 	int nW = 0, nH = 0, offX = 0, offY = 0, hiW = 0, hiH = 0;
 
 	s_curPrimIsGlyph = (g_PsyX_TextGlyphTest != NULL) ? g_PsyX_TextGlyphTest(tpage, clut) : 0;
+	s_curPrimIsText  = (g_PsyX_TextPrimTest != NULL) ? g_PsyX_TextPrimTest(tpage, clut) : 0;
 	overrideFeedbackScreen = 0;
 
 	/* Framebuffer-feedback consumers announce themselves here: 16bpp (tp >= 2)
@@ -2257,6 +2264,7 @@ struct GPUDrawSplit
 	int				fbScreen; /* textureId is the 1:1 previous-frame capture, sampled by gl_FragCoord */
 
 	int				isGlyph; /* see g_PsyX_TextGlyphTest */
+	int				isText;  /* see g_PsyX_TextPrimTest */
 	int				mixed;   /* drawn with the all-format program (g_gte_shader_mix) */
 
 	const char*		debugText;
@@ -3599,6 +3607,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		curSplit.drawenv.clip.h == activeDrawEnv.clip.h &&
 		curSplit.drawenv.dfe == activeDrawEnv.dfe &&
 		curSplit.isGlyph == (textured ? s_curPrimIsGlyph : 0) &&
+		curSplit.isText == (textured ? s_curPrimIsText : 0) &&
 		curSplit.mixed == mixed &&
 		curSplit.debugText == currentSplitDebugText)
 	{
@@ -3655,6 +3664,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	split.dispenv = activeDispEnv;
 	split.debugText = currentSplitDebugText;
 	split.isGlyph   = textured ? s_curPrimIsGlyph : 0;
+	split.isText    = textured ? s_curPrimIsText : 0;
 	split.mixed     = mixed;
 
 	split.drawenv.tw.w = overrideTextureWidth;
@@ -4500,6 +4510,11 @@ static void DrawFarMeshSplit(const GPUDrawSplit& split);
 
 extern void GR_GpuBucket(int bucket);
 
+static void MarkDeferredText(std::vector<unsigned char>& defer);
+extern "C" int  GR_TextLayerWanted(void);
+extern "C" void GR_TextLayerBegin(void);
+extern "C" void GR_TextLayerEnd(void);
+
 void DrawAllSplits()
 {
 	PerfCpuScope perfScope(&g_PsyX_CpuDrawMs, true);
@@ -4637,6 +4652,11 @@ void DrawAllSplits()
 	if (g_PsxUsePgxp && g_splitIndex > s_dbgSplitHighWater)
 		s_dbgSplitHighWater = g_splitIndex;
 
+	static std::vector<unsigned char> s_textDefer;
+	const int textLayer = GR_TextLayerWanted() && !g_PsyX_ForceItemDepth;
+	if (textLayer)
+		MarkDeferredText(s_textDefer);
+
 	/* Isolated TMD items can contain an opaque interior inside a translucent
 	 * shell (the Unknown Liquid bottle). Submit opaque geometry first, then
 	 * blend shell triangles back-to-front without writing depth. OT buckets
@@ -4702,12 +4722,77 @@ void DrawAllSplits()
 		else if (g_splits[i].kind == GPU_SPLIT_FBCAPTURE)
 			GR_CaptureFrameToVramRect(g_splits[i].drawenv.clip.x, g_splits[i].drawenv.clip.y,
 			                          g_splits[i].drawenv.clip.w, g_splits[i].drawenv.clip.h);
+		else if (textLayer && s_textDefer[i])
+		{
+			GR_TextLayerBegin();
+			DrawSplit(g_splits[i]);
+			GR_TextLayerEnd();
+		}
 		else
 			DrawSplit(g_splits[i]);
 	}
 	GR_GpuBucket(3);
 
 	ClearSplits();
+}
+
+/* Which of this batch's splits go into the text layer (GR_TextLayer*) instead
+ * of the frame: opaque on-screen text that no fade, box or opaque draw after it
+ * in the batch covers. Those must still reach the text, and a capture or a 3D
+ * mesh after it would see the frame without it, so then the text stays in the
+ * frame (under the look, as before). */
+static void MarkDeferredText(std::vector<unsigned char>& defer)
+{
+	struct Box { int x0, y0, x1, y1; };
+	std::vector<Box> later;
+	bool coverAll = false;
+
+	defer.assign(g_splitIndex + 1, 0);
+	for (int i = g_splitIndex; i >= 1; i--)
+	{
+		const GPUDrawSplit& s = g_splits[i];
+		if (s.kind != GPU_SPLIT_LEGACY)
+		{
+			coverAll = true;
+			continue;
+		}
+		if (!s.drawenv.dfe || s.numVerts == 0)
+			continue;
+
+		Box b = { 32767, 32767, -32768, -32768 };
+		for (unsigned v = s.startVertex; v < s.startVertex + s.numVerts; v++)
+		{
+			const GrVertex& g = g_vertexBuffer[v];
+			if (g.x < b.x0) b.x0 = g.x;
+			if (g.y < b.y0) b.y0 = g.y;
+			if (g.x > b.x1) b.x1 = g.x;
+			if (g.y > b.y1) b.y1 = g.y;
+		}
+
+		if (s.isText && s.blendMode == BM_NONE && !coverAll)
+		{
+			bool hit = false;
+			for (const Box& o : later)
+			{
+				if (b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1)
+				{
+					hit = true;
+					break;
+				}
+			}
+			defer[i] = !hit;
+			if (defer[i])
+				continue;
+		}
+		/* A textured effect laid over text (the title menu's glowing fog) is
+		 * left to the frame: the text goes on over it, unlit. A flat tile is a
+		 * fade or a box and must still cover it. */
+		if (s.blendMode != BM_NONE && s.textureId != g_whiteTexture)
+			continue;
+		later.push_back(b);
+		if (later.size() > 512)
+			coverAll = true;
+	}
 }
 
 // forward declarations
