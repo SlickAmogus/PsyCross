@@ -1275,6 +1275,7 @@ uint PsyX_CalcFPS();
  * pause / "no map" image (which would ghost the live console against the frozen copy).
  * NULL = nothing extra drawn. */
 extern "C" void (*g_PsyX_PostCaptureHook)(void) = NULL;
+extern "C" void GR_TextLayerComposite(void);
 
 extern "C" int  GR_FrameInterp_Present(void);
 extern "C" void GR_FrameInterp_Pump(void);
@@ -1346,6 +1347,7 @@ void PsyX_EndScene()
 		if (GR_FrameInterp_Present())
 			return;
 		GR_PostProcess();
+		GR_TextLayerComposite();
 		if (overlays && !overlaysFirst)
 			g_PsyX_PostCaptureHook();
 	}
