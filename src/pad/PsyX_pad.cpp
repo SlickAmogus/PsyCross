@@ -414,6 +414,14 @@ void PsyX_Pad_CloseController(int slot)
 }
 
 // Called from LIBPAD
+/* The buffer the host game registered for a port, so a guest game running in
+ * the same process can be handed a copy of each report instead of taking the
+ * port over. */
+u_char* PsyX_Pad_GetPadData(int slot)
+{
+	return (slot >= 0 && slot < 2) ? g_controllers[slot].padData : NULL;
+}
+
 void PsyX_Pad_InitPad(int slot, u_char* padData)
 {
 	PsyXController* controller = &g_controllers[slot];

@@ -467,6 +467,17 @@ public:
     // ---- Direct access for tests/tools -------------------------------------
     const SPUVoiceState& GetVoiceState(int voiceIndex) const { return m_voices[voiceIndex]; }
 
+    // -- SPU RAM address interrupt (SPUCNT bit6 + the IRQ address register) --
+    // Raised once when a voice starts decoding the ADPCM block at the IRQ
+    // address while enabled; stays latched until the enable bit is cleared,
+    // which is how games acknowledge it. The core only records the event:
+    // the caller polls TakeIrq() from the thread that should run the handler.
+    void     SetIrqEnable(bool enable);
+    bool     GetIrqEnable() const { return m_irqEnable; }
+    void     SetIrqAddr(uint32_t addr);
+    uint32_t GetIrqAddr() const { return m_irqAddr; }
+    bool     TakeIrq();
+
     // 512-entry documented Gaussian interpolation table (exposed for tests).
     static const int16_t* GaussTable();
     static double EvaluateIdealGaussian(const int16_t taps[4], uint32_t pitchCounter);
@@ -475,6 +486,11 @@ private:
     uint8_t        m_ram[kSpuRamSize];
     SPUVoiceState  m_voices[kNumVoices];
     SPUMallocState m_malloc;
+
+    bool         m_irqEnable;
+    bool         m_irqLatched;
+    bool         m_irqPending;
+    uint32_t     m_irqAddr;
 
     uint32_t     m_transferStartAddr; // PsyQ-visible byte address (does not auto-increment)
     uint32_t     m_transferCurAddr;   // internal auto-incrementing byte address

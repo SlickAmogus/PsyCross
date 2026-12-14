@@ -279,6 +279,8 @@ extern void			GR_ReadVRAM(unsigned short* dst, int x, int y, int dst_w, int dst_
 
 extern void			GR_StoreFrameBuffer(int x, int y, int w, int h);
 extern void			GR_UpdateVRAM();
+/* 0 = the host game's VRAM, 1 = a guest game's. See PsyX_render.cpp. */
+extern void			PsyX_SetVramContext(int context);
 extern void			GR_ReadFramebufferDataToVRAM();
 
 /* PC port: framebuffer feedback. Silent Hill reads rendered pixels back from

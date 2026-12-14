@@ -156,6 +156,11 @@ void SPUCore::Reset()
     m_transferCurAddr = 0;
     m_transferMode = TransferMode::Stop;
 
+    m_irqEnable = false;
+    m_irqLatched = false;
+    m_irqPending = false;
+    m_irqAddr = 0;
+
     m_masterVolL = m_masterVolR = 0;
     m_masterVolModeL = m_masterVolModeR = SPU_VOICE_DIRECT16;
     m_curMasterVolL = m_curMasterVolR = 0;
@@ -215,6 +220,25 @@ uint32_t SPUCore::GetTransferStartAddr() const
 uint32_t SPUCore::GetCurrentTransferAddr() const
 {
     return m_transferCurAddr;
+}
+
+void SPUCore::SetIrqEnable(bool enable)
+{
+    m_irqEnable = enable;
+    if (!enable)
+        m_irqLatched = false;
+}
+
+void SPUCore::SetIrqAddr(uint32_t addr)
+{
+    m_irqAddr = addr & (kSpuRamSize - 1) & ~7u;
+}
+
+bool SPUCore::TakeIrq()
+{
+    const bool pending = m_irqPending;
+    m_irqPending = false;
+    return pending;
 }
 
 void SPUCore::SetTransferMode(TransferMode mode)
@@ -1133,6 +1157,12 @@ void SPUCore::DecodeAdpcmBlock(SPUVoiceState& v, int voiceIndex)
         v.blockSamplePos = 0;
         v.blockValid = true;
         return;
+    }
+
+    if (m_irqEnable && !m_irqLatched && (v.curAddr & ~7u) == m_irqAddr)
+    {
+        m_irqLatched = true;
+        m_irqPending = true;
     }
 
     const uint8_t* block = m_ram + v.curAddr;
