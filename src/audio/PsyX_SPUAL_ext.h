@@ -11,6 +11,12 @@ extern int PsyX_SPUAL_AllocAt(u_int addr, int size);
 extern int PsyX_SPUAL_SetTransferMode(int mode);
 extern void PsyX_SPUAL_SetCommonAttr(SpuCommonAttr* psxAttrib);
 extern void PsyX_SPUAL_GetCommonAttr(SpuCommonAttr* psxAttrib);
+extern int PsyX_SPUAL_SetNoiseClock(int nClock);
+extern int PsyX_SPUAL_GetNoiseClock(void);
+extern u_int PsyX_SPUAL_SetNoiseVoice(int onOff, u_int voiceBits);
+extern u_int PsyX_SPUAL_GetNoiseVoice(void);
+extern u_int PsyX_SPUAL_SetPitchLFOVoice(int onOff, u_int voiceBits);
+extern u_int PsyX_SPUAL_GetPitchLFOVoice(void);
 extern void PsyX_SPUAL_GetReverbModeParam(SpuReverbAttr* attr);
 extern int PsyX_SPUAL_ClearReverbWorkArea(void);
 
@@ -21,6 +27,7 @@ extern int PsyX_SPUAL_ConfigureRenderer(
 /* Spatial output (software backend only): run the core through OpenAL
  * placement instead of taking its stereo downmix. */
 extern void PsyX_SPUAL_ConfigureSpatial(int enable, int speakers);
+extern void PsyX_SPUAL_ConfigureSpatialTuning(float lfeGain, float reverbFront);
 
 /* Software backend only: while on, key-ons from the calling thread are mixed
  * after the master volume, so they are heard while master is held at 0. The
