@@ -7312,9 +7312,136 @@ void GR_PostProcess(void)
 	GR_DrawFullscreenTexture(g_postTex, g_cfg_postProcess);
 }
 
+/* ---- Text layer -----------------------------------------------------------
+ * The game's own text (g_PsyX_TextPrimTest) drawn into a target of its own and
+ * laid over the frame after the post-process look, so a CRT, VHS or scanline
+ * look leaves dialogue, menus and item names readable. Same size as the scene
+ * target and drawn with the split's own state, so the text lands exactly where
+ * it would have. The layer is cleared to a key colour no text pixel produces
+ * (alpha carries the PS1 mask bit here, so it cannot mark coverage). */
+static GLuint   s_textFBO = 0, s_textTex = 0;
+static int      s_textW = 0, s_textH = 0, s_textUsed = 0, s_textBroken = 0;
+static GLuint   s_textPrevOverride = 0;
+static ShaderID s_textShader = (ShaderID)-1;
+static const float s_textKey[4] = { 3.0f / 255.0f, 1.0f / 255.0f, 2.0f / 255.0f, 0.0f };
+
+static const char* s_textShaderSrc =
+	"varying vec2 v_uv;\n"
+	"#ifdef VERTEX\n"
+	"void main() {\n"
+	"	vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);\n"
+	"	v_uv = (p + 1.0) * 0.5;\n"
+	"	gl_Position = vec4(p, 0.0, 1.0);\n"
+	"}\n"
+	"#else\n"
+	"uniform sampler2D s_texture;\n"
+	"void main() {\n"
+	"	vec4 c = texture2D(s_texture, v_uv);\n"
+	"	if (all(lessThan(abs(c.rgb - vec3(3.0, 1.0, 2.0) / 255.0), vec3(0.5 / 255.0)))) discard;\n"
+	"	fragColor = vec4(c.rgb, 1.0);\n"
+	"}\n"
+	"#endif\n";
+
+extern "C" int GR_TextLayerWanted(void)
+{
+	extern int g_PsyX_FrameInterp;
+
+	/* Frame interpolation builds its frames from the finished picture and runs
+	 * the look on each, so the text stays in it there, like the overlays. */
+	if (s_textBroken || g_PsyX_FrameInterp)
+	{
+		s_textUsed = 0;
+		return 0;
+	}
+	return g_cfg_postProcess > 0 || GR_RaWanted() || GR_PortWanted();
+}
+
+extern "C" void GR_TextLayerBegin(void)
+{
+	const int w = g_windowWidth, h = g_windowHeight;
+
+	if (s_textFBO == 0 || s_textW != w || s_textH != h)
+	{
+		if (s_textTex == 0)
+			glGenTextures(1, &s_textTex);
+		if (s_textFBO == 0)
+			glGenFramebuffers(1, &s_textFBO);
+		glBindTexture(GL_TEXTURE_2D, s_textTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		g_lastBoundTexture = (TextureID)-1;
+		glBindFramebuffer(GL_FRAMEBUFFER, s_textFBO);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_textTex, 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+		{
+			eprintwarn("[TEXTLAYER] target %dx%d incomplete; text stays under the look\n", w, h);
+			s_textBroken = 1;
+		}
+		s_textW = w;
+		s_textH = h;
+		s_textUsed = 0;
+	}
+
+	s_textPrevOverride  = s_screenFboOverride;
+	s_screenFboOverride = s_textBroken ? s_textPrevOverride : s_textFBO;
+	glBindFramebuffer(GL_FRAMEBUFFER, GR_ScreenFBO());
+	if (!s_textUsed && !s_textBroken)
+	{
+		glDisable(GL_SCISSOR_TEST);
+		glClearBufferfv(GL_COLOR, 0, s_textKey);
+		g_PreviousScissorState = -999;
+		GR_InvalidateViewScissorCache();
+		s_textUsed = 1;
+	}
+}
+
+extern "C" void GR_TextLayerEnd(void)
+{
+	s_screenFboOverride = s_textPrevOverride;
+	glBindFramebuffer(GL_FRAMEBUFFER, GR_ScreenFBO());
+}
+
+extern "C" void GR_TextLayerComposite(void)
+{
+	if (!s_textUsed)
+		return;
+	s_textUsed = 0;
+	if (s_textShader == (ShaderID)-1)
+		s_textShader = GR_Shader_Compile(s_textShaderSrc);
+	if (g_postVAO == 0)
+		return;
+
+	glBindFramebuffer(GL_FRAMEBUFFER, GR_ScreenFBO());
+	GR_Viewport(0, 0, g_windowWidth, g_windowHeight);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glUseProgram(s_textShader);
+	glBindTexture(GL_TEXTURE_2D, s_textTex);
+	glBindVertexArray(g_postVAO);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glBindVertexArray(0);
+	glEnable(GL_STENCIL_TEST);
+
+	/* Sentinels, for the reasons GR_DrawFullscreenTexture gives. */
+	g_PreviousShader       = (ShaderID)-1;
+	g_lastBoundTexture     = (TextureID)-1;
+	g_PreviousBlendMode    = -999;
+	g_PreviousDepthMode    = -999;
+	g_PreviousScissorState = -999;
+}
+
 #else  /* !PSYX_HAS_POSTPROCESS */
 void GR_InitPostProcess(void) {}
 void GR_PostProcess(void) {}
+extern "C" int  GR_TextLayerWanted(void) { return 0; }
+extern "C" void GR_TextLayerBegin(void) {}
+extern "C" void GR_TextLayerEnd(void) {}
+extern "C" void GR_TextLayerComposite(void) {}
 extern "C" void GR_PortSetLook(int, int) {}
 extern "C" void GR_PortParamSet(int, float) {}
 #endif
