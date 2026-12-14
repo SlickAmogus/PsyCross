@@ -118,6 +118,22 @@ extern int							GR_RtWarmUp(void);
 /* Ray-traced reflections on the surfaces PsyX_SetReflectiveTextures names.
  * Same requirements as the shadows; independent of them and of the flashlight. */
 extern int							g_PsyX_UseRtReflections;
+extern int							g_PsyX_UseRtAo;
+/* The game says when the view is outdoors under daylight fog, where the
+ * occlusion and a roughness map's reflection show next to nothing. */
+extern int							g_PsyX_RtDaylight;
+/* Set whenever the tracer runs; the game reads and clears it. */
+extern int							g_PsyX_RtTraced;
+extern int							g_PsyX_RtAoSamples;
+/* Ray-traced shadows and occlusion are blended with the frames before. */
+extern int							g_PsyX_RtDenoise;
+/* The flashlight's (or the flame's) light bouncing off what it lights. */
+extern int							g_PsyX_UseRtGi;
+extern int							g_PsyX_RtGiSamples;
+extern float						g_PsyX_RtGiStrength;
+extern float						g_PsyX_RtAoRadius;
+extern float						g_PsyX_RtAoStrength;
+extern int							g_PsyX_RtScaleDiv;
 
 /* A world texture that reflects, as the prims that use it carry it. A map
  * texture slot is the clut word's X bits and the first of its 16 palette rows
@@ -134,8 +150,15 @@ typedef struct PsyXReflectiveTexture
 	unsigned char	wave;		/* water: the reflection ripples */
 	unsigned char	page5;		/* tpage X/Y, GrVertex page bits 0-4 */
 	unsigned char	uvLo[2], uvHi[2];
+	unsigned char	uvBound;	/* a palette rule kept to the prims whose texel rectangle lies inside uvLo..uvHi: one picture of a page that holds several */
 } PsyXReflectiveTexture;
 extern void							PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, int count);
+/* An additive sprite the game places from screen offsets alone (the match
+ * flame), so its prim has no 3D corners: the game gives them in view space,
+ * corners in POLY_FT4 order, and the next ray-traced frame shows it in mirrors.
+ * Does nothing while ray-traced reflections are off. */
+extern void							PsyX_RtAddGlowSprite(const float corners[4][3], const unsigned char uv[4][2],
+										 unsigned short tpage, unsigned short clut, unsigned char rgb);
 /* The tracer reads texels from PSX VRAM. A pool texture (clut bit 15) has
  * none there; the game says which GL texture a clut word draws from, the
  * pixel size its UVs are measured in, and a stamp that changes with its
@@ -165,6 +188,7 @@ typedef struct PsyXPickResult
 	int				clut;		/* prim clut word */
 	int				blend;		/* BlendMode of the split */
 	int				replaced;	/* drawn from a replacement (hi-res / pool) texture */
+	int				pool;		/* its texture is a layer of the pool array: page says nothing, the clut word names it */
 	unsigned char	u[3], v[3];
 	unsigned char	uvLo[2], uvHi[2];
 	unsigned char	rgb[3];
@@ -228,6 +252,24 @@ extern void PsyX_PpLitPrim(const void* prim, int kind, const float* n);
  * the light and a 0..1 strength. 0 strength leaves the lighting untouched. */
 extern float						g_PsyX_HeroLight[4];
 
+/* Extra lights for the frame, in view space (the units of the GTE view-space
+ * capture). A lamp lights what stands within its reach. A sun adds no light:
+ * pos is the unit direction toward it, reach its strength (0..1), and it only
+ * shows the relief and highlight of surfaces that carry PBR maps. The list is
+ * kept until the next call; count 0 turns them off. */
+#define PSYX_XLIGHT_MAX 8
+typedef struct PsyX_XLight
+{
+	float	pos[3];
+	float	reach;
+	float	color[3];
+	int		sun;
+} PsyX_XLight;
+extern void PsyX_SetExtraLights(const PsyX_XLight* lights, int count);
+
+/* Debug view of the PBR maps: 0 off, 1 normal, 2 occlusion, 3 roughness, 4 metal, 5 height. */
+extern void PsyX_SetPbrView(int view);
+
 /* Optional per-sound sample replacement. A voice plays from an SPU address; the
  * host may answer that address with its own PCM (any length or rate) instead of
  * the ADPCM resident there, which is how loose-file sound mods bypass both the
@@ -250,6 +292,8 @@ extern int							g_PsyX_FlashlightActive;     /* 1 = push light this frame */
 /* 1 = this frame's light is a flame: it shines every way from FlashlightPos,
  * out to FlashlightPointRange, and only the ray tracer can shadow it. */
 extern int							g_PsyX_FlashlightPoint;
+/* The flashlight is on and its place and aim are set, whatever lights the scene (the classic per-vertex light too): the ray tracer mirrors the lamp. */
+extern int							g_PsyX_RtLampOn;
 extern float						g_PsyX_FlashlightPointRange;
 extern float						g_PsyX_FlashlightPos[3];     /* view-space xyz */
 extern float						g_PsyX_FlashlightShadowPos[3]; /* view-space physical light pos for the shadow map (chest/hand); == FlashlightPos in TPS */
@@ -389,6 +433,38 @@ extern void PsyX_GetDitherViewport(int* w, int* h);
  * For blocking loops (FMV playback) that run outside the game's pad
  * polling and otherwise only see the keyboard. */
 extern int PsyX_Pad_SkipButtonHeld(void);
+
+/* PC port: volumetric fog (PsyX_volfog.cpp). A world-anchored grid of fog
+ * around the player, moved by the wind and pushed aside by the bodies the game
+ * hands in each frame; every 3D surface is fogged by the stretch of grid
+ * between it and the camera, and the flashlight's beam lights that stretch.
+ * World space here is metres, Y up. Native OpenGL only. */
+typedef struct
+{
+	float pos[3];    /* feet, world metres */
+	float radius;    /* metres */
+	float vel[3];    /* metres per second */
+	float height;    /* metres from the feet up */
+} PsyXVolFogBody;
+#define PSYX_VOLFOG_MAX_BODIES 16
+extern int   g_PsyX_VolFog;         /* 1 = wanted (config vol_fog) */
+extern int   g_PsyX_VolFogSetting;  /* config vol_fog alone, whatever the place */
+extern float g_PsyX_VolFogDensity;  /* scale on the fog's thickness (config vol_fog_density) */
+extern int   g_PsyX_VolFogTakeover; /* 1 = the game asks the fog to stand in for its own distance fog */
+extern int   PsyX_VolFog_Supported(void);
+extern void  PsyX_VolFog_WarmUp(void);
+/* Once per game frame in play. viewToWorld is a 3x4 row-major matrix from the
+ * renderer's view space to world metres; center is where the grid follows
+ * (the player's feet). dt 0 holds the fog still. */
+extern void  PsyX_VolFog_Frame(const float viewToWorld[12], const float center[3], float dt,
+                               const PsyXVolFogBody* bodies, int count);
+/* The floor the mist lies on: n x n heights in world metres, one per cell of
+ * `cell` metres, wrapped the same way as the grid (the world cell (ix, iz) is
+ * heights[(iz mod n) * n + (ix mod n)]). Sent when it changes; without one the
+ * floor is the height of `center`. */
+#define PSYX_VOLFOG_GROUND_N 40
+extern void  PsyX_VolFog_Ground(const float* heights, float cell);
+extern void  PsyX_VolFog_Reset(void);
 
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 }

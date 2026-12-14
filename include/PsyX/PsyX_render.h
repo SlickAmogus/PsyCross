@@ -316,6 +316,7 @@ extern unsigned int	GR_FeedbackSampleTexture(int scratch, int pageX, int pageY, 
                                              int dstX, int dstY, int w, int h,
                                              int* mode, int* offX, int* offY, int* natW, int* natH);
 extern void			GR_SetFeedbackScreenSample(int code);
+extern void			GR_SetPbrTextures(unsigned int nrm, unsigned int orm);
 extern int			g_PsxFeedbackScreen;
 
 /* Widescreen feedback: how far past the 320-wide display buffer the UI ortho
@@ -401,8 +402,13 @@ extern int			GR_RtReflectionsEnabled(void);
 extern int			GR_RtReflectionsActive(void);
 extern int			GR_RtReflectionsDrawn(void);
 extern void			GR_RtReflLayer(int layer);
+extern void			GR_RtReceiverOffset(int on);
 extern int			GR_RtPassBegin(void);
-extern void			GR_RtPassEnd(int shadows, int reflections);
+extern void			GR_RtPassEnd(int shadows, int reflections, int ao, int gi);
+extern int			GR_RtAoActive(void);
+/* Bounce light: on, and a flashlight or flame is lit to bounce. */
+extern int			GR_RtGiActive(void);
+extern void			GR_RtDropInactive(int shadows, int reflections, int ao, int gi);
 
 extern void			GR_PushDebugLabel(const char* label);
 extern void			GR_PopDebugLabel();

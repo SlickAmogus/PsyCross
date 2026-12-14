@@ -19,7 +19,7 @@ struct Prim
 	vec4 uv01;       /* u0 v0 u1 v1: PSX texel units, or atlas texels (flag 8) */
 	vec2 uv2;
 	uint pageClut;   /* GrVertex page (low 16) | clut (high 16) */
-	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas, 16 = a character lit per pixel */
+	uint flags;      /* 1 = untextured, 2 = semi-transparent split, 4 = casts no shadow, 8 = texture is in the atlas, 16 = a character lit per pixel, 32 = additive (a mirror adds it), 64 = additive at a quarter */
 	uint rgbFog[3];  /* per vertex: r | g << 8 | b << 16 | fog << 24 (fog 0..127) */
 	uint normal;     /* face normal, 10 bits an axis, in the space the triangle was given in */
 };
@@ -31,6 +31,7 @@ layout(set = 0, binding = 4) uniform usampler2D u_vram;
 /* Replacement and pool textures, which have no texels in VRAM: one cell each,
  * copied in by the GL renderer. */
 layout(set = 0, binding = 6) uniform sampler2D u_atlas;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D u_gi;
 
 layout(push_constant) uniform Params
 {
@@ -46,7 +47,10 @@ layout(push_constant) uniform Params
 	float innerCos;
 	vec4  flColor;    /* rgb, w = style: 0 modern, 1 classic */
 	vec4  fogColor;   /* rgb, w = fog strength */
-	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on, 8 it is a point light (a flame). y: reflection reach. z: world vertex colour, rgb8 */
+	ivec4 flags;      /* x: 1 shadows, 2 reflections, 4 flashlight on, 8 it is a point light (a flame), 32 the frame has additive prims a mirror shows, 64 frames are blended. y: reflection reach. z: world vertex colour, rgb8. w: the water's clut word + 0x10000, 0 = no ripples */
+	vec4  toWorld[3]; /* rows of view -> world, for the water's ripples */
+	vec4  ao;         /* x = ambient occlusion rays per pixel (0 = off), y = their reach, view units, z = bounce rays per pixel, w = their reach */
+	vec4  gi;         /* x = the bounce light's strength */
 } pc;
 
 const float ATLAS_CELL = 256.0;
@@ -80,10 +84,23 @@ vec3 PrimTexel(Prim p, vec2 bary, out bool solid, out bool blended)
 		 * texture does not bleed in at its edge. */
 		vec2 cell = floor(uv / ATLAS_CELL) * ATLAS_CELL;
 		vec2 inCell = clamp(uv - cell, vec2(0.5), vec2(ATLAS_CELL - 0.5));
-		vec4 c = textureLod(u_atlas, (cell + inCell) / vec2(textureSize(u_atlas, 0)), 0.0);
-		solid = c.a >= 0.5;
-		blended = c.a < 0.99;
-		return c.rgb;
+		/* Weighted by each texel's alpha: a clear texel's colour is whatever
+		 * the image left there (often white), and plain filtering mixed it into
+		 * the cutout edges of a ladder or grating as a bright outline. */
+		vec2 st = cell + inCell - 0.5;
+		ivec2 i0 = ivec2(floor(st));
+		vec2 f = st - vec2(i0);
+		ivec2 hi = ivec2(cell) + ivec2(ATLAS_CELL) - 1;
+		vec4 c00 = texelFetch(u_atlas, min(i0, hi), 0);
+		vec4 c10 = texelFetch(u_atlas, min(i0 + ivec2(1, 0), hi), 0);
+		vec4 c01 = texelFetch(u_atlas, min(i0 + ivec2(0, 1), hi), 0);
+		vec4 c11 = texelFetch(u_atlas, min(i0 + ivec2(1, 1), hi), 0);
+		vec4 wb = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+		vec4 wa = wb * vec4(c00.a, c10.a, c01.a, c11.a);
+		float a = wa.x + wa.y + wa.z + wa.w;
+		solid = a >= 0.5;
+		blended = a < 0.99;
+		return (c00.rgb * wa.x + c10.rgb * wa.y + c01.rgb * wa.z + c11.rgb * wa.w) / max(a, 1e-4);
 	}
 
 	uint page = p.pageClut & 0xFFFFu;
@@ -142,6 +159,40 @@ float Visible(vec3 origin, vec3 dir, float tmin, float tmax, float selfSkip)
 			if ((cp.flags & 16u) != 0u && rayQueryGetIntersectionTEXT(rq, false) < selfSkip)
 				continue;
 			if (CasterSolid(cp, rayQueryGetIntersectionBarycentricsEXT(rq, false)))
+				rayQueryConfirmIntersectionEXT(rq);
+		}
+	}
+	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+/* Ambient occlusion asks a different question of a triangle than a shadow
+ * does: whatever is solid closes a corner in, the player's own body included
+ * (which casts no flashlight shadow, the light being on its chest), and
+ * nothing blended does. */
+bool AoSolid(Prim p, vec2 bary)
+{
+	bool solid, blended;
+
+	if ((p.flags & 2u) != 0u)
+		return false;
+	if ((p.flags & 1u) != 0u)
+		return true;
+	PrimTexel(p, bary, solid, blended);
+	return solid;
+}
+
+float Open(vec3 origin, vec3 dir, float tmin, float tmax, float selfSkip)
+{
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FRAME, origin, tmin, dir, tmax);
+	while (rayQueryProceedEXT(rq))
+	{
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+		{
+			Prim cp = framePrims[rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)];
+			if ((cp.flags & 16u) != 0u && rayQueryGetIntersectionTEXT(rq, false) < selfSkip)
+				continue;
+			if (AoSolid(cp, rayQueryGetIntersectionBarycentricsEXT(rq, false)))
 				rayQueryConfirmIntersectionEXT(rq);
 		}
 	}
@@ -215,6 +266,8 @@ Hit Nearest(uint mask, vec3 origin, vec3 dir, float tmin, float tmax)
 		{
 			Prim p = GetPrim(mask, rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
 			bool solid = true, blended;
+			if ((p.flags & 32u) != 0u)
+				continue;
 			/* What a mirror shows is what is drawn: a blended prim counts
 			 * wherever it has a texel at all. */
 			if ((p.flags & 1u) == 0u)
@@ -307,6 +360,13 @@ vec3 ShadeHit(Hit h, vec3 P)
 	if ((pc.flags.x & 4) != 0)
 	{
 		float lit = FlashlightAt(P, h.n);
+		/* Only the side facing the lamp: the classic beam ignores which way a
+		 * surface faces, which on screen never matters, but the water under a
+		 * floor grating mirrors the grating's underside, and it lit up yellow
+		 * through every hole. The shadow ray cannot catch this, as it leaves
+		 * from the surface itself. */
+		if (dot(h.n, pc.conePos.xyz - P) <= 0.0)
+			lit = 0.0;
 		/* A character lit per pixel is lit on screen by the game's light and
 		 * the fill the lit shaders compute, neither of which its vertex
 		 * colours carry: it keeps a level near the one it is seen at instead
@@ -336,8 +396,126 @@ vec3 ShadeHit(Hit h, vec3 P)
 	return mix(col, pc.fogColor.rgb, fog);
 }
 
+/* Brightness above the knee is rolled off towards cap, hue kept: a light seen
+ * in a mirror stays the brightest thing in it without flaring past it. */
+vec3 SoftCap(vec3 c, float cap)
+{
+	float m = max(c.r, max(c.g, c.b));
+	float knee = 0.6 * cap;
+	if (m <= knee)
+		return c;
+	float over = m - knee;
+	return c * ((knee + over / (1.0 + over / (cap - knee))) / m);
+}
+
+/* The additive prims a ray passes before tmax, summed as the screen adds them:
+ * order does not matter to a sum, so none is confirmed and every one is seen. */
+vec3 Glow(vec3 origin, vec3 dir, float tmin, float tmax)
+{
+	rayQueryEXT rq;
+	vec3 sum = vec3(0.0);
+
+	rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, MASK_FRAME, origin, tmin, dir, tmax);
+	while (rayQueryProceedEXT(rq))
+	{
+		if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT)
+			continue;
+		Prim p = framePrims[rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)];
+		if ((p.flags & 32u) == 0u)
+			continue;
+		vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+		vec4 vc = unpackUnorm4x8(p.rgbFog[0]) * (1.0 - bary.x - bary.y) +
+		          unpackUnorm4x8(p.rgbFog[1]) * bary.x + unpackUnorm4x8(p.rgbFog[2]) * bary.y;
+		vec3 c = vc.rgb;
+		if ((p.flags & 1u) == 0u)
+		{
+			bool solid, blended;
+			vec3 t = PrimTexel(p, bary, solid, blended);
+			if (!solid)
+				continue;
+			c = min(t * vc.rgb * 2.0, vec3(1.0));
+		}
+		if ((p.flags & 64u) != 0u)
+			c *= 0.25;
+		sum += c * (1.0 - clamp(vc.a * (255.0 / 127.0) * pc.fogColor.w, 0.0, 1.0));
+	}
+	return sum;
+}
+
+/* The flashlight's light where a bounce ray landed, as that surface sends it
+ * on: the light reaching it (with its own shadow ray: a bounce must not come
+ * from a wall the beam cannot reach) times the surface's own colour. The
+ * texel is the colour; a frame triangle's vertex colour is the game's baked
+ * light, not its colour, and is used only where there is no texture. */
+vec3 BounceLight(Hit h, vec3 Ph)
+{
+	Prim p = GetPrim(h.mask, h.prim);
+	vec3 albedo;
+
+	if ((p.flags & 1u) == 0u)
+	{
+		bool solid, blended;
+		albedo = PrimTexel(p, h.bary, solid, blended);
+	}
+	else if (h.mask == MASK_WORLD)
+		albedo = vec3(0.5);
+	else
+	{
+		float b0 = 1.0 - h.bary.x - h.bary.y;
+		vec4 vc = unpackUnorm4x8(p.rgbFog[0]) * b0 + unpackUnorm4x8(p.rgbFog[1]) * h.bary.x + unpackUnorm4x8(p.rgbFog[2]) * h.bary.y;
+		albedo = min(vc.rgb * 2.0, vec3(1.0));
+	}
+
+	float lit = FlashlightAt(Ph, h.n);
+	if (dot(h.n, pc.conePos.xyz - Ph) <= 0.0 || lit <= 0.0)
+		return vec3(0.0);
+	vec3 dl = pc.lightPos.xyz - Ph;
+	float l = length(dl);
+	float tmin = pc.bias + l * pc.biasRel;
+	return albedo * lit * Visible(Ph, dl / l, tmin, max(l - pc.lightNear, tmin), 0.0);
+}
+
 /* The surface normal at a pixel from its neighbours' positions, taking on each
  * axis the neighbour nearer in depth so an edge does not bend it. */
+/* The water's ripples are the game's own: the 128x32 tile it animates at VRAM
+ * (832,224) (func_8008E5B4), read through the water's palette as its surface
+ * reads it, with brightness taken as height. Laid over the water by world
+ * position, so it has no seams where the surface's quads meet and stays put
+ * as the camera moves. */
+const float WAVE_TEXEL = 10.0; /* world units a texel of the tile covers */
+const float WAVE_TILT  = 0.3;
+
+float WaveTexel(ivec2 t)
+{
+	uint clut = uint(pc.flags.w) & 0xFFFFu;
+	ivec2 clutOrg = ivec2(int(clut & 63u) * 16, int((clut >> 6) & 511u));
+	t = ivec2(t.x & 127, t.y & 31);
+	uint w = VramWord(ivec2(832 + (t.x >> 2), 224 + t.y));
+	uint word = VramWord(clutOrg + ivec2(int((w >> uint((t.x & 3) * 4)) & 15u), 0));
+	return dot(vec3(float(word & 31u), float((word >> 5) & 31u), float((word >> 10) & 31u)), vec3(0.299, 0.587, 0.114)) / 31.0;
+}
+
+float WaveAt(vec3 P)
+{
+	vec2 uv = vec2(dot(pc.toWorld[0].xyz, P) + pc.toWorld[0].w, dot(pc.toWorld[2].xyz, P) + pc.toWorld[2].w) / WAVE_TEXEL - 0.5;
+	ivec2 i = ivec2(floor(uv));
+	vec2 f = uv - vec2(i);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(WaveTexel(i), WaveTexel(i + ivec2(1, 0)), f.x),
+	           mix(WaveTexel(i + ivec2(0, 1)), WaveTexel(i + ivec2(1, 1)), f.x), f.y);
+}
+
+vec3 WaveNormal(vec3 P, vec3 N)
+{
+	vec3 e1 = normalize(cross(N, (abs(N.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+	vec3 e2 = cross(N, e1);
+	float hx = WaveAt(P + e1 * WAVE_TEXEL) - WaveAt(P - e1 * WAVE_TEXEL);
+	float hy = WaveAt(P + e2 * WAVE_TEXEL) - WaveAt(P - e2 * WAVE_TEXEL);
+	/* Far off a texel is smaller than a pixel and the tilt is only noise. */
+	float tilt = WAVE_TILT * clamp(1800.0 / max(length(P), 1.0), 0.0, 1.0);
+	return normalize(N - (e1 * hx + e2 * hy) * tilt);
+}
+
 bool PixelNormal(ivec2 px, vec3 P, out vec3 N)
 {
 	vec4 l = texelFetch(u_gbuf, max(px - ivec2(1, 0), ivec2(0)), 0);
@@ -366,7 +544,12 @@ void main()
 
 	vec4 g = texelFetch(u_gbuf, px, 0);
 	float vis = 1.0;
-	vec3 refl = vec3(0.0);
+
+	if ((pc.flags.x & 128) != 0)
+		imageStore(u_gi, px, vec4(0.0));
+	/* Rgb is a reflection on a surface tagged to reflect and ambient
+	 * occlusion on every other pixel, where nothing found means fully open. */
+	vec3 refl = (pc.ao.x > 0.5 && g.a < 1.004) ? vec3(1.0) : vec3(0.0);
 
 	if (g.a > 0.5 && g.z > 0.0)
 	{
@@ -407,11 +590,121 @@ void main()
 			}
 		}
 
+		/* Ambient occlusion: short rays over the half of space the surface
+		 * faces, more of them near its normal. A reflective surface holds a
+		 * reflection in these channels instead and goes without. The pattern
+		 * turns every frame only when the frames are blended (flag 64):
+		 * turned without that it shimmered. A character is not closed in by
+		 * its own few flat faces. */
+		if (pc.ao.x > 0.5 && g.a < 1.004)
+		{
+			vec3 Na;
+			if (PixelNormal(px, P, Na))
+			{
+				int n = int(pc.ao.x);
+				float rot = InterleavedGradientNoise(vec2(px) + (((pc.flags.x & 64) != 0) ? 5.588238 * float(pc.frame & 63u) : 0.0)) * 6.2831853;
+				vec3 up = (abs(Na.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+				vec3 T = normalize(cross(up, Na));
+				vec3 B = cross(Na, T);
+				/* A wider start than the shadow rays take: the game lays a board or a
+				 * poster a few units behind the wall it is drawn over, and its rays
+				 * met that wall at once, in dark wedges that moved with the camera. */
+				float tmin = 8.0 + length(P) * pc.biasRel;
+				float skip = (g.a < 0.9) ? pc.ao.y : 0.0;
+				float open = 0.0;
+
+				for (int i = 0; i < n; i++)
+				{
+					float u1 = (float(i) + 0.5) / float(n);
+					float r = sqrt(u1);
+					float a = float(i) * 2.3999632 + rot;
+					vec3 d = normalize(T * (r * cos(a)) + B * (r * sin(a)) + Na * sqrt(1.0 - u1));
+					open += Open(P, d, tmin, pc.ao.y, skip);
+				}
+				refl = vec3(open / float(n));
+			}
+		}
+
+		/* Bounce light: the flashlight's light off what it lights, onto this
+		 * pixel. A few rays over the half of space the surface faces, more of
+		 * them near its normal, turned every frame and both ways (the frames
+		 * are blended), each to the nearest surface on screen or, past the
+		 * picture, in the static world. Opaque world surfaces only: a mirror
+		 * holds its reflection, and a character is lit by the game. */
+		if ((pc.flags.x & 128) != 0 && ((g.a > 0.9 && g.a < 1.004) || g.a >= 8.0))
+		{
+			vec3 Ng;
+			vec3 bounce = vec3(0.0);
+			int n = int(pc.ao.z);
+
+			if (n > 0 && PixelNormal(px, P, Ng))
+			{
+				float rot = InterleavedGradientNoise(vec2(px) + 5.588238 * float(pc.frame & 63u)) * 6.2831853;
+				float jit = InterleavedGradientNoise(vec2(px.yx) + 3.17 * float(pc.frame & 63u));
+				vec3 up = (abs(Ng.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+				vec3 T = normalize(cross(up, Ng));
+				vec3 B = cross(Ng, T);
+				float tmin = pc.bias + length(P) * pc.biasRel;
+
+				for (int i = 0; i < n; i++)
+				{
+					float u1 = fract((float(i) + jit) / float(n));
+					float r = sqrt(u1);
+					float a = float(i) * 2.3999632 + rot;
+					vec3 d = normalize(T * (r * cos(a)) + B * (r * sin(a)) + Ng * sqrt(1.0 - u1));
+					Hit hf = Nearest(MASK_FRAME, P, d, tmin, pc.ao.w);
+					Hit hw = Nearest(MASK_WORLD, P, d, tmin, pc.ao.w);
+					Hit h = hw;
+					if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t + (4.0 + hf.t * 0.02)))
+						h = hf;
+					if (h.t >= 0.0)
+						bounce += BounceLight(h, P + d * h.t);
+				}
+				bounce *= pc.flColor.rgb * (pc.gi.x / float(n));
+			}
+			imageStore(u_gi, px, vec4(bounce, 1.0));
+		}
+
 		vec3 N;
 		if ((pc.flags.x & 2) != 0 && g.a > 1.004 && PixelNormal(px, P, N))
 		{
 			vec3 V = normalize(P);
 			vec3 R = reflect(V, N);
+			float angleWeight = 1.0;
+			if (pc.flags.w != 0 && g.a > 1.5 && g.a < 8.0)
+			{
+				/* Water lies level. The normal worked out from its pixels
+				 * follows each of its triangles, whose corners are only as
+				 * exact as the PS1's arithmetic: every triangle mirrored at
+				 * its own slight tilt, and the picture broke along their
+				 * edges. The world's up, seen from the camera, is one normal
+				 * for all of it. */
+				vec3 up = normalize(pc.toWorld[1].xyz);
+				N = (dot(up, P) > 0.0) ? -up : up;
+				R = reflect(V, N);
+				/* Weak head-on, strong at a glancing angle: the lit shaders'
+				 * own curve, which they leave to this for water. */
+				angleWeight = 0.45 + 0.55 * pow(1.0 - abs(dot(N, V)), 2.0);
+				vec3 Rw = reflect(V, WaveNormal(P, N));
+				/* A wave cannot throw the ray into the water. */
+				if (dot(Rw, N) > 0.02)
+					R = Rw;
+			}
+			if (g.a >= 8.0)
+			{
+				/* A surface with a normal map mirrors by it (the receiver pass
+				 * packed it: octahedral, 10 bits an axis). A bump cannot throw
+				 * the ray into the surface it is on. */
+				int enc = int(g.a - 8.0 + 0.5);
+				vec2 o = vec2(float(enc & 1023), float((enc >> 10) & 1023)) / 1023.0 * 2.0 - 1.0;
+				vec3 m = vec3(o, 1.0 - abs(o.x) - abs(o.y));
+				if (m.z < 0.0)
+					m.xy = (1.0 - abs(m.yx)) * vec2((m.x >= 0.0) ? 1.0 : -1.0, (m.y >= 0.0) ? 1.0 : -1.0);
+				m = normalize(m);
+				vec3 Rm = reflect(V, m);
+				if (dot(m, N) > 0.1 && dot(Rm, N) > 0.02)
+					R = Rm;
+			}
 			float tmin = pc.bias + length(P) * pc.biasRel;
 			float reach = float(pc.flags.y);
 			/* A surface that is on screen is shown as the screen shows it:
@@ -424,9 +717,14 @@ void main()
 			if (hf.t >= 0.0 && (hw.t < 0.0 || hf.t < hw.t + (4.0 + hf.t * 0.02)))
 				h = hf;
 			refl = (h.t >= 0.0) ? ShadeHit(h, P + R * h.t) : pc.fogColor.rgb;
+			/* Lights seen in the mirror, kept apart to be capped: summed
+			 * sprites and the halo over them read as a sheen on water. */
+			vec3 lit = vec3(0.0);
+			if ((pc.flags.x & 32) != 0)
+				lit += Glow(P, R, tmin, (h.t >= 0.0) ? h.t : reach);
 			/* The flashlight itself: a mirror ray that passes its lens from
 			 * the front, with nothing nearer in the way, shows the lamp. */
-			if ((pc.flags.x & 12) == 4)
+			if ((pc.flags.x & 16) != 0)
 			{
 				vec3 toL = pc.lightPos.xyz - P;
 				float tL = dot(toL, R);
@@ -434,9 +732,27 @@ void main()
 				{
 					float d = length(toL - R * tL);
 					float front = smoothstep(0.0, 0.4, dot(-R, pc.coneDir.xyz));
-					refl += pc.flColor.rgb * front * (exp(-d * d / 144.0) + 0.3 * exp(-d * d / 2500.0));
+					lit += pc.flColor.rgb * front * (exp(-d * d / 144.0) + 0.3 * exp(-d * d / 2500.0));
 				}
 			}
+			/* A flame lights the air round it: its glow shows in a mirror
+			 * even where the hand holding it hides the flame itself. */
+			if ((pc.flags.x & 12) == 12)
+			{
+				vec3 toL = pc.lightPos.xyz - P;
+				float tL = dot(toL, R);
+				if (tL > 0.0 && (h.t < 0.0 || tL < h.t + 64.0))
+				{
+					float d = length(toL - R * tL);
+					lit += pc.flColor.rgb * (0.35 * exp(-d * d / 1600.0) + 0.12 * exp(-d * d / 14400.0));
+				}
+			}
+			bool water = pc.flags.w != 0 && g.a > 1.5 && g.a < 8.0;
+			refl += SoftCap(lit, water ? 0.5 : 1.0);
+			refl *= angleWeight;
+			/* Water is dull: nothing in it, light or lit wall, shines like glass. */
+			if (water)
+				refl = SoftCap(refl, 0.7);
 		}
 	}
 

@@ -1181,26 +1181,29 @@ void PsyX_EndScene()
 
 	/* PC port: draw overlays that must NOT be baked into the freeze-frame (the dev
 	 * console) — AFTER the capture, BEFORE the swap, so the console is a true live
-	 * overlay and never doubles against a frozen copy on pause / "no map" screens. */
-	/* Native resolution draws these after the present instead, at window size
+	 * overlay and never doubles against a frozen copy on pause / "no map" screens.
+	 * They also go on AFTER the post-process look, which made the console, the
+	 * toasts and the quick menu unreadable under a CRT. Frame interpolation is
+	 * the exception: it builds its in-between frames from the composed frame,
+	 * overlays included, so there they stay under the look.
+	 * Native resolution draws them after the present instead, at window size
 	 * (GR_SwapWindow). */
 	{
 		extern int          g_PcNativeRender;
 		extern unsigned int g_internalFBO;
+		extern int          g_PsyX_FrameInterp;
+		extern void         GR_PostProcess(void);
+		const int overlays = g_PsyX_PostCaptureHook && !(g_PcNativeRender && g_internalFBO != 0);
+		const int overlaysFirst = g_PsyX_FrameInterp != 0;
 
-		if (g_PsyX_PostCaptureHook && !(g_PcNativeRender && g_internalFBO != 0))
+		if (overlays && overlaysFirst)
 			g_PsyX_PostCaptureHook();
-	}
-
-	/* PC port: apply the selected full-screen post-process look (color grade,
-	 * CRT, scanlines, vignette, grain, sharpen, PSX downsample, ...) to the
-	 * fully composed frame just before presenting. No-op when off. */
-	{
-		extern void GR_PostProcess(void);
 		/* Frame interpolation presents the tick itself, spread over the tick. */
 		if (GR_FrameInterp_Present())
 			return;
 		GR_PostProcess();
+		if (overlays && !overlaysFirst)
+			g_PsyX_PostCaptureHook();
 	}
 
 	GR_SwapWindow();

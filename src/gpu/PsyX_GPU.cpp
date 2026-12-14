@@ -81,10 +81,25 @@ extern "C" void PGXP_BumpGen(void) { s_pgxpGen++; }
  * per-frame counter so they share one "clear" and never allocate. */
 extern "C" unsigned PGXP_CurGen(void) { return s_pgxpGen; }
 
-/* Shadow entry: precise projection of the word at `key`. value = the packed
- * integer (s16 x | s16 y<<16) that lives at key; a draw that reused the address
- * with a different value falls to affine. */
-struct ShadowEntry { uintptr_t key; unsigned gen; unsigned value; float x, y, w; };
+/* Shadow entry: both shadows of the vertex word at `key`.
+ *  - Position (PGXP): the precise projection. value = the packed integer
+ *    (s16 x | s16 y<<16) that lived at key when it was recorded; a draw that
+ *    reused the address with a different value falls to affine.
+ *  - View space (VsEntry below): the camera-space position and the rest.
+ * They were two tables keyed and slotted identically, so a vertex resolved in
+ * both took two cache misses; the whole-town draw spent about a third of its
+ * main-thread time waiting on them. One 64-byte entry costs one. Each half has
+ * its own stored value and its own bit in `has`, so either can exist alone,
+ * exactly as with two tables; only the slot is shared. */
+enum { SHADOW_HAS_POS = 1, SHADOW_HAS_VS = 2 };
+struct alignas(64) ShadowEntry {
+	uintptr_t key; unsigned gen;
+	unsigned value; float x, y, w;
+	unsigned vvalue; float vx, vy, vz; float fade; float ofx, ofy, h;
+	signed char nocast; unsigned char has;
+};
+typedef ShadowEntry VsEntry;
+static_assert(sizeof(ShadowEntry) == 64, "one shadow entry per cache line");
 /* Must hold every projected vertex word AND every copied prim-field word for one
  * frame (~230k verts -> up to ~1M words). 2^21 open-addressed, 16-probe. */
 #define SHADOW_BITS 21
@@ -125,28 +140,36 @@ static void Shadow_WarnOverflow(const char* table) {
 	}
 }
 
-static void Shadow_Put(void* addr, float x, float y, float w, unsigned value) {
-	uintptr_t k = (uintptr_t)addr;
+/* The entry a store for `k` writes into: the first slot that is ours, empty
+ * or stale -- the rule each of the two tables had. A slot taken over (not ours
+ * this gen) starts with neither half. */
+static ShadowEntry* Shadow_Slot(uintptr_t k) {
 	unsigned b = ShadowBucket(k);
+	ShadowEntry* e;
 	for (int i = 0; i < 16; i++) {
-		ShadowEntry* e = &s_shadow[ShadowSlot(k, b, i)];
+		e = &s_shadow[ShadowSlot(k, b, i)];
 		if (e->key == k || e->key == 0 || e->gen != s_pgxpGen) {
-			e->key = k; e->gen = s_pgxpGen; e->value = value;
-			e->x = x; e->y = y; e->w = w; return;
+			if (e->key != k || e->gen != s_pgxpGen) { e->key = k; e->gen = s_pgxpGen; e->has = 0; }
+			return e;
 		}
 	}
-	Shadow_WarnOverflow("position");
-	ShadowEntry* e = &s_shadow[ShadowSlot(k, b, 0)];   /* probe exhausted: overwrite base */
-	e->key = k; e->gen = s_pgxpGen; e->value = value;
-	e->x = x; e->y = y; e->w = w;
+	Shadow_WarnOverflow("vertex");
+	e = &s_shadow[ShadowSlot(k, b, 0)];   /* probe exhausted: overwrite base */
+	e->key = k; e->gen = s_pgxpGen; e->has = 0;
+	return e;
+}
+
+static void Shadow_Put(void* addr, float x, float y, float w, unsigned value) {
+	ShadowEntry* e = Shadow_Slot((uintptr_t)addr);
+	e->value = value; e->x = x; e->y = y; e->w = w;
+	e->has |= SHADOW_HAS_POS;
 }
 
 /* A miss may stop at the first stale-gen slot, not only an empty one: Put takes
  * the first slot that is empty, ours or stale, and a slot stamped this gen never
  * goes stale within it, so every slot ahead of a live entry is live. The tables
  * are never cleared, so stopping only at key 0 walked all 16 slots per miss. */
-static const ShadowEntry* Shadow_Get(const void* addr) {
-	uintptr_t k = (uintptr_t)addr;
+static const ShadowEntry* Shadow_Find(uintptr_t k) {
 	unsigned b = ShadowBucket(k);
 	for (int i = 0; i < 16; i++) {
 		const ShadowEntry* e = &s_shadow[ShadowSlot(k, b, i)];
@@ -154,6 +177,11 @@ static const ShadowEntry* Shadow_Get(const void* addr) {
 		if (e->key == 0 || e->gen != s_pgxpGen) return nullptr;
 	}
 	return nullptr;
+}
+
+static const ShadowEntry* Shadow_Get(const void* addr) {
+	const ShadowEntry* e = Shadow_Find((uintptr_t)addr);
+	return (e && (e->has & SHADOW_HAS_POS)) ? e : nullptr;
 }
 
 /* GTE store hook (DuckStation SWC2, done at source level): record the precise
@@ -200,42 +228,28 @@ extern "C" float g_PsyX_CharaFade = 0.0f;
  * a lighting helper and restores only the GTE registers, and the various drawers
  * each push their own SetGeomScreen. A frame-global therefore reprojects clip
  * vertices with whichever values the LAST RTPS of the frame happened to leave. */
-struct VsEntry { uintptr_t key; unsigned gen; unsigned value; float vx, vy, vz; float nocast; float fade; float ofx, ofy, h; };
-static VsEntry s_vshadow[SHADOW_SIZE];
+/* Stored in the shared ShadowEntry (its view-space half). */
 /* With PGXP and the flashlight off nothing stores view-space data, yet texture
  * filtering alone keeps GR_NeedViewSpaceData() true, so every vertex copy
- * probed this 96 MB table for a hit that cannot exist this gen. */
+ * probed the table for a hit that cannot exist this gen. */
 static unsigned s_vsPutGen = 0;
 
 static void Vs_Put(void* addr, float vx, float vy, float vz, float nocast, unsigned value,
                    float ofx, float ofy, float h, float fade = 0.0f) {
-	uintptr_t k = (uintptr_t)addr;
-	unsigned b = ShadowBucket(k);
+	VsEntry* e = Shadow_Slot((uintptr_t)addr);
 	s_vsPutGen = s_pgxpGen;
-	for (int i = 0; i < 16; i++) {
-		VsEntry* e = &s_vshadow[ShadowSlot(k, b, i)];
-		if (e->key == k || e->key == 0 || e->gen != s_pgxpGen) {
-			e->key = k; e->gen = s_pgxpGen; e->value = value; e->vx = vx; e->vy = vy; e->vz = vz; e->nocast = nocast;
-			e->fade = fade; e->ofx = ofx; e->ofy = ofy; e->h = h; return;
-		}
-	}
-	Shadow_WarnOverflow("view-space");
-	VsEntry* e = &s_vshadow[ShadowSlot(k, b, 0)];
-	e->key = k; e->gen = s_pgxpGen; e->value = value; e->vx = vx; e->vy = vy; e->vz = vz; e->nocast = nocast;
+	e->vvalue = value; e->vx = vx; e->vy = vy; e->vz = vz;
+	/* nocast is one of 0, 1 and -1 (VShadow_Store). */
+	e->nocast = (signed char)nocast;
 	e->fade = fade; e->ofx = ofx; e->ofy = ofy; e->h = h;
+	e->has |= SHADOW_HAS_VS;
 }
 
 static const VsEntry* Vs_Get(const void* addr, unsigned value) {
-	uintptr_t k = (uintptr_t)addr;
-	unsigned b = ShadowBucket(k);
 	if (s_vsPutGen != s_pgxpGen)
 		return nullptr;
-	for (int i = 0; i < 16; i++) {
-		const VsEntry* e = &s_vshadow[ShadowSlot(k, b, i)];
-		if (e->key == k) return (e->gen == s_pgxpGen && e->value == value) ? e : nullptr;
-		if (e->key == 0 || e->gen != s_pgxpGen) return nullptr;
-	}
-	return nullptr;
+	const VsEntry* e = Shadow_Find((uintptr_t)addr);
+	return (e && (e->has & SHADOW_HAS_VS) && e->vvalue == value) ? e : nullptr;
 }
 
 /* GTE store hook for the flashlight view-space FIFO (PsyX_GTE.cpp PGXP_StoreAddr,
@@ -901,10 +915,10 @@ DRAWENV activeDrawEnv;
 
 static const char* currentSplitDebugText = nullptr;
 TextureID overrideTexture = 0;
-/* Companion normal map for overrideTexture (0 = none). No producer yet — the
- * flashlight normal-map path sets it. Declared here so the batch key can
- * account for it before anything binds it. */
+/* PBR companions of overrideTexture (0 = none): a loose replacement's normal
+ * map and occlusion/roughness/metal map (HiresOverride_PbrLookup). */
 TextureID overrideNormalTexture = 0;
+TextureID overrideOrmTexture = 0;
 int overrideTextureWidth = 0;
 int overrideTextureHeight = 0;
 int overrideTextureOffsetX = 0;
@@ -941,6 +955,38 @@ HiresOverride_LookupByTpageClut(int tpage, int clut, int* outW, int* outH,
 {
 	(void)tpage; (void)clut; (void)outW; (void)outH; (void)outOffX; (void)outOffY;
 	(void)outHiresW; (void)outHiresH;
+	return 0;
+}
+
+/* One picture of a texture page replaced by a texture of its own, picked by
+ * the texel box of the polygon's UVs (host: hires_override.c). */
+extern "C" unsigned int __attribute__((weak))
+HiresOverride_PieceLookup(int setIdx, int u0, int v0, int u1, int v1, int* outW, int* outH,
+                          int* outOffX, int* outOffY, int* outHiresW, int* outHiresH)
+{
+	(void)setIdx; (void)u0; (void)v0; (void)u1; (void)v1; (void)outW; (void)outH;
+	(void)outOffX; (void)outOffY; (void)outHiresW; (void)outHiresH;
+	return 0;
+}
+/* The piece set of the pool row the host's lookup served, or -1; and the UV
+ * box of the polygon about to be looked up, set by the polygon cases alone. */
+extern "C" { int g_PsxPoolPieceSetOut = -1; }
+static int s_primUvBox[4];
+static int s_primUvBoxValid = 0;
+#define PRIM_UV_BOX3(p) do { \
+	s_primUvBox[0] = (p)->u0 < (p)->u1 ? ((p)->u0 < (p)->u2 ? (p)->u0 : (p)->u2) : ((p)->u1 < (p)->u2 ? (p)->u1 : (p)->u2); \
+	s_primUvBox[1] = (p)->v0 < (p)->v1 ? ((p)->v0 < (p)->v2 ? (p)->v0 : (p)->v2) : ((p)->v1 < (p)->v2 ? (p)->v1 : (p)->v2); \
+	s_primUvBox[2] = (p)->u0 > (p)->u1 ? ((p)->u0 > (p)->u2 ? (p)->u0 : (p)->u2) : ((p)->u1 > (p)->u2 ? (p)->u1 : (p)->u2); \
+	s_primUvBox[3] = (p)->v0 > (p)->v1 ? ((p)->v0 > (p)->v2 ? (p)->v0 : (p)->v2) : ((p)->v1 > (p)->v2 ? (p)->v1 : (p)->v2); \
+	s_primUvBoxValid = 1; } while (0)
+#define PRIM_UV_BOX4(p) do { PRIM_UV_BOX3(p); \
+	if ((p)->u3 < s_primUvBox[0]) s_primUvBox[0] = (p)->u3; if ((p)->v3 < s_primUvBox[1]) s_primUvBox[1] = (p)->v3; \
+	if ((p)->u3 > s_primUvBox[2]) s_primUvBox[2] = (p)->u3; if ((p)->v3 > s_primUvBox[3]) s_primUvBox[3] = (p)->v3; } while (0)
+
+extern "C" int __attribute__((weak))
+HiresOverride_PbrLookup(unsigned int color, unsigned int* nrm, unsigned int* orm)
+{
+	(void)color; (void)nrm; (void)orm;
 	return 0;
 }
 
@@ -1024,11 +1070,28 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 	}
 
 	g_PsxPoolLayerOut = -1;
+	g_PsxPoolPieceSetOut = -1;
 	unsigned int hi = HiresOverride_LookupByTpageClut(tpage, clut, &nW, &nH, &offX, &offY, &hiW, &hiH);
+	if (hi != 0 && g_PsxPoolPieceSetOut >= 0 && s_primUvBoxValid)
+	{
+		int pW = 0, pH = 0, pX = 0, pY = 0, phW = 0, phH = 0;
+		const unsigned int piece = HiresOverride_PieceLookup(g_PsxPoolPieceSetOut, s_primUvBox[0], s_primUvBox[1],
+		                                                     s_primUvBox[2], s_primUvBox[3], &pW, &pH, &pX, &pY, &phW, &phH);
+		if (piece != 0)
+		{
+			hi = piece;
+			nW = pW; nH = pH; offX = pX; offY = pY; hiW = phW; hiH = phH;
+			g_PsxPoolLayerOut = -1;
+		}
+	}
+	s_primUvBoxValid = 0;
+	unsigned int pbrN = 0, pbrOrm = 0;
+	const int pbr = (hi != 0) ? HiresOverride_PbrLookup(hi, &pbrN, &pbrOrm) : 0;
 	s_primPoolLayer = -1;
 	/* A pool row that lives in the texture array draws through the all-format
-	 * program like a VRAM texture, so it no longer ends the batch it sits in. */
-	if (hi != 0 && g_PsxPoolLayerOut >= 0 && drPsyxTexOverride == 0 && g_PsxMixedShader && g_PsxMixedShaderOk)
+	 * program like a VRAM texture, so it no longer ends the batch it sits in.
+	 * One with PBR maps keeps its own texture: the array program has no maps. */
+	if (hi != 0 && !pbr && g_PsxPoolLayerOut >= 0 && drPsyxTexOverride == 0 && g_PsxMixedShader && g_PsxMixedShaderOk)
 	{
 		s_primPoolLayer = g_PsxPoolLayerOut;
 		s_primPoolTpage = (unsigned short)tpage;
@@ -1039,6 +1102,8 @@ static inline void ApplyHiresOverride(int tpage, int clut)
 		s_primPoolDims[4] = hiW;  s_primPoolDims[5] = hiH;
 		hi = 0;
 	}
+	overrideNormalTexture = (hi != 0) ? (TextureID)pbrN : 0;
+	overrideOrmTexture    = (hi != 0) ? (TextureID)pbrOrm : 0;
 	if (hi != 0) {
 		overrideTexture        = (TextureID)hi;
 		overrideTextureWidth   = nW;
@@ -2141,6 +2206,7 @@ struct GPUDrawSplit
 	TexFormat		texFormat;
 	TextureID		textureId;
 	TextureID		normalTextureId;
+	TextureID		ormTextureId;
 
 	int				drawPrimMode;
 	int				depthMode; /* SplitDepthMode; always DISABLED when PGXP off (byte-identical) */
@@ -2192,6 +2258,8 @@ void ClearSplits()
 	 * DR_PSYX_TEX packet state (instead of zeroing) keeps that path's
 	 * persist-until-changed semantics; it's a no-op when unused. */
 	overrideTexture = drPsyxTexOverride;
+	overrideNormalTexture = 0;
+	overrideOrmTexture = 0;
 	overrideTextureWidth = drPsyxTexOverrideWidth;
 	overrideTextureHeight = drPsyxTexOverrideHeight;
 	overrideTextureOffsetX = 0;
@@ -3459,6 +3527,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	 * global: an ungated read would key untextured/white splits on override
 	 * state they never sample, fragmenting them once normal maps exist. */
 	TextureID normalTextureId = (textured && overrideTexture != 0) ? overrideNormalTexture : 0;
+	TextureID ormTextureId    = (textured && overrideTexture != 0) ? overrideOrmTexture : 0;
 
 	/* Every VRAM format and untextured prims share one program, so only a
 	 * hi-res override (its own texture) still splits on texture. Tpage format
@@ -3478,6 +3547,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		/* a second bound texture needs its own key term: two surfaces sharing
 		 * one colour texture but wanting different normal maps must not batch. */
 		curSplit.normalTextureId == normalTextureId &&
+		curSplit.ormTextureId == ormTextureId &&
 		/* keep world-painter prims out of non-world batches (else GL_ALWAYS
 		 * would leak onto actors sharing a texture). Always DISABLED when off. */
 		curSplit.depthMode == depthMode &&
@@ -3507,7 +3577,8 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 		else if (curSplit.blendMode != blendMode)
 			why = 1;
 		else if (curSplit.texFormat != texFormat || curSplit.textureId != textureId ||
-				 curSplit.normalTextureId != normalTextureId || curSplit.mixed != mixed)
+				 curSplit.normalTextureId != normalTextureId || curSplit.ormTextureId != ormTextureId ||
+				 curSplit.mixed != mixed)
 			why = 2;
 		else if (curSplit.depthMode != depthMode)
 			why = 3;
@@ -3542,6 +3613,7 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	split.texFormat = texFormat;
 	split.textureId = textureId;
 	split.normalTextureId = normalTextureId;
+	split.ormTextureId = ormTextureId;
 	split.drawPrimMode = g_DrawPrimMode;
 	split.depthMode = depthMode;
 	split.drawenv = activeDrawEnv;
@@ -3626,6 +3698,10 @@ static bool s_itemTransparencyPass = false;
 
 void DrawSplit(const GPUDrawSplit& split, int splitIndex);
 
+/* A blended reflective surface is being drawn into the ray tracer's receiver
+ * pass (DrawReflectiveReceivers). */
+static bool s_rtReceiverRun = false;
+
 /* A reflective surface that is drawn blended (the sewer water is a
  * subtractive layer, a window an averaged one) cannot carry its reflection
  * inside its own colour: the blend would subtract or halve it, and a bright
@@ -3650,12 +3726,16 @@ static bool DrawSplitWithReflectionLayer(const GPUDrawSplit& split, int splitInd
 	if (first < 0)
 		return false;
 
-	/* The reflection goes down first and the surface's own blend over it, so
-	 * the water's pattern lies on top of what it mirrors. */
+	/* Part of the reflection goes down first and the surface's own blend over
+	 * it, so the water's pattern lies on top of what it mirrors; the rest goes
+	 * over the pattern, which alone hides a subtractive surface's reflection
+	 * almost entirely. */
 	s_inReflLayer = true;
-	GR_RtReflLayer(2);
+	for (int pass = 0; pass < 2; pass++)
 	{
 		int runStart = -1;
+
+		GR_RtReflLayer(pass == 0 ? 3 : 2);
 
 		for (int offset = first; offset <= split.numVerts; offset += 3)
 		{
@@ -3676,9 +3756,12 @@ static bool DrawSplitWithReflectionLayer(const GPUDrawSplit& split, int splitInd
 				runStart = -1;
 			}
 		}
+		if (pass == 0)
+		{
+			GR_RtReflLayer(1);
+			DrawSplit(split, splitIndex);
+		}
 	}
-	GR_RtReflLayer(1);
-	DrawSplit(split, splitIndex);
 	GR_RtReflLayer(0);
 	s_inReflLayer = false;
 	return true;
@@ -3728,6 +3811,7 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 		                          split.drawenv.tw.x, split.drawenv.tw.y,
 		                          split.overrideHiresW, split.overrideHiresH);
 		GR_SetFeedbackScreenSample(split.fbScreen);
+		GR_SetPbrTextures(split.normalTextureId, split.ormTextureId);
 	}
 
 	const bool drawOnScreen = split.drawenv.dfe;
@@ -3751,7 +3835,7 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 	 * off the cache is already 0 and GR_SetDepthFuncAlways early-returns without
 	 * touching glDepthFunc, so pixels stay byte-identical. (depthMode is always
 	 * DISABLED when off.) */
-	GR_SetDepthFuncAlways(g_PsxUsePgxp && g_PsxWorldDepthAlways &&
+	GR_SetDepthFuncAlways(g_PsxUsePgxp && g_PsxWorldDepthAlways && !s_rtReceiverRun &&
 	                      split.depthMode == SPLIT_DEPTH_WORLD && split.blendMode == BM_NONE);
 
 	if (g_PsxDbgAddMode == 2 && isAdditive)
@@ -3869,6 +3953,8 @@ extern "C" void PsyX_SetReflectiveTextures(const PsyXReflectiveTexture* list, in
 static inline bool RtPageIsArray(short page) { return (page & 0x4000) != 0; }
 static inline bool RtPageUntextured(short page) { return !RtPageIsArray(page) && (page & TEXCOORD_PAGE_UNTEXTURED) != 0; }
 
+extern int g_PsyX_RtWaveClut;
+
 static int ReflectLevelFor(const GrVertex* v)
 {
 	const unsigned clut = (unsigned short)v->clut;
@@ -3890,6 +3976,8 @@ static int ReflectLevelFor(const GrVertex* v)
 		else
 		{
 			match = (clut & 0x3F) == r.clutX6 && row < (unsigned)(r.rows ? r.rows : 16);
+			if (match && r.uvBound)
+				match = v[0].ulo >= r.uvLo[0] && v[0].uhi <= r.uvHi[0] && v[0].vlo >= r.uvLo[1] && v[0].vhi <= r.uvHi[1];
 		}
 		if (match)
 		{
@@ -3898,6 +3986,8 @@ static int ReflectLevelFor(const GrVertex* v)
 			int rough    = (int)(r.roughness * 3.0f + 0.5f);
 			strength = strength < 1 ? 1 : (strength > 15 ? 15 : strength);
 			rough    = rough < 0 ? 0 : (rough > 3 ? 3 : rough);
+			if (r.wave)
+				g_PsyX_RtWaveClut = 0x10000 | (int)clut;
 			return strength | (rough << 4) | (r.wave ? 64 : 0);
 		}
 	}
@@ -3909,6 +3999,7 @@ static int TagReflectiveTriangles()
 {
 	int tagged = 0;
 
+	g_PsyX_RtWaveClut = 0;
 	if (s_reflectiveCount == 0)
 		return 0;
 	for (int i = 1; i <= g_splitIndex; i++)
@@ -3991,11 +4082,16 @@ static void ResolvePick()
 			if (!hasView)
 				continue;
 			depth = b0 * v[0].vsz + b1 * v[1].vsz + b2 * v[2].vsz;
-			if (best.hit && depth >= bestDepth)
+			/* Later in the list is drawn over: what lies on a surface (a
+			 * stain, a decal) is at its depth and must win the tie. */
+			if (best.hit && depth > bestDepth + 1.0f + bestDepth * 0.002f)
 				continue;
 
 			best.hit      = 1;
-			best.page     = (unsigned short)v[0].page;
+			/* A pool array layer in the page is not tpage bits: read as such
+			 * it said "untextured" for every texture of a map drawn that way. */
+			best.pool     = RtPageIsArray(v[0].page) ? 1 : 0;
+			best.page     = best.pool ? 0 : (unsigned short)v[0].page;
 			best.clut     = (unsigned short)v[0].clut;
 			best.blend    = (int)s.blendMode;
 			best.replaced = (s.texFormat == TF_32_BIT_RGBA);
@@ -4048,9 +4144,10 @@ static bool MirrorTriangleValid(const GrVertex* vertex)
 static double s_rtColourSum[3];
 static int    s_rtColourCount;
 
-static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
+static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors, bool forGlow)
 {
 	const bool semi = (split.blendMode != BM_NONE);
+	const bool additive = (split.blendMode == BM_ADD || split.blendMode == BM_ADD_QUATER_SOURCE);
 	/* A replacement of a texture that IS in VRAM is read there, as the art
 	 * it replaces. */
 	const bool vramTexels = (split.texFormat != TF_32_BIT_RGBA);
@@ -4062,11 +4159,18 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 		unsigned rgbFog[3];
 		unsigned flags = semi ? PSYX_RT_PRIM_SEMI : 0u;
 
-		if (!ShadowTriangleCanCast(v, semi))
+		/* A prim that only adds light blocks none. The flame of the match is
+		 * one, at the light itself: its opaque texels shadowed whoever held
+		 * it, in the shape of the flame's texture. */
+		if (additive || !ShadowTriangleCanCast(v, semi))
 		{
-			if (!forMirrors || semi || !MirrorTriangleValid(v))
+			/* An additive prim is shown in a mirror as light over what lies
+			 * behind it: the flame of the match over the sewer water. */
+			if (!forMirrors || (semi && !(additive && forGlow)) || !MirrorTriangleValid(v))
 				continue;
 			flags |= PSYX_RT_PRIM_NOSHADOW;
+			if (additive)
+				flags |= PSYX_RT_PRIM_GLOW | ((split.blendMode == BM_ADD_QUATER_SOURCE) ? PSYX_RT_PRIM_GLOW_QUARTER : 0u);
 		}
 		for (int i = 0; i < 3; i++)
 		{
@@ -4115,6 +4219,77 @@ static void CollectRtCasters(const GPUDrawSplit& split, bool forMirrors)
 		}
 		PsyX_RT_AddCaster(&v[0].vsx, &v[1].vsx, &v[2].vsx, uv,
 		                  (unsigned)(unsigned short)v[0].page | ((unsigned)(unsigned short)v[0].clut << 16), flags, rgbFog);
+	}
+}
+
+struct RtGlowSprite
+{
+	float          corners[4][3];
+	float          uv[4][2];
+	unsigned       pageClut;
+	unsigned       rgb;
+};
+static RtGlowSprite s_glowSprites[4];
+static int          s_glowSpriteCount = 0;
+
+extern "C" void PsyX_RtAddGlowSprite(const float corners[4][3], const unsigned char uv[4][2],
+                                     unsigned short tpage, unsigned short clut, unsigned char rgb)
+{
+	if (!GR_RtReflectionsEnabled() || s_glowSpriteCount >= 4)
+		return;
+	RtGlowSprite& s = s_glowSprites[s_glowSpriteCount++];
+	memcpy(s.corners, corners, sizeof(s.corners));
+	for (int i = 0; i < 4; i++)
+	{
+		s.uv[i][0] = (float)uv[i][0] + 0.5f;
+		s.uv[i][1] = (float)uv[i][1] + 0.5f;
+	}
+	s.pageClut = (unsigned)(unsigned short)TexcoordPage(tpage) | ((unsigned)clut << 16);
+	s.rgb      = (unsigned)rgb * 0x010101u;
+}
+
+/* The sprite faces the camera, and the ray a level mirror (the water, a
+ * floor) sends up toward it runs nearly along its face whenever the camera
+ * looks down at an angle: it was not seen at all. The mirror is shown the
+ * sprite as it would face the camera's mirror image, the quad reflected
+ * through the level plane, with its rows swapped so the mirror still turns
+ * the flame upside down. */
+static void CollectRtGlowSprites(void)
+{
+	static const int tri[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
+	float up[3];
+	const bool level = PsyX_RT_ViewUp(up) != 0;
+
+	for (int n = 0; n < s_glowSpriteCount; n++)
+	{
+		RtGlowSprite s = s_glowSprites[n];
+		const unsigned rgbFog[3] = { s.rgb, s.rgb, s.rgb };
+
+		if (level)
+		{
+			static const int swapRow[4] = { 2, 3, 0, 1 };
+			float c[3], corners[4][3];
+
+			for (int a = 0; a < 3; a++)
+				c[a] = (s.corners[0][a] + s.corners[1][a] + s.corners[2][a] + s.corners[3][a]) * 0.25f;
+			for (int k = 0; k < 4; k++)
+			{
+				const float* src = s.corners[swapRow[k]];
+				const float o[3] = { src[0] - c[0], src[1] - c[1], src[2] - c[2] };
+				const float h = o[0] * up[0] + o[1] * up[1] + o[2] * up[2];
+				for (int a = 0; a < 3; a++)
+					corners[k][a] = c[a] + o[a] - 2.0f * h * up[a];
+			}
+			memcpy(s.corners, corners, sizeof(corners));
+		}
+
+		for (int k = 0; k < 2; k++)
+		{
+			const float uv[6] = { s.uv[tri[k][0]][0], s.uv[tri[k][0]][1], s.uv[tri[k][1]][0], s.uv[tri[k][1]][1],
+			                      s.uv[tri[k][2]][0], s.uv[tri[k][2]][1] };
+			PsyX_RT_AddCaster(s.corners[tri[k][0]], s.corners[tri[k][1]], s.corners[tri[k][2]], uv, s.pageClut,
+			                  PSYX_RT_PRIM_SEMI | PSYX_RT_PRIM_NOSHADOW | PSYX_RT_PRIM_GLOW, rgbFog);
+		}
 	}
 }
 
@@ -4192,13 +4367,23 @@ static void DrawReflectiveReceivers(const GPUDrawSplit& split, int splitIndex)
 			run.blendMode = BM_NONE;
 			run.startVertex = split.startVertex + runStart;
 			run.numVerts = offset - runStart;
+			/* Depth tested, never the static world's painter rule: the water
+			 * is drawn late and untested on screen, and as a receiver it took
+			 * every pixel its quads cover. Whoever stood over it (on a grating
+			 * above the sewer water) was then shadowed as the water under
+			 * them is, through the grating. Pulled a little toward the eye,
+			 * since it lies on the floor it covers. */
+			s_rtReceiverRun = true;
+			GR_RtReceiverOffset(1);
 			DrawSplit(run, splitIndex);
+			GR_RtReceiverOffset(0);
+			s_rtReceiverRun = false;
 			runStart = -1;
 		}
 	}
 }
 
-static void DrawRt(bool shadows, bool reflections)
+static void DrawRt(bool shadows, bool reflections, bool ao, bool gi)
 {
 	const unsigned int perfSplits = g_PsxPerfSplits;
 
@@ -4208,10 +4393,12 @@ static void DrawRt(bool shadows, bool reflections)
 	for (int i = 1; i <= g_splitIndex; i++)
 	{
 		if (ShadowSplitCanCast(g_splits[i]))
-			CollectRtCasters(g_splits[i], reflections);
+			CollectRtCasters(g_splits[i], reflections || ao || gi, reflections);
 		else if (reflections && g_splits[i].kind == GPU_SPLIT_MODERN && (g_splits[i].modernHandle & 0x80000000u))
 			CollectRtSkin(g_splits[i].modernHandle);
 	}
+	if (reflections)
+		CollectRtGlowSprites();
 	if (reflections && s_rtColourCount > 0)
 	{
 		/* Eased: what is on screen changes with every step of the camera,
@@ -4238,6 +4425,14 @@ static void DrawRt(bool shadows, bool reflections)
 	for (int i = 1; i <= g_splitIndex; i++)
 	{
 		const GPUDrawSplit& s = g_splits[i];
+		/* A skinned character (the stock cast's face-animated head and
+		 * torso, an add-on character) is a mesh of its own: without it here
+		 * the tracer took what stands behind it for the character. */
+		if (s.kind == GPU_SPLIT_MODERN && (s.modernHandle & 0x80000000u))
+		{
+			GR_DrawModernMesh(s.modernHandle, &s.drawenv);
+			continue;
+		}
 		if (!ShadowSplitCanCast(s) || !s.drawenv.dfe)
 			continue;
 		if (s.blendMode == BM_NONE)
@@ -4245,7 +4440,7 @@ static void DrawRt(bool shadows, bool reflections)
 		else if (reflections)
 			DrawReflectiveReceivers(s, i);
 	}
-	GR_RtPassEnd(shadows ? 1 : 0, reflections ? 1 : 0);
+	GR_RtPassEnd(shadows ? 1 : 0, reflections ? 1 : 0, ao ? 1 : 0, gi ? 1 : 0);
 	g_PsxPerfSplits = perfSplits;
 }
 
@@ -4286,8 +4481,25 @@ void DrawAllSplits()
 	}
 #endif // _DEBUG
 
+	{
+		/* One step of the volumetric fog, before anything reads it. */
+		extern void GR_VolFogSimulate(void);
+		GR_VolFogSimulate();
+	}
+
 	/* Both read or write the frame's vertices, so before they are uploaded. */
-	const int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
+	int reflectiveTris = GR_RtReflectionsEnabled() ? TagReflectiveTriangles() : 0;
+	/* A surface with a roughness map reflects by it, tagged or not; not in
+	 * daylight outdoors, where it reflects only the fog (water and tagged
+	 * surfaces still do). */
+	if (GR_RtReflectionsEnabled() && !g_PsyX_RtDaylight)
+	{
+		for (int i = 1; i <= g_splitIndex; i++)
+		{
+			if (g_splits[i].ormTextureId != 0)
+				reflectiveTris += g_splits[i].numVerts / 3;
+		}
+	}
 	{
 		/* Says when a reflective surface comes into or leaves the picture, so
 		 * a "nothing reflects" report can be told from "nothing was tagged". */
@@ -4324,14 +4536,28 @@ void DrawAllSplits()
 		const bool shadows      = GR_FlashlightShadowActive() != 0;
 		const bool rtShadows    = shadows && GR_RtShadowsActive();
 		const bool rtReflections = reflectiveTris > 0 && GR_RtReflectionsActive();
+		const bool rtAo         = GR_RtAoActive() != 0;
+		const bool rtGi         = GR_RtGiActive() != 0;
 
-		if (shadows || rtReflections)
+		GR_RtDropInactive(rtShadows, GR_RtReflectionsActive(), rtAo, rtGi);
+		if (shadows || rtReflections || rtAo || rtGi)
 			GR_GpuBucket(0);
 		/* The ray tracer runs for its shadows, for reflections on a frame
 		 * that has a reflective surface in it, or both in one pass. */
-		if (rtShadows || rtReflections)
-			DrawRt(rtShadows, rtReflections);
-		if (shadows && !rtShadows)
+		if (rtShadows || rtReflections || rtAo || rtGi)
+		{
+			DrawRt(rtShadows, rtReflections, rtAo, rtGi);
+			g_PsyX_RtTraced = 1;
+		}
+		/* The sprites the game gave belong to the world batch it drew them
+		 * in, traced or not. */
+		if (g_splitIndex > 8)
+			s_glowSpriteCount = 0;
+		extern int  GR_VolFogShadowWanted(void);
+		extern void GR_VolFogShadowDrawn(void);
+		const bool fogShadow = GR_VolFogShadowWanted() != 0;
+
+		if ((shadows && !rtShadows) || fogShadow)
 		{
 			bool passBegun = false;
 			for (int i = 1; i <= g_splitIndex; i++)
@@ -4340,7 +4566,11 @@ void DrawAllSplits()
 					DrawShadowCasters(g_splits[i], passBegun);
 			}
 			if (passBegun)
+			{
 				GR_ShadowPassEnd();
+				if (fogShadow)
+					GR_VolFogShadowDrawn();
+			}
 		}
 	}
 
@@ -4877,6 +5107,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 		// It is an official hack from SCE devs to not use DR_TPAGE and instead use null polygon
 		if (!IsNull(poly) && !ShouldDropForClut("FT3", poly->tpage, poly->clut))
 		{
+			PRIM_UV_BOX3(poly);
 			ApplyHiresOverride(poly->tpage, poly->clut);
 
 			AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -4935,6 +5166,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 			return 9;  /* skip rendering, advance past prim */
 
 		activeDrawEnv.tpage = poly->tpage;
+		PRIM_UV_BOX4(poly);
 		ApplyHiresOverride(poly->tpage, poly->clut);
 
 		AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -5001,6 +5233,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 		activeDrawEnv.tpage = poly->tpage;
 		if (!ShouldDropForClut("GT3", poly->tpage, poly->clut))
 		{
+			PRIM_UV_BOX3(poly);
 			ApplyHiresOverride(poly->tpage, poly->clut);
 
 			AddSplit(semiTrans, true, SplitDepthForPrim(polyTag));
@@ -5078,6 +5311,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 		WM_CYC(1, gt4Drop = ShouldDropForClut("GT4", poly->tpage, poly->clut));
 		if (!gt4Drop)
 		{
+			PRIM_UV_BOX4(poly);
 			WM_CYC(2, ApplyHiresOverride(poly->tpage, poly->clut));
 
 			WM_CYC(3, AddSplit(semiTrans, true, SplitDepthForPrim(polyTag)));
@@ -5190,6 +5424,8 @@ static int ProcessTileAndSprt(P_TAG* polyTag)
 				if (fbTex != 0 && mode != 0)
 				{
 					overrideTexture        = (TextureID)fbTex;
+					overrideNormalTexture  = 0;
+					overrideOrmTexture     = 0;
 					overrideTextureWidth   = natW;
 					overrideTextureHeight  = natH;
 					overrideTextureOffsetX = offX;
@@ -5482,7 +5718,7 @@ struct FarTexMemo
 	unsigned  key;
 	unsigned  gen;
 	unsigned char drop, glyph, special, _pad;
-	TextureID tex;
+	TextureID tex, nrm, orm;
 	int       w, h, ox, oy, hw, hh;
 	int       poolLayer; /* texture pool array layer, -1 = none */
 	/* With a layer: the row's own texture, for a draw that cannot use the array. */
@@ -5609,6 +5845,8 @@ static const FarTexMemo* FarTexLookup(unsigned short tpage, unsigned short clut)
 			m->special = (s_curPrimIsFeedback || s_curPrimIsScratch) ? 1 : 0;
 			m->glyph   = (unsigned char)s_curPrimIsGlyph;
 			m->tex = overrideTexture;
+			m->nrm = overrideNormalTexture;
+			m->orm = overrideOrmTexture;
 			m->w   = overrideTextureWidth;
 			m->h   = overrideTextureHeight;
 			m->ox  = overrideTextureOffsetX;
@@ -5673,6 +5911,8 @@ static void EmitFarChain(int first)
 			s_curPrimIsScratch  = 0;
 			s_curPrimIsGlyph    = m->glyph;
 			overrideTexture        = m->tex;
+			overrideNormalTexture  = m->nrm;
+			overrideOrmTexture     = m->orm;
 			overrideTextureWidth   = m->w;
 			overrideTextureHeight  = m->h;
 			overrideTextureOffsetX = m->ox;
@@ -5917,6 +6157,8 @@ static int ProcessPsyXPrims(P_TAG* polyTag)
 	{
 		DR_PSYX_TEX* psytex = (DR_PSYX_TEX*)polyTag;
 		overrideTexture = psytex->code[0] & 0xFFFFFF;
+		overrideNormalTexture = 0;
+		overrideOrmTexture = 0;
 		overrideTextureWidth = psytex->code[1] & 0xFFF;
 		overrideTextureHeight = psytex->code[1] >> 16 & 0xFFF;
 		overrideTextureHiresW = 0; /* unknown upscale: shader clamp off */
