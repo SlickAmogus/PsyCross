@@ -2693,6 +2693,17 @@ int g_PsxFogToBlack = 0;
 		 * Harry in the sewer water came out as scattered specks. */\
 		"		if (u_ditherForce > 0.5 && dGate > 0.5 && !(RT_MODE >= 12 && v_texcoord.w > 1.5)) {\n"\
 		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
+		"		}\n"\
+		/* Flat 2D prims in gameplay (the brightness overlay, fades, the map rects
+		 * that use brightness*8+4) also land in the console's 15-bit framebuffer.
+		 * The game's +4 sits mid-step so the console's dither never crosses it and
+		 * truncation drops it: level 0 adds nothing (issue #241). They are cut to 5
+		 * bits here without a pattern; with PGXP off they count as 3D and take the
+		 * dithered path above, which gives the same flat result from the same
+		 * colour. Cutting the colour on the game side instead made that path
+		 * dither a value on a step boundary into a checkerboard over the void. */\
+		"		else if (u_ditherForce > 0.5 && v_is3d < 0.5 && u_untextured > 0) {\n"\
+		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
 		"		}\n"
 
 #	define GPU_ARRAY_FUNC\
