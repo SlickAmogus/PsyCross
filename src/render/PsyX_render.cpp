@@ -2911,13 +2911,13 @@ int g_PsxFogToBlack = 0;
  * bright floor through as white speckled edges. Opaque geometry (u_fogToBlack==0) keeps
  * full dither.
  *
- * The pattern and the 5-bit quantize fade out with the fog amount, and the void
- * behind the world is left flat. Deep fog has no crosshatch in DuckStation; for a
- * while (2026-11-16) the pattern was carried through the whole fog and onto the
- * void at a player's request, which turned out not to match. Fading both also
- * makes a fully fogged fragment resolve to exactly the fog colour, the void's, so
- * a far object does not stand out against it as an outline. fogAmt comes from
- * GPU_LIT_TAIL just above. */
+ * The pattern and the 5-bit quantize hold through the fog on everything 3D:
+ * on the console fog is only the colour a polygon is given, and the GPU dithers
+ * it like any other, so a far object (Cheryl down the alley, a monster in the
+ * fog) stays visible as a dithered shape (issue #243, compared with Xebra, which
+ * shows the console's 15-bit output; DuckStation's default true colour mode
+ * turns dithering off, which is why deep fog once looked flat there). The void
+ * behind the world stays flat. */
 #	define GPU_DITHERING_NO_VCOLOR\
 		"		mat4 dither = mat4(\n"\
 		"			-4.0,  +0.0,  -3.0,  +1.0,\n"\
@@ -2938,14 +2938,13 @@ int g_PsxFogToBlack = 0;
 		"		float isVoid = (u_untextured > 0 && u_fogToBlack == 0 &&\n"\
 		"		                all(lessThan(abs(fragColor.xyz - u_fogColor), vec3(0.006)))) ? 1.0 : 0.0;\n"\
 		"		float dGate = v_is3d * (1.0 - isVoid);\n"\
-		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * u_ditherForce * dGate * addDither * (1.0 - fogAmt));\n"\
+		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * u_ditherForce * dGate * addDither);\n"\
 		/* The ray-traced reflection layer (u_shadowOn 12 and up) is added onto a
 		 * surface already drawn and quantized. Truncated to 5 bits on its own it
 		 * lost everything under 8/255, which in the dark is most of a reflection:
 		 * Harry in the sewer water came out as scattered specks. */\
 		"		if (u_ditherForce > 0.5 && dGate > 0.5 && !(RT_MODE >= 12 && v_texcoord.w > 1.5)) {\n"\
-		"		    vec3 qcol = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
-		"		    fragColor.xyz = mix(qcol, fragColor.xyz, fogAmt);\n"\
+		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
 		"		}\n"
 
 #	define GPU_ARRAY_FUNC\
