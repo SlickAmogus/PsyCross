@@ -2938,13 +2938,29 @@ int g_PsxFogToBlack = 0;
 		"		float isVoid = (u_untextured > 0 && u_fogToBlack == 0 &&\n"\
 		"		                all(lessThan(abs(fragColor.xyz - u_fogColor), vec3(0.006)))) ? 1.0 : 0.0;\n"\
 		"		float dGate = v_is3d * (1.0 - isVoid);\n"\
-		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * u_ditherForce * dGate * addDither);\n"\
+		"		vec3 dOfs = vec3(dither[dc.x][dc.y] * u_ditherForce * dGate * addDither);\n"\
+		"		vec3 preDither = fragColor.xyz;\n"\
+		"		fragColor.xyz += dOfs;\n"\
 		/* The ray-traced reflection layer (u_shadowOn 12 and up) is added onto a
 		 * surface already drawn and quantized. Truncated to 5 bits on its own it
 		 * lost everything under 8/255, which in the dark is most of a reflection:
 		 * Harry in the sewer water came out as scattered specks. */\
+		/* A fogged polygon is two polygons on the console: the object darkened
+		 * toward black by the fog, and the fog colour added over it by a second,
+		 * additive one (the world faces' overlay, Gfx_FogOverlayQuadDraw on
+		 * characters). Each is dithered and cut to 15 bits on its own before the
+		 * GPU adds them, so a far object's own colour, a few levels by then,
+		 * rounds away and the fog layer loses its step too: Cheryl or a sign deep
+		 * in the fog reads as a grey shape a little darker than the fog instead of
+		 * melting into it (issue #243, measured against Xebra). */\
 		"		if (u_ditherForce > 0.5 && dGate > 0.5 && !(RT_MODE >= 12 && v_texcoord.w > 1.5)) {\n"\
-		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
+		"		    if (u_fogToBlack == 0 && fogAmt > 0.0) {\n"\
+		"		        vec3 fogPart = u_fogColor * fogAmt;\n"\
+		"		        vec3 objPart = max(preDither - fogPart, vec3(0.0));\n"\
+		"		        fragColor.xyz = min(floor(clamp(objPart + dOfs, 0.0, 1.0) * 31.875) / 31.0 + floor(clamp(fogPart + dOfs, 0.0, 1.0) * 31.875) / 31.0, vec3(1.0));\n"\
+		"		    } else {\n"\
+		"		        fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
+		"		    }\n"\
 		"		}\n"\
 		/* Flat 2D prims in gameplay (the brightness overlay, fades, the map rects
 		 * that use brightness*8+4) also land in the console's 15-bit framebuffer.
