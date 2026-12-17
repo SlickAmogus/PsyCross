@@ -674,7 +674,9 @@ extern "C" void PGXP_FrameReset(void) { /* shadow is gen-stamped; no reset neede
 /* nofilter: draw the texels as they are (PsyX_SetPrimUnfiltered). Unlike the two
  * above it is honoured with PGXP off as well, which is why it lives in this
  * table: the SZ table is wiped before the parse on that path. */
-struct AffineEntry { uintptr_t key; unsigned gen; unsigned char affine; unsigned char noFl; unsigned char nofilter; };
+/* emis: the prim belongs to a model the game drew as a light (g_PsyX_EmissiveDraw):
+ * its brighter texels glow. Read with PGXP off as well. */
+struct AffineEntry { uintptr_t key; unsigned gen; unsigned char affine; unsigned char noFl; unsigned char nofilter; unsigned char emis; };
 #define AFFINE_BITS 15
 #define AFFINE_SIZE (1u << AFFINE_BITS)
 #define AFFINE_MASK (AFFINE_SIZE - 1u)
@@ -688,6 +690,10 @@ static int g_primNoFlashlight = 0;
  * capture whichever prim that is, so a sprite that is built and then not
  * linked cannot hand the mark to a stranger. */
 static const void* g_primUnfilteredNext = nullptr;
+/* Set by the game around the draw of a model that is a light (a lamp, a bulb):
+ * 0 = none, else 1 + the texel brightness (0..31 of 31) above which it glows. */
+extern "C" int g_PsyX_EmissiveDraw = 0;
+static unsigned s_emisGen = 0;
 
 extern "C" void PsyX_SetPrimUnfiltered(const void* prim)
 {
@@ -706,17 +712,18 @@ extern "C" void PsyX_SetNextPrimNoFlashlight(void)
 	g_primNoFlashlight = 1;
 }
 
-static void AffineStore(const void* prim, unsigned char affine, unsigned char noFl, unsigned char nofilter) {
+static void AffineStore(const void* prim, unsigned char affine, unsigned char noFl, unsigned char nofilter, unsigned char emis) {
 	uintptr_t key = (uintptr_t)prim;
 	unsigned s = (unsigned)((key >> 2) * 2654435761u) & AFFINE_MASK;
 	for (int i = 0; i < 16; i++) {
 		AffineEntry* e = &s_affine[(s + i) & AFFINE_MASK];
 		if (e->key == key || e->key == 0 || e->gen != s_pgxpGen) {
-			e->key = key; e->gen = s_pgxpGen; e->affine = affine; e->noFl = noFl; e->nofilter = nofilter; return;
+			e->key = key; e->gen = s_pgxpGen; e->affine = affine; e->noFl = noFl; e->nofilter = nofilter; e->emis = emis; return;
 		}
 	}
 	s_affine[s].key = key; s_affine[s].gen = s_pgxpGen; s_affine[s].affine = affine; s_affine[s].noFl = noFl;
 	s_affine[s].nofilter = nofilter;
+	s_affine[s].emis = emis;
 }
 
 static const AffineEntry* AffineFind(const void* prim) {
@@ -805,6 +812,18 @@ static void PpLitFill(const void* prim, int first, int emitted, int expected, bo
 		g_ppLitBuffer[first + i][3] = (float)e->kind;
 	}
 	s_ppLitCursor = first + emitted;
+}
+
+/* A light model's prim carries its glow code above the two brightness bits of
+ * `bright` (always 1 or 2), which the shader passes through untouched. Frames
+ * that drew no light skip the lookup. */
+static void ApplyEmissive(GrVertex* v, int n, const void* prim)
+{
+	if (s_emisGen != s_pgxpGen) return;
+	const AffineEntry* e = AffineFind(prim);
+	if (!e || !e->emis) return;
+	for (int i = 0; i < n; i++)
+		v[i].bright = (unsigned char)((v[i].bright & 3) | (e->emis << 2));
 }
 
 static bool s_curPgxpAffine = false;
@@ -1493,8 +1512,9 @@ extern "C" void PsyX_CaptureGteDepths(void* prim)
 	 * the draw side forces affine. Per-prim, then cleared. */
 	const unsigned char unfiltered = (g_primUnfilteredNext != nullptr && g_primUnfilteredNext == prim) ? 1 : 0;
 	g_primUnfilteredNext = nullptr;
-	if (g_primPgxpForceAffine || g_primNoFlashlight || unfiltered) {
-		AffineStore(prim, (unsigned char)g_primPgxpForceAffine, (unsigned char)g_primNoFlashlight, unfiltered);
+	if (g_primPgxpForceAffine || g_primNoFlashlight || unfiltered || g_PsyX_EmissiveDraw) {
+		AffineStore(prim, (unsigned char)g_primPgxpForceAffine, (unsigned char)g_primNoFlashlight, unfiltered, (unsigned char)g_PsyX_EmissiveDraw);
+		if (g_PsyX_EmissiveDraw) s_emisGen = s_pgxpGen;
 		g_primPgxpForceAffine = 0;
 		g_primNoFlashlight = 0;
 	}
@@ -5327,6 +5347,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 			}
 			ApplyGtePerVertexDepth(firstVertex, polyTag, false);
 			MakeTexcoordTriangle(firstVertex, &poly->u0, &poly->u1, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd);
+			ApplyEmissive(firstVertex, 3, polyTag);
 			MakeColourTriangle(firstVertex, shadeTexOn, &poly->r0, &poly->r0, &poly->r0);
 
 			g_vertexIndex += PgxpEmitPoly(firstVertex, 3);
@@ -5378,6 +5399,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 		MakeVertexQuad(firstVertex, &poly->x0, &poly->x1, &poly->x3, &poly->x2, gteIndex);
 		ApplyGtePerVertexDepth(firstVertex, polyTag, true);
 		MakeTexcoordQuad(firstVertex, &poly->u0, &poly->u1, &poly->u3, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd);
+		ApplyEmissive(firstVertex, 4, polyTag);
 		MakeColourQuad(firstVertex, shadeTexOn, &poly->r0, &poly->r0, &poly->r0, &poly->r0);
 
 		TriangulateQuad();
@@ -5445,6 +5467,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 			MakeVertexTriangle(firstVertex, &poly->x0, &poly->x1, &poly->x2, gteIndex);
 			ApplyGtePerVertexDepth(firstVertex, polyTag, false);
 			MakeTexcoordTriangle(firstVertex, &poly->u0, &poly->u1, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd);
+			ApplyEmissive(firstVertex, 3, polyTag);
 			MakeColourTriangle(firstVertex, shadeTexOn, &poly->r0, &poly->r1, &poly->r2);
 
 			/* Per-vertex fog. v1 and v2 ride their colour-word pad; v0's pad IS
@@ -5523,6 +5546,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 			WM_CYC(4, MakeVertexQuad(firstVertex, &poly->x0, &poly->x1, &poly->x3, &poly->x2, gteIndex));
 			WM_CYC(5, ApplyGtePerVertexDepth(firstVertex, polyTag, true));
 			WM_CYC(6, MakeTexcoordQuad(firstVertex, &poly->u0, &poly->u1, &poly->u3, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd));
+			ApplyEmissive(firstVertex, 4, polyTag);
 			WM_CYC(7, MakeColourQuad(firstVertex, shadeTexOn, &poly->r0, &poly->r1, &poly->r3, &poly->r2));
 
 			// Copy per-vertex fog factor from pad bytes (note: MakeColourQuad swaps v2/v3)
