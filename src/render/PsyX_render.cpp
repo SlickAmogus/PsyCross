@@ -2659,7 +2659,7 @@ int g_PsxFogToBlack = 0;
 		"		float dStrength = u_ditherForce * v_is3d;\n"\
 		"		fragColor.xyz += vec3(dither[dc.x][dc.y] * dStrength);\n"\
 		"		if (u_ditherForce > 0.5 && v_is3d > 0.5) {\n"\
-		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
+		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875 + 0.01) / 31.0;\n"\
 		"		}\n"
 
 /* Same dither as GPU_DITHERING but skips the `fragColor *= v_color`
@@ -2676,6 +2676,13 @@ int g_PsxFogToBlack = 0;
  * subtractive blood decal, so it subtracted ~nothing over a light floor and leaked the
  * bright floor through as white speckled edges. Opaque geometry (u_fogToBlack==0) keeps
  * full dither.
+ *
+ * The truncations add 0.01 of a step: colours here are floats, and a whole
+ * 8-bit colour plus a dither step can land a hair under a 5-bit boundary that
+ * the console's integer maths reaches exactly (12 - 4 = 8 came out 7.9999), so
+ * the game's dark grey (brightness*8+4) dropped to black in 2 cells of 16 as
+ * dots over the night void (issue #231). With the margin every whole colour
+ * and step cuts as the console cuts it.
  *
  * The pattern and the 5-bit quantize hold through the fog on everything 3D:
  * on the console fog is only the colour a polygon is given, and the GPU dithers
@@ -2723,9 +2730,9 @@ int g_PsxFogToBlack = 0;
 		"		    if (u_fogToBlack == 0 && fogAmt > 0.0) {\n"\
 		"		        vec3 fogPart = u_fogColor * fogAmt;\n"\
 		"		        vec3 objPart = max(preDither - fogPart, vec3(0.0));\n"\
-		"		        fragColor.xyz = min(floor(clamp(objPart + dOfs, 0.0, 1.0) * 31.875) / 31.0 + floor(clamp(fogPart + dOfs, 0.0, 1.0) * 31.875) / 31.0, vec3(1.0));\n"\
+		"		        fragColor.xyz = min(floor(clamp(objPart + dOfs, 0.0, 1.0) * 31.875 + 0.01) / 31.0 + floor(clamp(fogPart + dOfs, 0.0, 1.0) * 31.875 + 0.01) / 31.0, vec3(1.0));\n"\
 		"		    } else {\n"\
-		"		        fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
+		"		        fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875 + 0.01) / 31.0;\n"\
 		"		    }\n"\
 		"		}\n"\
 		/* Flat 2D prims in gameplay (the brightness overlay, fades, the map rects
@@ -2737,7 +2744,7 @@ int g_PsxFogToBlack = 0;
 		 * colour. Cutting the colour on the game side instead made that path
 		 * dither a value on a step boundary into a checkerboard over the void. */\
 		"		else if (u_ditherForce > 0.5 && v_is3d < 0.5 && u_untextured > 0) {\n"\
-		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875) / 31.0;\n"\
+		"		    fragColor.xyz = floor(clamp(fragColor.xyz, 0.0, 1.0) * 31.875 + 0.01) / 31.0;\n"\
 		"		}\n"
 
 #	define GPU_ARRAY_FUNC\
@@ -7124,7 +7131,7 @@ static const char* s_postShaderSrc =
 	"		mat4 dith = mat4(-4.0, 0.0, -3.0, 1.0, 2.0, -2.0, 3.0, -1.0, -3.0, 1.0, -4.0, 0.0, 3.0, -1.0, 2.0, -2.0) / 255.0;\n"
 	"		ivec2 dc = ivec2(mod(cell, 4.0));\n"
 	"		col += vec3(dith[dc.x][dc.y]);\n"
-	"		col = floor(clamp(col, 0.0, 1.0) * 31.875) / 31.0;\n"
+	"		col = floor(clamp(col, 0.0, 1.0) * 31.875 + 0.01) / 31.0;\n"
 	"	} else if (u_postMode == 9) {\n"                     /* Cinematic without grain: a preset adds it */
 	"		col = colorGrade(texture2D(s_texture, uv).rgb);\n"
 	"		vec2 d = uv - 0.5; col *= clamp(1.0 - dot(d, d) * 0.9, 0.0, 1.0);\n"
