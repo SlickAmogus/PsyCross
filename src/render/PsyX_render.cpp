@@ -2534,6 +2534,7 @@ typedef struct
 	GLint pbrViewLoc;
 	GLint fogColorLoc;
 	GLint voidProbeLoc;
+	GLint emisGainLoc;
 	GLint fogToBlackLoc;
 	GLint fogStrengthLoc;
 	GLint pgxpEnabledLoc;
@@ -2614,6 +2615,8 @@ GLint u_pbrDepthLoc = -1;
 GLint u_pbrViewLoc = -1;
 GLint u_fogColorLoc;
 GLint u_voidProbeLoc;
+GLint u_emisGainLoc;
+extern "C" float g_PsyX_EmissiveGain = 0.0f; /* 0 = light models do not glow */
 extern "C" int g_PsxVoidProbeArmed;
 GLint u_fogToBlackLoc;
 GLint u_fogStrengthLoc;
@@ -3298,7 +3301,7 @@ int g_PsxFogToBlack = 0;
 	"		v_texcoord = a_texcoord;\n"\
 	"		v_texcoord.xy += a_extra.xy * 0.5;\n"\
 	"		v_color = a_color;\n"\
-	"		v_color.xyz *= a_texcoord.z;\n"\
+	"		v_color.xyz *= mod(a_texcoord.z, 4.0);\n"\
 	/* Vertex page = tpage X/Y in bits 0-4, tpage format in bits 5-6, and bit 7
 	 * marks an untextured prim (MakeTexcoord*): v_texfmt 4 = untextured. */\
 	"		float pageXY = mod(a_position.z, 32.0);\n"\
@@ -3359,7 +3362,7 @@ int g_PsxFogToBlack = 0;
 	 * and with PGXP on it is 0.0 for world prims that took the affine path.
 	 * That is why bilinear filtered menu text and missed the world. */\
 	"		v_geom3d = a_geom3d;\n"\
-	"		v_ppN = vec4(a_ppNormal.xyz, (a_ppNormal.w > 0.5) ? a_ppNormal.w * 8.0 + a_texcoord.z : 0.0);\n"\
+	"		v_ppN = vec4(a_ppNormal.xyz, (a_ppNormal.w > 0.5) ? a_ppNormal.w * 8.0 + mod(a_texcoord.z, 4.0) : 0.0);\n"\
 	"		v_uvlim = a_uvlim;\n"\
 	/* The legacy affine screen path has gl_Position.w == 1, so v_viewpos is not
 	 * perspective-correct there. Encode receiver position over view Z, adjusted
@@ -3393,6 +3396,7 @@ int g_PsxFogToBlack = 0;
 	"	uniform int u_fogToBlack;\n"\
 	"	uniform float u_fogStrength;\n"\
 	"	uniform int u_voidProbe;\n"\
+	"	uniform float u_emisGain;\n"\
 	"	uniform int u_flashlightOn;\n"\
 	"	uniform int u_flStyle;\n"\
 	"	uniform vec3 u_flLightPos;\n"\
@@ -3936,6 +3940,16 @@ int g_PsxFogToBlack = 0;
 	"		}\n"\
 	"#endif\n"\
 	"#endif\n"\
+	/* A light model (a lamp, a bulb): its texels brighter than the model's
+	 * threshold show at their own colour whatever the light or the dark, and
+	 * the fog covers them only part way, as it does a lamp seen through mist.
+	 * The code rides above the brightness bits of the vertex's texcoord.z. */\
+	"		float emisCode = floor(v_texcoord.z * 0.25 + 0.01);\n"\
+	"		if (emisCode > 0.5 && u_emisGain > 0.0 && u_fogToBlack == 0 && RT_MODE < 12) {\n"\
+	"			float emisThr = (emisCode - 1.0) / 31.0;\n"\
+	"			float emisM = smoothstep(emisThr, emisThr + 0.06, max(flAlbedo.r, max(flAlbedo.g, flAlbedo.b)));\n"\
+	"			fragColor.rgb = mix(fragColor.rgb, min(flAlbedo * u_emisGain, vec3(1.0)), emisM * (1.0 - 0.6 * fogAmt));\n"\
+	"		}\n"\
 	/* VOIDPROBE second frame: every fog-tail fragment is written as (fogAmt, is3d,
 	 * 200) so the histogram shows which fog levels the off-colour pixels carry, and
 	 * anything still at its real colour is proven to come from outside this tail. */\
@@ -4864,6 +4878,7 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	}
 	sh->fogColorLoc = glGetUniformLocation(sh->shader, "u_fogColor");
 	sh->voidProbeLoc = glGetUniformLocation(sh->shader, "u_voidProbe");
+	sh->emisGainLoc = glGetUniformLocation(sh->shader, "u_emisGain");
 	sh->fogToBlackLoc = glGetUniformLocation(sh->shader, "u_fogToBlack");
 	sh->fogStrengthLoc = glGetUniformLocation(sh->shader, "u_fogStrength");
 	sh->pgxpEnabledLoc = glGetUniformLocation(sh->shader, "u_pgxpEnabled");
@@ -5491,6 +5506,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_hiresHalfLoc = -1;
 		u_fogColorLoc = shader->fogColorLoc;
 		u_voidProbeLoc = shader->voidProbeLoc;
+		u_emisGainLoc = shader->emisGainLoc;
 		u_fogToBlackLoc = shader->fogToBlackLoc;
 		u_fogStrengthLoc = shader->fogStrengthLoc;
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
@@ -5537,6 +5553,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_hiresHalfLoc = -1;
 		u_fogColorLoc = shader->fogColorLoc;
 		u_voidProbeLoc = shader->voidProbeLoc;
+		u_emisGainLoc = shader->emisGainLoc;
 		u_fogToBlackLoc = shader->fogToBlackLoc;
 		u_fogStrengthLoc = shader->fogStrengthLoc;
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
@@ -5583,6 +5600,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_hiresHalfLoc = -1;
 		u_fogColorLoc = shader->fogColorLoc;
 		u_voidProbeLoc = shader->voidProbeLoc;
+		u_emisGainLoc = shader->emisGainLoc;
 		u_fogToBlackLoc = shader->fogToBlackLoc;
 		u_fogStrengthLoc = shader->fogStrengthLoc;
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
@@ -5641,6 +5659,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_hiresHalfLoc = shader->hiresHalfLoc;
 		u_fogColorLoc = shader->fogColorLoc;
 		u_voidProbeLoc = shader->voidProbeLoc;
+		u_emisGainLoc = shader->emisGainLoc;
 		u_fogToBlackLoc = shader->fogToBlackLoc;
 		u_fogStrengthLoc = shader->fogStrengthLoc;
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
@@ -5696,6 +5715,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		UC_3fv(u_fogColorLoc, g_PsyX_FogColor);
 	if (u_voidProbeLoc != -1)
 		UC_1i(u_voidProbeLoc, g_PsxVoidProbeArmed == 2 ? 1 : 0);
+	if (u_emisGainLoc != -1)
+		UC_1f(u_emisGainLoc, g_PsyX_EmissiveGain);
 
 	if (u_fogToBlackLoc != -1)
 		UC_1i(u_fogToBlackLoc, g_PsxFogToBlack);
