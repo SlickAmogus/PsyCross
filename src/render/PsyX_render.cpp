@@ -1011,6 +1011,15 @@ static GLuint s_internalDepthRbo = 0;
 static int    s_internalW = 0, s_internalH = 0;
 int g_presentWidth = 0, g_presentHeight = 0;
 
+/* The size the window is actually shown at, for menus: exclusive fullscreen
+ * can only use a mode the display has, so a request it lacks (320x240 on most
+ * monitors) comes out at the closest one. */
+extern "C" void PsyX_GetPresentSize(int* w, int* h)
+{
+	*w = g_presentWidth;
+	*h = g_presentHeight;
+}
+
 /* How the internal target is scaled onto the window when the two differ.
  * 0 = integer, 1 = nearest, 2 = bilinear, 3 = sharp bilinear. 2 is the default
  * because it is what the present always did. Only matters when a render

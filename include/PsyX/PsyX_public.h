@@ -362,6 +362,8 @@ extern void PsyX_Shutdown(void);
 
 /* Returns the screen size dimensions */
 extern void PsyX_GetScreenSize(int* screenWidth, int* screenHeight);
+/* The size the window is shown at (exclusive fullscreen: the display mode it got). */
+extern void PsyX_GetPresentSize(int* w, int* h);
 
 /* Sets mouse cursor position */
 extern void PsyX_SetCursorPosition(int x, int y);
