@@ -362,6 +362,14 @@ extern void PsyX_Shutdown(void);
 
 /* Returns the screen size dimensions */
 extern void PsyX_GetScreenSize(int* screenWidth, int* screenHeight);
+/* The size the window is shown at (exclusive fullscreen: the display mode it got). */
+extern void PsyX_GetPresentSize(int* w, int* h);
+
+/* Replays one framebuffer pixel through the next OT draw, from seedTag to
+ * endTag (a game seed-pixel readback); bucket is seedTag's OT index. */
+extern void PsyX_SeedPixelArm(const void* seedTag, const void* endTag, int x, int y, int bucket);
+/* 1 if the last armed seed pixel came out of that draw still white. */
+extern int PsyX_SeedPixelVisible(void);
 
 /* Sets mouse cursor position */
 extern void PsyX_SetCursorPosition(int x, int y);

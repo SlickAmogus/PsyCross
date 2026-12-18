@@ -6316,6 +6316,226 @@ static int ProcessPsyXPrims(P_TAG* polyTag)
 	return 0;
 }
 
+/* Seed-pixel visibility test. SH1's flashlight flare (func_8008D5A0/D850)
+ * sorts a 1x1 white TILE into the OT at the lens's depth, copies that pixel
+ * aside with a DR_MOVE near the front of the OT, and reads it back next frame:
+ * still white means nothing nearer covered the lens. The GL framebuffer never
+ * reaches CPU-side VRAM, so the pixel is replayed here instead, on the PSX
+ * coordinates and blend rules of every primitive drawn between the two
+ * packets. Skinned replacement characters are one packet for the whole mesh,
+ * so their triangles are tested against the seed's bucket one by one, the
+ * way the stock body's faces each sort. */
+extern unsigned short vram[];
+static const void* s_spSeed;
+static const void* s_spEnd;
+static int s_spX, s_spY, s_spBucket, s_spArmed, s_spSeen, s_spMeshCov;
+static int s_spR, s_spG, s_spB;
+static int s_spVisible;
+
+extern "C" int __attribute__((weak)) PsyX_ModernMeshCoversPoint(unsigned handle, float x, float y, int bucket)
+{
+	(void)handle; (void)x; (void)y; (void)bucket;
+	return 0;
+}
+
+extern "C" void PsyX_SeedPixelArm(const void* seedTag, const void* endTag, int x, int y, int bucket)
+{
+	s_spSeed   = seedTag;
+	s_spEnd    = endTag;
+	s_spX      = x;
+	s_spY      = y;
+	s_spBucket = bucket;
+	s_spArmed  = endTag != nullptr;
+	s_spSeen   = 0;
+	s_spMeshCov = 0;
+	if (!s_spArmed)
+		s_spVisible = 0;
+}
+
+extern "C" int PsyX_SeedPixelVisible(void)
+{
+	return s_spVisible;
+}
+
+static unsigned short SeedTexel(int tpage, int clut, int u, int v)
+{
+	const int bx = (tpage & 0xF) * 64, by = ((tpage >> 4) & 1) * 256;
+	const int fmt = (tpage >> 7) & 3;
+	const int cx = (clut & 0x3F) * 16, cy = (clut >> 6) & 0x1FF;
+	u &= 0xFF;
+	v &= 0xFF;
+	const int row = ((by + v) & 511) * VRAM_WIDTH;
+	if (fmt == 0)
+	{
+		const unsigned short w = vram[row + ((bx + (u >> 2)) & 1023)];
+		return vram[cy * VRAM_WIDTH + ((cx + ((w >> ((u & 3) * 4)) & 0xF)) & 1023)];
+	}
+	if (fmt == 1)
+	{
+		const unsigned short w = vram[row + ((bx + (u >> 1)) & 1023)];
+		return vram[cy * VRAM_WIDTH + ((cx + ((w >> ((u & 1) * 8)) & 0xFF)) & 1023)];
+	}
+	return vram[row + ((bx + u) & 1023)];
+}
+
+/* One fragment over the seed pixel: texel + vertex colour, then the
+ * hardware's blend against what the pixel holds. */
+static void SeedShade(int code, int tpage, bool textured, unsigned short texel, int r, int g, int b)
+{
+	int fr, fg, fb;
+	bool semi = (code & 2) != 0;
+	if (textured)
+	{
+		if (texel == 0)
+			return;
+		if (!(texel & 0x8000))
+			semi = false;
+		fr = texel & 31; fg = (texel >> 5) & 31; fb = (texel >> 10) & 31;
+		if (!(code & 1))
+		{
+			fr = std::min(31, fr * r / 128);
+			fg = std::min(31, fg * g / 128);
+			fb = std::min(31, fb * b / 128);
+		}
+	}
+	else
+	{
+		fr = r >> 3; fg = g >> 3; fb = b >> 3;
+	}
+	if (semi)
+	{
+		switch ((tpage >> 5) & 3)
+		{
+		case 0: fr = (s_spR + fr) >> 1; fg = (s_spG + fg) >> 1; fb = (s_spB + fb) >> 1; break;
+		case 1: fr = std::min(31, s_spR + fr); fg = std::min(31, s_spG + fg); fb = std::min(31, s_spB + fb); break;
+		case 2: fr = std::max(0, s_spR - fr); fg = std::max(0, s_spG - fg); fb = std::max(0, s_spB - fb); break;
+		default: fr = std::min(31, s_spR + (fr >> 2)); fg = std::min(31, s_spG + (fg >> 2)); fb = std::min(31, s_spB + (fb >> 2)); break;
+		}
+	}
+	s_spR = fr; s_spG = fg; s_spB = fb;
+}
+
+/* Barycentric weights of the seed pixel in triangle a,b,c (PSX screen
+ * coordinates); false if the pixel isn't inside. */
+static bool SeedInTri(const short* x, const short* y, int a, int b, int c, float* w)
+{
+	const float px = (float)s_spX, py = (float)s_spY;
+	const float area = (float)(x[b] - x[a]) * (y[c] - y[a]) - (float)(x[c] - x[a]) * (y[b] - y[a]);
+	if (area == 0.0f)
+		return false;
+	const float w0 = ((float)(x[b] - px) * (y[c] - py) - (float)(x[c] - px) * (y[b] - py)) / area;
+	const float w1 = ((float)(x[c] - px) * (y[a] - py) - (float)(x[a] - px) * (y[c] - py)) / area;
+	const float w2 = 1.0f - w0 - w1;
+	if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f)
+		return false;
+	w[0] = w0; w[1] = w1; w[2] = w2;
+	return true;
+}
+
+static void SeedPixelPrim(const P_TAG* tag)
+{
+	if (tag == s_spSeed)
+	{
+		s_spSeen = 1;
+		s_spR = s_spG = s_spB = 31;
+		return;
+	}
+	if (tag == s_spEnd)
+	{
+		s_spVisible = s_spSeen && !s_spMeshCov && s_spR == 31 && s_spG == 31 && s_spB == 31;
+		s_spArmed   = 0;
+		return;
+	}
+
+	const unsigned code = tag->code;
+	const uint32_t* w = reinterpret_cast<const uint32_t*>(tag) + P_LEN;
+
+	if (code == 0xB3)
+	{
+		float ox, oy;
+		PsyX_GetDrawEnvOffset(&ox, &oy);
+		if (!s_spMeshCov && PsyX_ModernMeshCoversPoint(w[1], (float)s_spX + ox, (float)s_spY + oy, s_spBucket))
+			s_spMeshCov = 1;
+		return;
+	}
+	if (!s_spSeen)
+		return;
+
+	const unsigned type = code & 0xE0;
+	if (type == 0x20)
+	{
+		const bool gouraud = (code & 0x10) != 0, quad = (code & 8) != 0, textured = (code & 4) != 0;
+		const int n = quad ? 4 : 3;
+		short x[4], y[4];
+		unsigned char u[4] = {}, v[4] = {};
+		int col[4][3];
+		int clut = 0, tpage = activeDrawEnv.tpage;
+		int i = 0;
+		for (int k = 0; k < n; k++)
+		{
+			if (k == 0 || gouraud)
+			{
+				const uint32_t c = w[i++];
+				col[k][0] = c & 0xFF; col[k][1] = (c >> 8) & 0xFF; col[k][2] = (c >> 16) & 0xFF;
+			}
+			else
+			{
+				col[k][0] = col[0][0]; col[k][1] = col[0][1]; col[k][2] = col[0][2];
+			}
+			const uint32_t xy = w[i++];
+			x[k] = (short)(xy & 0xFFFF);
+			y[k] = (short)(xy >> 16);
+			if (textured)
+			{
+				const uint32_t uv = w[i++];
+				u[k] = uv & 0xFF;
+				v[k] = (uv >> 8) & 0xFF;
+				if (k == 0) clut = uv >> 16;
+				if (k == 1) tpage = uv >> 16;
+			}
+		}
+		static const int tris[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } };
+		for (int t = 0; t < (quad ? 2 : 1); t++)
+		{
+			float bw[3];
+			const int a = tris[t][0], b = tris[t][1], c = tris[t][2];
+			if (!SeedInTri(x, y, a, b, c, bw))
+				continue;
+			const int r  = (int)(bw[0] * col[a][0] + bw[1] * col[b][0] + bw[2] * col[c][0]);
+			const int g  = (int)(bw[0] * col[a][1] + bw[1] * col[b][1] + bw[2] * col[c][1]);
+			const int bl = (int)(bw[0] * col[a][2] + bw[1] * col[b][2] + bw[2] * col[c][2]);
+			unsigned short texel = 0;
+			if (textured)
+				texel = SeedTexel(tpage, clut, (int)(bw[0] * u[a] + bw[1] * u[b] + bw[2] * u[c]),
+				                  (int)(bw[0] * v[a] + bw[1] * v[b] + bw[2] * v[c]));
+			SeedShade(code, tpage, textured, texel, r, g, bl);
+			break;
+		}
+		return;
+	}
+	if (type == 0x60)
+	{
+		const bool textured = (code & 4) != 0;
+		const int sz = (code >> 3) & 3;
+		const uint32_t c = w[0], xy = w[1];
+		const int x0 = (short)(xy & 0xFFFF), y0 = (short)(xy >> 16);
+		int wdt, hgt, i = 2, clut = 0, u0 = 0, v0 = 0;
+		if (textured)
+		{
+			const uint32_t uv = w[i++];
+			u0 = uv & 0xFF; v0 = (uv >> 8) & 0xFF; clut = uv >> 16;
+		}
+		if (sz == 0) { wdt = w[i] & 0xFFFF; hgt = w[i] >> 16; }
+		else { wdt = hgt = (sz == 1) ? 1 : (sz == 2 ? 8 : 16); }
+		if (s_spX < x0 || s_spX >= x0 + wdt || s_spY < y0 || s_spY >= y0 + hgt)
+			return;
+		unsigned short texel = 0;
+		if (textured)
+			texel = SeedTexel(activeDrawEnv.tpage, clut, u0 + (s_spX - x0), v0 + (s_spY - y0));
+		SeedShade(code, activeDrawEnv.tpage, textured, texel, c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
+	}
+}
+
 // Processes primitive
 // returns processed primitive primLength in longs
 int ParsePrimitive(P_TAG* polyTag)
@@ -6335,6 +6555,9 @@ int ParsePrimitive(P_TAG* polyTag)
 	s_curPrimIsScratch  = 0;
 	s_curPrimIsGlyph    = 0;
 	s_curPrimR0         = polyTag->pad0; /* r0 in every prim struct */
+
+	if (s_spArmed)
+		SeedPixelPrim(polyTag);
 
 	switch (primType)
 	{
