@@ -1018,6 +1018,15 @@ static GLuint s_internalDepthRbo = 0;
 static int    s_internalW = 0, s_internalH = 0;
 int g_presentWidth = 0, g_presentHeight = 0;
 
+/* The size the window is actually shown at, for menus: exclusive fullscreen
+ * can only use a mode the display has, so a request it lacks (320x240 on most
+ * monitors) comes out at the closest one. */
+extern "C" void PsyX_GetPresentSize(int* w, int* h)
+{
+	*w = g_presentWidth;
+	*h = g_presentHeight;
+}
+
 /* How the internal target is scaled onto the window when the two differ.
  * 0 = integer, 1 = nearest, 2 = bilinear, 3 = sharp bilinear. 2 is the default
  * because it is what the present always did. Only matters when a render
@@ -6518,10 +6527,13 @@ extern "C" void GR_NoteFeedbackSamplerPrim(int semiTrans, int modColour)
 		g_PsxFeedbackStoreAllowed = 2;
 }
 
-/* Native PSX goes back through the world projection to PSX coordinates, so the
- * 4x4 matrix steps exactly once per PSX pixel wherever widescreen, hfov or vfov
- * put them. A line count gives square cells. GL rows count up from the bottom,
- * the PSX's down from the top. */
+/* Native PSX sizes the cells like the game's own pixels: the world projection's
+ * PSX rows over the viewport. That size is rounded to whole screen pixels and
+ * made square: mapped exactly, the FOV and aspect settings left PSX pixels at
+ * sizes like 6.96 x 6.4 screen pixels, so rows and columns came out uneven
+ * (doubled and missing lines next to each other, issue #258), where the
+ * console's own frame has every dither cell the same size. A line count gives
+ * square cells. GL rows count up from the bottom, the PSX's down from the top. */
 static void GR_DitherMapUpdate(int vpX, int vpY, int vpW, int vpH,
                                float orthoL, float orthoR, float orthoT, float orthoB)
 {
@@ -6534,15 +6546,15 @@ static void GR_DitherMapUpdate(int vpX, int vpY, int vpW, int vpH,
 		s_ditherVp[0] = vpW;
 		s_ditherVp[1] = vpH;
 	}
-	if (g_cfg_ditherResolution == 0 && orthoR > orthoL && orthoB > orthoT)
+	if (g_cfg_ditherResolution == 0 && orthoB > orthoT)
 	{
-		const float sx = (orthoR - orthoL) / (float)vpW;
-		const float sy = (orthoB - orthoT) / (float)vpH;
+		const float cell = floorf((float)vpH / (orthoB - orthoT) + 0.5f);
+		const float s    = 1.0f / ((cell < 1.0f) ? 1.0f : cell);
 
-		s_ditherScale[0] = sx;
-		s_ditherScale[1] = -sy;
-		s_ditherBias[0]  = orthoL - (float)vpX * sx;
-		s_ditherBias[1]  = orthoT + top * sy;
+		s_ditherScale[0] = s;
+		s_ditherScale[1] = -s;
+		s_ditherBias[0]  = -(float)vpX * s;
+		s_ditherBias[1]  = top * s;
 	}
 	else
 	{
