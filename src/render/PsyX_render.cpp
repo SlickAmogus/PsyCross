@@ -5805,6 +5805,10 @@ extern "C" void GR_SetPbrTextures(unsigned int nrm, unsigned int orm)
 {
 	if (u_pbrLoc == -1)
 		return;
+	/* With textures off the maps go too: a white surface bumped by its normal
+	 * map read as the normal map shown by mistake. The map views keep them. */
+	if (g_dbg_texturelessMode && s_pbrView == 0)
+		nrm = orm = 0;
 	if (u_pbrViewLoc != -1)
 		UC_1i(u_pbrViewLoc, s_pbrView);
 	if (nrm != 0)
