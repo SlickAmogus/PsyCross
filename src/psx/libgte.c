@@ -1173,10 +1173,14 @@ int ratan2(int y, int x)
 
 int SquareRoot0(int a)
 {
-	// correct Psy-Q implementation
+	// Psy-Q's table lookup, reading the input as unsigned. A sum of squares
+	// that overflowed past 2^31 made Psy-Q index before SQRT, reading
+	// whatever sits there: on the PS1 live game variables, here something
+	// different in every build. Unsigned, sums up to 2^32 get their true root.
+	unsigned int ua = (unsigned int)a;
 	int idx;
 	int lzcs;
-	lzcs = gte_leadingzerocount(a);
+	lzcs = gte_leadingzerocount(ua);
 
 	if (lzcs == 32)
 		return 0;
@@ -1184,9 +1188,9 @@ int SquareRoot0(int a)
 	lzcs &= 0xfffffffe;
 
 	if ((lzcs - 24) < 0)
-		idx = a >> (24 - lzcs);
+		idx = (int)(ua >> (24 - lzcs));
 	else
-		idx = a << (lzcs - 24);
+		idx = (int)(ua << (lzcs - 24));
 
 	return SQRT[idx - 64] << (31 - lzcs >> 1) >> 12;
 }
