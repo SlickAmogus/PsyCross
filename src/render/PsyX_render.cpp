@@ -3010,6 +3010,11 @@ int g_PsxFogToBlack = 0;
 
 #endif
 
+/* The VRAM word and the texel inside it come from ONE rounding of tc.x. Rounded
+ * apart they disagreed wherever a pixel centre lands exactly on a texel border:
+ * the word was the next one and the texel still the last, so the pixel showed
+ * the wrong column. A menu scaled 1.5x (a 960x540 split-screen window) puts
+ * every third pixel there, and the Status portrait drew combed. */
 #define GPU_SAMPLE_TEXTURE_4BIT_FUNC\
     "   vec2 samplePSX(vec2 tc){\n"\
     GPU_SAMPLE_4BIT_BODY\
@@ -3017,9 +3022,11 @@ int g_PsxFogToBlack = 0;
 
 #define GPU_SAMPLE_4BIT_BODY\
     "   // returns the two VRAM bytes (lut index)\n"\
-    "       vec2 uv = (tc * vec2(0.25, 1.0) + v_page_clut.xy) * c_VRAMTexel;\n"\
+    "       float tx = floor(tc.x + 0.0004);\n"\
+    "       float tw = floor(tx * 0.25);\n"\
+    "       vec2 uv = (vec2(tw + 0.5, tc.y) + v_page_clut.xy) * c_VRAMTexel;\n"\
     "       vec2 comp = VRAM(uv);\n"\
-    "       int index = int(fract(tc.x / 4.0 + 0.0001) * 4.0);\n"\
+    "       int index = int(tx - tw * 4.0);\n"\
     "       float v = _idx2(comp, index / 2) * (255.0 / 16.0);\n"\
     "       float f = floor(v + 0.001);\n"\
     "       vec2 c = vec2( (v - f) * 16.0, f );\n"\
@@ -3034,10 +3041,12 @@ int g_PsxFogToBlack = 0;
 
 #define GPU_SAMPLE_8BIT_BODY\
 	"	// returns the two VRAM bytes (lut index)\n"\
-	"		vec2 uv = (tc * vec2(0.5, 1.0) + v_page_clut.xy) * c_VRAMTexel;\n"\
+	"		float tx = floor(tc.x + 0.0005);\n"\
+	"		float tw = floor(tx * 0.5);\n"\
+	"		vec2 uv = (vec2(tw + 0.5, tc.y) + v_page_clut.xy) * c_VRAMTexel;\n"\
 	"		vec2 comp = VRAM(uv);\n"\
 	"		vec2 clut_pos = v_page_clut.zw;\n"\
-	"		int index = int(mod(tc.x, 2.0));\n"\
+	"		int index = int(tx - tw * 2.0);\n"\
 	"		clut_pos.x += _idx2(comp, index) * 255.0 * c_VRAMTexel.x;\n"\
 	"		return VRAM(clut_pos);\n"
 
