@@ -6086,13 +6086,17 @@ void GR_ClearVRAM(int x, int y, int w, int h, unsigned char r, unsigned char g, 
 	if (y + h > VRAM_HEIGHT)
 		h = VRAM_HEIGHT - y;
 
+	// VRAM is 5 bits a part, blue from bit 10. The 8-bit parts were packed as they came, so any
+	// colour but black left another one.
+	const u_short color = (u_short)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10));
+
 	// clear VRAM region with given color
 	for (int i = 0; i < h; i++)
 	{
 		u_short* tmp = dst;
 
 		for (int j = 0; j < w; j++)
-			*tmp++ = r | (g << 5) | (b << 11);
+			*tmp++ = color;
 
 		dst += VRAM_WIDTH;
 	}
