@@ -986,8 +986,15 @@ void PsyX_GetScreenSize(int* screenWidth, int* screenHeight)
 	 * folded every touch into the same ninth, so a finger at the bottom centre
 	 * registered near the top left. Report the pixels everyone else assumes.
 	 * (Points still matter for the desktop mouse, which is why this is gated.) */
-	if (screenWidth)  *screenWidth  = g_windowWidth;
-	if (screenHeight) *screenHeight = g_windowHeight;
+	{
+		/* The drawable, not the render size: PsyX_MapWindowToViewport scales
+		 * from one to the other itself, and given render pixels it did so
+		 * twice, putting every tap near the top left at native resolution. */
+		int w = 0, h = 0;
+		PsyX_GetPresentSize(&w, &h);
+		if (screenWidth)  *screenWidth  = (w > 0) ? w : g_windowWidth;
+		if (screenHeight) *screenHeight = (h > 0) ? h : g_windowHeight;
+	}
 #else
 	SDL_GetWindowSize(g_window, screenWidth, screenHeight);
 #endif
@@ -1004,14 +1011,15 @@ void PsyX_GetScreenSize(int* screenWidth, int* screenHeight)
 extern "C" void PsyX_ScaleWindowToDrawable(int* x, int* y)
 {
 #if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__EMSCRIPTEN__)
-	int winW = 0, winH = 0;
+	int winW = 0, winH = 0, w = 0, h = 0;
 
 	SDL_GetWindowSize(g_window, &winW, &winH);
+	PsyX_GetScreenSize(&w, &h);
 
 	if (winW > 0 && winH > 0)
 	{
-		if (x) *x = (int)((float)*x * ((float)g_windowWidth  / (float)winW));
-		if (y) *y = (int)((float)*y * ((float)g_windowHeight / (float)winH));
+		if (x) *x = (int)((float)*x * ((float)w / (float)winW));
+		if (y) *y = (int)((float)*y * ((float)h / (float)winH));
 	}
 #else
 	(void)x; (void)y;
