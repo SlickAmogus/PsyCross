@@ -1251,7 +1251,33 @@ extern "C" { int g_PsxActorDepthHeld = 0; }
  * bucket shares that one bucket, so painter order cannot sort the distant town
  * (blocks and trees composite in submission order); those prims draw GL_LEQUAL
  * on their true per-vertex depth instead. */
-enum { SPLIT_DEPTH_DISABLED = 0, SPLIT_DEPTH_WORLD = 2, SPLIT_DEPTH_WORLD_FAR = 3 };
+enum { SPLIT_DEPTH_DISABLED = 0, SPLIT_DEPTH_WORLD = 2, SPLIT_DEPTH_WORLD_FAR = 3, SPLIT_DEPTH_WORLD_NEAREST = 4 };
+
+/* World-opaque depth rule under PGXP. Console: `worlddepth 0|1|2`.
+ * 1 = GL_ALWAYS, the PS1 painter: paint order alone decides, and the winner
+ *     leaves its depth behind for characters to test against.
+ * 0 = GL_LEQUAL: the nearer face wins whatever order it was drawn in.
+ * 2 = paint order among the faces that can be the nearest one, depth for the
+ *     rest (SPLIT_DEPTH_WORLD_NEAREST).
+ *
+ * The painter sorts a face by its farthest corner, which is wrong for two faces
+ * that meet at an edge: the top of a crate and the side of the crate stacked on
+ * it trade places as the camera moves, and for a frame the lower crate shows
+ * through the upper one. LEQUAL fixes that and breaks the faces that lie in
+ * one plane (road layers, rugs, posters): nothing but paint order tells those
+ * apart. Rule 2 drops a face only where it is more than WORLD_NEAREST_SLACK
+ * view units behind the nearest surface, and everything closer than that keeps
+ * paint order. The slack covers what two faces in one plane can differ by: a
+ * vertex projected without the exact transform has its view Z cut to a whole
+ * unit. It must not be wider than that: a floor tile that runs a few units in
+ * under a wall then counts as level with the wall's foot, and the strip of it
+ * behind the wall showed or hid as the two changed places in the paint order.
+ * Faces without a precise projection have no per-vertex depth to test and stay
+ * on rule 1. */
+extern "C" { int g_PsxWorldDepthAlways = 2; }
+#define WORLD_NEAREST_SLACK 2.0f
+static bool s_primWorldNearest = false;
+static int  s_worldSplitGuess = SPLIT_DEPTH_WORLD_NEAREST;
 
 /* sz widened u16 -> u32: the whole-town far-depth substitution below feeds true
  * cell-center view depths that exceed the 0xFFFF SZ clamp. u16 values still fit
@@ -1565,7 +1591,19 @@ static int SplitDepthForPrim(const void* prim)
 				s_dbgStaleRej++;
 				return SPLIT_DEPTH_DISABLED;
 			}
-			if (g_szTable[s].kind == SZ_KIND_FLAT) { s_dbgSplitWorld++; return g_szTable[s].far ? SPLIT_DEPTH_WORLD_FAR : SPLIT_DEPTH_WORLD; }
+			if (g_szTable[s].kind == SZ_KIND_FLAT)
+			{
+				s_dbgSplitWorld++;
+				if (g_szTable[s].far)
+					return SPLIT_DEPTH_WORLD_FAR;
+				/* Whether the face is precise is known only once its vertices
+				 * are built (WorldSplitVerify); until then it is taken to be
+				 * what the last face was, so a run of either kind still
+				 * batches. Polygons only: nothing else reaches the verify. */
+				if (g_PsxWorldDepthAlways == 2 && (((const P_TAG*)prim)->code >> 5) == 1)
+					return s_worldSplitGuess;
+				return SPLIT_DEPTH_WORLD;
+			}
 			return SPLIT_DEPTH_DISABLED;
 		}
 		if (SZ_KEY(s) == 0)
@@ -1667,6 +1705,20 @@ static bool PsyX_LookupGteDepths(const void* prim, uint32_t* sz, unsigned char* 
 // into the wrong OT depth relationship.  Uniform depth per polygon (all vertices
 // share one value) eliminates the per-vertex interpolation that caused diffuse
 // Z-fighting along polygon edges.
+/* a_extra.w for an opaque world face under depth rule 2: 4, or 1 = no precise
+ * depth at every corner: painter, as under rule 1. */
+static char WorldNearestMark(const GrVertex* v, int n)
+{
+	if (PgxpNearClipEligible(v, n))
+		return 4;
+	for (int i = 0; i < n; i++)
+	{
+		if (!(v[i].ppw > 0.0f))
+			return 1;
+	}
+	return 4;
+}
+
 static void ApplyGtePerVertexDepthImpl(GrVertex* vertex, const P_TAG* polyTag, bool isQuad)
 {
 	/* Depth channel (PGXP on, outside the inventory item pass): flat per-prim
@@ -1828,8 +1880,11 @@ static void ApplyGtePerVertexDepthImpl(GrVertex* vertex, const P_TAG* polyTag, b
 		 * the two-interpolants coin-flip, so they keep this flat depth. */
 		if (kind == SZ_KIND_FLAT && !(polyTag->code & 2))
 		{
-			vertex[0]._p1 = vertex[1]._p1 = vertex[2]._p1 = 1;
-			if (isQuad) vertex[3]._p1 = 1;
+			const char mark = (g_PsxWorldDepthAlways == 2 && !s_lastLookupFar)
+				? WorldNearestMark(vertex, isQuad ? 4 : 3) : (char)1;
+			vertex[0]._p1 = vertex[1]._p1 = vertex[2]._p1 = mark;
+			if (isQuad) vertex[3]._p1 = mark;
+			s_primWorldNearest = (mark > 3);
 		}
 		if (g_PsxWholeMapProbe == 1 && kind == SZ_KIND_FLAT && s_lastLookupFar)
 		{
@@ -2207,16 +2262,23 @@ extern "C" void PsyX_ItemProbeEndFrame(void)
 }
 
 /* Probe wrapper. With the flag off this is a straight tail call. */
+static void WorldSplitVerify();
+
 static void ApplyGtePerVertexDepth(GrVertex* vertex, const P_TAG* polyTag, bool isQuad)
 {
+	s_primWorldNearest = false;
 	if (!g_PsyX_ItemDepthProbe || !s_ipArmed)
 	{
 		ApplyGtePerVertexDepthImpl(vertex, polyTag, isQuad);
-		return;
 	}
-	const float zBefore = vertex[0].z; /* == g_otBucketDepth, just written by MakeVertex* */
-	ApplyGtePerVertexDepthImpl(vertex, polyTag, isQuad);
-	ItemProbe_RecordDraw(vertex, polyTag, isQuad, zBefore);
+	else
+	{
+		const float zBefore = vertex[0].z; /* == g_otBucketDepth, just written by MakeVertex* */
+		ApplyGtePerVertexDepthImpl(vertex, polyTag, isQuad);
+		ItemProbe_RecordDraw(vertex, polyTag, isQuad, zBefore);
+	}
+	if (g_PsxWorldDepthAlways == 2)
+		WorldSplitVerify();
 }
 
 enum GPUDrawSplitKind { GPU_SPLIT_LEGACY, GPU_SPLIT_MODERN, GPU_SPLIT_FBCAPTURE, GPU_SPLIT_FARMESH };
@@ -3525,8 +3587,6 @@ struct PerfCpuScope
 	}
 };
 
-extern "C" { int g_PsxWorldDepthAlways = 1; }
-
 static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_DISABLED)
 {
 	int tpage = activeDrawEnv.tpage;
@@ -3539,7 +3599,8 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	/* Keyed on what DrawSplit does with it: only an opaque WORLD split draws
 	 * GL_ALWAYS. WORLD_FAR and every blended split draw as DISABLED does, and
 	 * keeping them apart cost an Xbox One a hundred draw calls a frame. */
-	if (depthMode != SPLIT_DEPTH_WORLD || blendMode != BM_NONE || !g_PsxWorldDepthAlways)
+	if ((depthMode != SPLIT_DEPTH_WORLD && depthMode != SPLIT_DEPTH_WORLD_NEAREST) ||
+	    blendMode != BM_NONE || !g_PsxWorldDepthAlways)
 		depthMode = SPLIT_DEPTH_DISABLED;
 	TexFormat texFormat = GET_TPAGE_FORMAT(tpage);
 	TextureID textureId = textured ? g_vramTexture : g_whiteTexture;
@@ -3664,6 +3725,33 @@ static void AddSplit(bool semiTrans, bool textured, int depthMode = SPLIT_DEPTH_
 	split.numVerts = 0;
 }
 
+/* Puts the face being built into a split of the depth rule its vertices turned
+ * out to need. AddSplit ran before they existed, on SplitDepthForPrim's guess. */
+static void WorldSplitVerify()
+{
+	GPUDrawSplit& cur = g_splits[g_splitIndex];
+	if (cur.kind != GPU_SPLIT_LEGACY ||
+	    (cur.depthMode != SPLIT_DEPTH_WORLD && cur.depthMode != SPLIT_DEPTH_WORLD_NEAREST))
+		return;
+
+	const int want = s_primWorldNearest ? SPLIT_DEPTH_WORLD_NEAREST : SPLIT_DEPTH_WORLD;
+	s_worldSplitGuess = want;
+	if (cur.depthMode == want)
+		return;
+
+	if (cur.startVertex != g_vertexIndex)
+	{
+		if (g_splitIndex + 1 >= MAX_DRAW_SPLITS)
+			return;
+		cur.numVerts = g_vertexIndex - cur.startVertex;
+		g_splits[g_splitIndex + 1] = cur;
+		g_splitIndex++;
+		g_splits[g_splitIndex].startVertex = g_vertexIndex;
+		g_splits[g_splitIndex].numVerts = 0;
+	}
+	g_splits[g_splitIndex].depthMode = want;
+}
+
 static void AddModernSplit(unsigned int handle)
 {
 	GPUDrawSplit& current = g_splits[g_splitIndex];
@@ -3710,18 +3798,6 @@ static void AddFbCaptureSplit(int x, int y, int w, int h)
  * 0 = drop every additive split (confirm whether a fire/lightning effect is additive
  * geometry), 1 = normal, 2 = draw additive WITH the depth test that GR_SetBlendMode
  * normally disables (test the "additive draws through the floor" hypothesis). */
-/* World-opaque depth function under PGXP. 1 = GL_ALWAYS (the PS1-OT painter
- * design: the painter winner leaves true per-pixel depth behind). 0 = GL_LEQUAL,
- * which keeps painter order for an exact depth tie but lets a genuinely nearer
- * coplanar face win regardless of the order it was drawn in.
- *
- * ALWAYS hands the whole decision to paint order, so two coplanar road quads
- * whose GTE depth straddles an OT bucket boundary swap which one paints last as
- * the camera moves, and the surface flickers between them. That is the road
- * flicker in central Silent Hill, and it stops with PGXP off because the off
- * path still has LEQUAL arbitrating. Console: `worlddepth 0|1`. Defined above
- * AddSplit, which keys batches on it. */
-
 int g_PsxDbgAddMode = 1;
 
 static bool s_itemTransparencyPass = false;
@@ -3882,7 +3958,15 @@ void DrawSplit(const GPUDrawSplit& split, int splitIndex = -1)
 		                        (int)split.numVerts, (int)split.drawenv.dfe);
 	}
 
-	GR_DrawTriangles(split.startVertex, split.numVerts / 3);
+	if (split.isText)
+		GR_SetMultisample(0);
+	if (g_PsxUsePgxp && g_PsxWorldDepthAlways == 2 && !s_rtReceiverRun && !s_itemTransparencyPass &&
+	    split.depthMode == SPLIT_DEPTH_WORLD_NEAREST && split.blendMode == BM_NONE)
+		GR_DrawTrianglesWorldNearest(split.startVertex, split.numVerts / 3, WORLD_NEAREST_SLACK);
+	else
+		GR_DrawTriangles(split.startVertex, split.numVerts / 3);
+	if (split.isText)
+		GR_SetMultisample(1);
 	if (s_itemTransparencyPass)
 		glDepthMask(GL_TRUE);
 

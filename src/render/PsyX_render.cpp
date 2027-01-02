@@ -2305,6 +2305,7 @@ typedef struct
 	GLint szMaxLoc;
 	GLint pgxpFarWLoc;
 	GLint worldFarBiasLoc;
+	GLint worldNearPullLoc;
 	GLint flashlightOnLoc;
 	GLint untexturedLoc;
 	GLint flStyleLoc;
@@ -2383,6 +2384,7 @@ GLint u_fogStrengthLoc;
 GLint u_pgxpEnabledLoc;
 GLint u_szMaxLoc;
 GLint u_worldFarBiasLoc;
+GLint u_worldNearPullLoc;
 /* Depth channel Step 4: writer-side world far-push margin M (PsyX_GPU.cpp). */
 extern "C" int g_PsxPgxpWorldFarBias;
 GLint u_pgxpFarWLoc;
@@ -3021,9 +3023,20 @@ int g_PsxFogToBlack = 0;
 		 * field actors LEQUAL against per-pixel accurate — closing the
 		 * distant grazing gaps flat-average depth leaves. a_extra.w == 2
 		 * marks ACTOR verts: the same depth, minus the world's far-push. */\
+		/* a_extra.w == 4: a world face under depth rule 2 (WorldNearestMark in
+		 * PsyX_GPU.cpp). u_worldNearPull is its slack in view units, and not
+		 * zero only in the colour pass of GR_DrawTrianglesWorldNearest. Kept at
+		 * or above zero: a vertex pulled past the near plane would be clipped
+		 * away. */\
+		/* v_z carries the same depth to the fragment (GPU_FRAGMENT_DEPTH). b.z
+		 * alone gives view Z interpolated straight across the screen: exact at
+		 * a corner, too far inside the face by up to (sqrt(zFar) -
+		 * sqrt(zNear))^2, which on a floor tile is more than the step between
+		 * it and the wall standing on it. */\
 		"		if (a_extra.w > 0.5) {\n"\
-		"			float dvz = min(a_pgxp.z + (a_extra.w > 2.5 ? 16.0 : a_extra.w > 1.5 ? 0.0 : u_worldFarBias), u_szMax);\n"\
+		"			float dvz = clamp(a_pgxp.z + (a_extra.w > 3.5 ? u_worldFarBias - u_worldNearPull : a_extra.w > 2.5 ? 16.0 : a_extra.w > 1.5 ? 0.0 : u_worldFarBias), 0.0, u_szMax);\n"\
 		"			b.z = (2.0 * dvz / u_szMax - 1.0) * b.w;\n"\
+		"			v_z = dvz / u_szMax;\n"\
 		"		}\n"\
 		"		gl_Position = vec4(b.xyz * W, b.w * W);\n"\
 		"	} else {\n"\
@@ -3048,6 +3061,7 @@ int g_PsxFogToBlack = 0;
 	"	uniform float u_szMax;\n"\
 	"	uniform float u_pgxpFarW;\n"\
 	"	uniform float u_worldFarBias;\n"\
+	"	uniform float u_worldNearPull;\n"\
 	"	attribute vec4 a_farP0;\n"\
 	"	attribute vec4 a_farP1;\n"\
 	"	uniform int u_farMode;\n"\
@@ -3061,6 +3075,7 @@ int g_PsxFogToBlack = 0;
 	"	uniform vec4 u_farFogRamp[32];\n"\
 	"	const vec2 c_UVFudge = vec2(0.00025, 0.00025);\n"\
 	"	void main() {\n"\
+	"		v_z = -1.0;\n"\
 	"		v_texcoord = a_texcoord;\n"\
 	"		v_texcoord.xy += a_extra.xy * 0.5;\n"\
 	"		v_color = a_color;\n"\
@@ -3114,7 +3129,6 @@ int g_PsxFogToBlack = 0;
 	 * back to "always treat as 3D" — the legacy behaviour. Anything
 	 * that must hold with PGXP off therefore cannot lean on v_is3d;
 	 * use the frame class (g_PsxDitherSuppressed) instead. */	"		v_is3d = (u_pgxpEnabled > 0) ? ((a_pgxp.z > 0.0) ? 1.0 : 0.0) : 1.0;\n"\
-	"		v_z = (gl_Position.z - 40.0) * 0.005;\n"\
 	"		v_fogAmount = clamp(a_extra.z / 127.0, 0.0, 1.0);\n"\
 	"		v_viewpos = a_viewpos;\n"\
 	"		v_fade = a_normal.z;\n"\
@@ -3697,6 +3711,16 @@ int g_PsxFogToBlack = 0;
 	 * anything still at its real colour is proven to come from outside this tail. */\
 	"		if (u_voidProbe > 0) fragColor = vec4(fogAmt, v_is3d, 200.0 / 255.0, 1.0);\n"
 
+/* Depth of a vertex-depth face (v_z >= 0, GTE_PERSPECTIVE_CORRECTION), taken
+ * from a varying because that is interpolated with the perspective divide, so
+ * it is the face's view Z at this pixel and not only at its corners. First in
+ * main(): a shader that writes depth has to write it on every path. GLSL ES
+ * 1.00 has no gl_FragDepth. */
+#define GPU_FRAGMENT_DEPTH \
+	"#if __VERSION__ >= 130\n"\
+	"		gl_FragDepth = (v_z >= 0.0) ? v_z : gl_FragCoord.z;\n"\
+	"#endif\n"
+
 #define GPU_FRAGMENT_HEAD(sampleFunc, litUniforms) \
 	GPU_PACK_RG_FUNC\
 	GPU_DECODE_RG_FUNC\
@@ -3715,6 +3739,7 @@ int g_PsxFogToBlack = 0;
 #define GPU_FRAGMENT_SAMPLE_SHADER(bit) \
 	GPU_FRAGMENT_HEAD(GPU_SAMPLE_TEXTURE_## bit ##BIT_FUNC, GPU_LIT_UNIFORMS)\
 	"	void main() {\n"\
+	GPU_FRAGMENT_DEPTH\
 	"		g_tapCov = 1.0;\n"\
 	"		g_tapWt = 1.0;\n"\
 	GPU_FRAGMENT_FILTERED_SAMPLE\
@@ -3726,6 +3751,7 @@ int g_PsxFogToBlack = 0;
 #define GPU_FRAGMENT_MIX_SHADER \
 	GPU_FRAGMENT_HEAD(GPU_SAMPLE_TEXTURE_MIX_FUNC, "	int u_untextured;\n" GPU_LIT_UNIFORMS_COMMON)\
 	"	void main() {\n"\
+	GPU_FRAGMENT_DEPTH\
 	"		g_tapCov = 1.0;\n"\
 	"		g_tapWt = 1.0;\n"\
 	"		u_untextured = (v_texfmt > 3.5) ? 1 : 0;\n"\
@@ -3925,6 +3951,7 @@ const char* gte_shader_32_rgba =
 	"	uniform vec2 u_fbInvSize;\n"\
 	GPU_LIT_UNIFORMS\
 	"	void main() {\n"\
+	GPU_FRAGMENT_DEPTH\
 	/* Framebuffer feedback at render resolution (GR_FeedbackSampleTexture):
 	 * s_texture is a 1:1 capture of the frame a PS1 would read out of VRAM,
 	 * sampled NEAREST. Mode 1 is the prim that copies a display buffer onto the
@@ -4578,6 +4605,7 @@ static void GR_InitialisePSXShader(GTEShader* sh, ShaderID shader)
 	sh->pgxpEnabledLoc = glGetUniformLocation(sh->shader, "u_pgxpEnabled");
 	sh->szMaxLoc = glGetUniformLocation(sh->shader, "u_szMax");
 	sh->worldFarBiasLoc = glGetUniformLocation(sh->shader, "u_worldFarBias");
+	sh->worldNearPullLoc = glGetUniformLocation(sh->shader, "u_worldNearPull");
 	sh->pgxpFarWLoc = glGetUniformLocation(sh->shader, "u_pgxpFarW");
 	sh->flashlightOnLoc = glGetUniformLocation(sh->shader, "u_flashlightOn");
 	sh->untexturedLoc = glGetUniformLocation(sh->shader, "u_untextured");
@@ -5176,6 +5204,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
 		u_szMaxLoc = shader->szMaxLoc;
 		u_worldFarBiasLoc = shader->worldFarBiasLoc;
+		u_worldNearPullLoc = shader->worldNearPullLoc;
 		u_pgxpFarWLoc = shader->pgxpFarWLoc;
 		u_flashlightOnLoc = shader->flashlightOnLoc;
 		u_untexturedLoc = shader->untexturedLoc;
@@ -5219,6 +5248,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
 		u_szMaxLoc = shader->szMaxLoc;
 		u_worldFarBiasLoc = shader->worldFarBiasLoc;
+		u_worldNearPullLoc = shader->worldNearPullLoc;
 		u_pgxpFarWLoc = shader->pgxpFarWLoc;
 		u_flashlightOnLoc = shader->flashlightOnLoc;
 		u_untexturedLoc = shader->untexturedLoc;
@@ -5262,6 +5292,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
 		u_szMaxLoc = shader->szMaxLoc;
 		u_worldFarBiasLoc = shader->worldFarBiasLoc;
+		u_worldNearPullLoc = shader->worldNearPullLoc;
 		u_pgxpFarWLoc = shader->pgxpFarWLoc;
 		u_flashlightOnLoc = shader->flashlightOnLoc;
 		u_untexturedLoc = shader->untexturedLoc;
@@ -5317,6 +5348,7 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		u_pgxpEnabledLoc = shader->pgxpEnabledLoc;
 		u_szMaxLoc = shader->szMaxLoc;
 		u_worldFarBiasLoc = shader->worldFarBiasLoc;
+		u_worldNearPullLoc = shader->worldNearPullLoc;
 		u_pgxpFarWLoc = shader->pgxpFarWLoc;
 		u_flashlightOnLoc = shader->flashlightOnLoc;
 		u_untexturedLoc = shader->untexturedLoc;
@@ -5353,6 +5385,8 @@ static void GR_SetTextureShader(TextureID texture, TexFormat texFormat, GTEShade
 		UC_1f(u_szMaxLoc, PGXP_GetSzMax());
 	if (u_worldFarBiasLoc != -1)
 		UC_1f(u_worldFarBiasLoc, (float)g_PsxPgxpWorldFarBias);
+	if (u_worldNearPullLoc != -1)
+		UC_1f(u_worldNearPullLoc, 0.0f);
 	{
 		extern float g_PgxpFarWClamp;
 		if (u_pgxpFarWLoc != -1)
@@ -10032,6 +10066,29 @@ void GR_EnableDepth(int enable)
 #endif
 }
 
+/* Multisample rasterisation on or off for the draws that follow; nothing to
+ * do unless the scene target is multisampled. A text glyph is a quad of two
+ * triangles at a fractional window position, and with multisampling on every
+ * pixel on the shared diagonal and on an edge shared with the next glyph is
+ * shaded once per triangle, each at the centroid of its own samples (the
+ * texcoord varyings are centroid). The two can land in different font texels,
+ * so those pixels come out as a blend and the halves of a letter no longer
+ * line up. Off, a pixel belongs to the one triangle that holds its centre and
+ * text is the same image as with MSAA disabled; it has no edges to smooth. */
+void GR_SetMultisample(int enable)
+{
+#if USE_OPENGL
+	if (g_grIsGLES || s_internalSamples <= 0)
+		return;
+	if (enable)
+		glEnable(GL_MULTISAMPLE);
+	else
+		glDisable(GL_MULTISAMPLE);
+#else
+	(void)enable;
+#endif
+}
+
 /* PGXP coplanar fix: switch the depth comparison between GL_ALWAYS (static-world
  * painter pass — every world face passes so coplanar faces resolve by OT order,
  * not depth test) and GL_LEQUAL (everything else). Only called on the PGXP-on
@@ -10630,6 +10687,35 @@ void GR_DrawTriangles(int start_vertex, int triangles)
 {
 #if USE_OPENGL
 	glDrawArrays(GL_TRIANGLES, start_vertex, triangles * 3);
+#else
+#error
+#endif
+}
+
+/* World faces under depth rule 2 (g_PsxWorldDepthAlways in PsyX_GPU.cpp). The
+ * rule needs a face tested nearer than the depth it leaves behind, and GL
+ * tests and writes one value, so the batch is drawn twice: depth alone, which
+ * leaves the nearest surface at every pixel, then colour with each face pulled
+ * toward the eye by the slack and nothing written. Two faces of one batch are
+ * then judged against each other as well, which a single pass could not do. */
+void GR_DrawTrianglesWorldNearest(int start_vertex, int triangles, float slack)
+{
+#if USE_OPENGL
+	if (s_rtGbufPass || g_PreviousDepthMode != 1 || u_worldNearPullLoc == -1)
+	{
+		glDrawArrays(GL_TRIANGLES, start_vertex, triangles * 3);
+		return;
+	}
+
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	glDrawArrays(GL_TRIANGLES, start_vertex, triangles * 3);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+	glDepthMask(GL_FALSE);
+	UC_1f(u_worldNearPullLoc, slack);
+	glDrawArrays(GL_TRIANGLES, start_vertex, triangles * 3);
+	UC_1f(u_worldNearPullLoc, 0.0f);
+	glDepthMask(GL_TRUE);
 #else
 #error
 #endif

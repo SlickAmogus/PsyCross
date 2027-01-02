@@ -86,6 +86,22 @@ extern int rsin(int a);
 extern int rcos(int a);
 extern int ratan2(int y, int x);
 
+/* PGXP exact-transform twins (PsyX_GTE.cpp), for the game code that builds a
+ * matrix from values finer than the matrix holds: a rotation from an angle, a
+ * translation from a Q12 position. The MATRIX keeps its integer values; the
+ * twin is the unrounded copy RTPS projects with. All of these return at once
+ * with PGXP off, and a twin is dropped when the MATRIX no longer holds the
+ * integers it was registered with. */
+extern void PGXP_MatrixRegister(const MATRIX* m, const double exact[9]);
+extern int  PGXP_MatrixLookup(const MATRIX* m, double exact[9]);
+extern void PGXP_MatrixCopy(MATRIX* dst, const MATRIX* src);
+extern void PGXP_MatrixCopyFull(MATRIX* dst, const MATRIX* src);
+extern void PGXP_MatrixInvalidate(MATRIX* m);
+extern void PGXP_MatrixRegisterTranslation(MATRIX* m, const double exact[3]);
+extern void PGXP_MatrixRegisterTranslationQ12(MATRIX* m, int x, int y, int z);
+extern int  PGXP_MatrixLookupTranslation(const MATRIX* m, double exact[3]);
+extern void PGXP_MatrixInvalidateTranslation(MATRIX* m);
+
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 }
 #endif
