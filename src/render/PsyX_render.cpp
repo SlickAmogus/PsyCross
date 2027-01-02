@@ -6731,8 +6731,28 @@ extern "C" void PsyX_GetDisplayViewport(int* outX, int* outY, int* outW, int* ou
 	if (outH) *outH = vpH;
 }
 
+/* Where the finished picture lands on the window, in window pixels. */
+extern "C" void PsyX_GetPresentedPicture(int* outX, int* outY, int* outW, int* outH)
+{
+	GR_PresentRect(outX, outY, outW, outH);
+}
+
 extern "C" int PsyX_MapWindowToViewport(int mx, int my, float* outFracX, float* outFracY)
 {
+	/* Native: the picture is a 4:3 rect on the window, and the overlays are
+	 * drawn there, so the pointer is measured against that rect. */
+	if (g_PcNativeRender && g_internalFBO != 0 && g_presentWidth > 0 && g_presentHeight > 0)
+	{
+		int   x, y, w, h;
+		float nx, ny;
+
+		GR_PresentRect(&x, &y, &w, &h);
+		nx = (w > 0) ? (float)(mx - x) / (float)w : 0.0f;
+		ny = (h > 0) ? (float)(my - y) / (float)h : 0.0f;
+		if (outFracX) *outFracX = nx;
+		if (outFracY) *outFracY = ny;
+		return (nx >= 0.0f && nx <= 1.0f && ny >= 0.0f && ny <= 1.0f) ? 1 : 0;
+	}
 	int vpX = 0, vpY = 0, vpW = g_windowWidth, vpH = g_windowHeight;
 
 	/* mx/my arrive in real window pixels; everything below is in render pixels,
