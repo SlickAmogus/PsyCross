@@ -390,18 +390,19 @@ static int PsyX_Sys_InitialiseCore()
 	emscripten_set_timeout_loop(emIntrPump, 1.0, NULL);
 #else
 
+	// The thread locks this mutex on its first vblank, so it has to exist before the thread does.
+	g_intrMutex = SDL_CreateMutex();
+	if (NULL == g_intrMutex)
+	{
+		eprinterr("SDL_CreateMutex failed: %s\n", SDL_GetError());
+		return 0;
+	}
+
 	g_intrThread = SDL_CreateThread(intrThreadMain, "psyX_intr", NULL);
 
 	if (NULL == g_intrThread)
 	{
 		eprinterr("SDL_CreateThread failed: %s\n", SDL_GetError());
-		return 0;
-	}
-	
-	g_intrMutex = SDL_CreateMutex();
-	if (NULL == g_intrMutex)
-	{
-		eprinterr("SDL_CreateMutex failed: %s\n", SDL_GetError());
 		return 0;
 	}
 #endif
@@ -615,7 +616,7 @@ void PsyX_Log_Initialise()
 	if (g_logStreamExternal)
 		return;
 
-	sprintf(appLogFilename, "%s.log", g_appNameStr);
+	snprintf(appLogFilename, sizeof(appLogFilename), "%s.log", g_appNameStr);
 
 	g_logStream = fopen(appLogFilename, "wb");
 
@@ -757,8 +758,7 @@ void Spew_ConDebugSpew(SpewType_t type, char* text)
 void PrintMessageToOutput(SpewType_t spewtype, char const* pMsgFormat, va_list args)
 {
 	static char pTempBuffer[4096];
-	int len = 0;
-	vsprintf(&pTempBuffer[len], pMsgFormat, args);
+	vsnprintf(pTempBuffer, sizeof(pTempBuffer), pMsgFormat, args);
 
 #ifdef WIN32
 	Spew_ConDebugSpew(spewtype, pTempBuffer);
@@ -805,11 +805,12 @@ void PrintMessageToOutput(SpewType_t spewtype, char const* pMsgFormat, va_list a
 		__android_log_write(prio, "PsyX", pTempBuffer);
 	}
 #else
-	printf(pTempBuffer);
+	fputs(pTempBuffer, stdout);
 #endif
 
+	// The line is text by now, not a format: a '%' in it must not be read a second time.
 	if(g_logStream)
-		fprintf(g_logStream, pTempBuffer);
+		fputs(pTempBuffer, g_logStream);
 }
 
 void PsyX_Log(const char* fmt, ...)
