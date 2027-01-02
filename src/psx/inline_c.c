@@ -87,7 +87,8 @@ void MTC2(unsigned int value, int reg) {
 		break;
 
 	case 30:
-		C2_LZCR = gte_leadingzerocount(value);
+		/* LZCR counts the leading ones of a negative LZCS. */
+		C2_LZCR = gte_leadingzerocount((value & 0x80000000u) ? ~value : value);
 		break;
 
 	case 31:
@@ -112,7 +113,8 @@ void MTC2_S(int value, int reg) {
 		break;
 
 	case 30:
-		C2_LZCR = gte_leadingzerocount(value);
+		/* LZCR counts the leading ones of a negative LZCS. */
+		C2_LZCR = gte_leadingzerocount((value & 0x80000000u) ? ~value : value);
 		break;
 
 	case 31:
