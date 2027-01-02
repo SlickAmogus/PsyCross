@@ -335,9 +335,16 @@ void Reverb::ProcessCore(double sendLeft, double sendRight, double* wetLeft, dou
     double readPos = static_cast<double>(m_preDelayPosition) - m_preDelaySamplesCurrent;
     if (readPos < 0.0)
         readPos += static_cast<double>(preSize);
-    const std::size_t first = static_cast<std::size_t>(readPos);
+    std::size_t first = static_cast<std::size_t>(readPos);
+    double frac = readPos - static_cast<double>(first);
+    /* A position just below zero plus the size rounds to the size itself: that is the first
+     * sample, not one past the end. */
+    if (first >= preSize)
+    {
+        first = 0u;
+        frac = 0.0;
+    }
     const std::size_t second = (first + 1u == preSize) ? 0u : (first + 1u);
-    const double frac = readPos - static_cast<double>(first);
     const double inputLeft = m_preDelayLeft[first] + (m_preDelayLeft[second] - m_preDelayLeft[first]) * frac;
     const double inputRight = m_preDelayRight[first] + (m_preDelayRight[second] - m_preDelayRight[first]) * frac;
     if (++m_preDelayPosition == preSize)
